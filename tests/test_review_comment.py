@@ -83,7 +83,7 @@ class ReviewCommentTests(unittest.TestCase):
 
     def test_merge_risk_rides_on_its_own_hidden_line_before_the_last(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            line = '<!-- codeboarding:merge_risk {"v":1} -->'
+            line = '<!-- codeboarding:merge_risk {"v":2} -->'
             lines = _build(Path(tmp), MERGE_RISK_LINE=line).rstrip("\n").splitlines()
             self.assertEqual(lines[-2], line)
             self.assertTrue(lines[-1].startswith("<!-- codeboarding: platform_url="))
