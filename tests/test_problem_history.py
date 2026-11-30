@@ -34,7 +34,7 @@ ENV = {
     "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.test/token",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc",
 }
-ENVELOPE = {"feature": "architecture", "schema": 1, "status": "ok", "pr": 41, "data": {"findings": [{}]}}
+ENVELOPE = {"feature": "architecture", "schema": 2, "status": "ok", "pr": 41, "data": {"findings": [{}]}}
 
 
 def ledger(**fields):
