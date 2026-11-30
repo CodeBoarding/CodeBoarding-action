@@ -821,6 +821,8 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
             if not isinstance(answer.get(field), list):
                 raise ValueError(f"the service returned no merge-risk {field} list")
         checklist = answer.get("checklist")
+        if checklist is not None and not isinstance(checklist, dict):
+            raise ValueError("the service returned a merge-risk checklist that is not an object")
         result = {
             "feature": "merge-risk",
             "schema": 2,
@@ -829,7 +831,7 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
             "headSha": ctx["head"],
             "status": answer["status"],
             "facts": answer["facts"],
-            "checklist": checklist if isinstance(checklist, dict) else None,
+            "checklist": checklist,
             # Verbatim, so keys the line does not read (an engine id, relatedTo) reach the artifact.
             "reasons": answer["reasons"],
             "sensitive": [question for question in answer["sensitive"] if isinstance(question, str)],

@@ -795,6 +795,10 @@ class MergeRiskTests(_ServiceCase):
             "no status": ({"status": None}, "the service returned merge-risk status None"),
             "reasons": ({"reasons": None}, "the service returned no merge-risk reasons list"),
             "sensitive": ({"sensitive": "contract"}, "the service returned no merge-risk sensitive list"),
+            "checklist": (
+                {"checklist": ["contract"]},
+                "the service returned a merge-risk checklist that is not an object",
+            ),
         }
         for case, (change, message) in refused.items():
             with self.subTest(case=case):
