@@ -585,9 +585,9 @@ class EndpointTests(_ServiceCase):
 RISK_CHECKLIST = {
     "model": "typesafe/jev-1.14-20261014",
     "version": 1,
-    "probabilities": {"signin": 0.1, "contract": 0.95},
+    "probabilities": {"signin": 0.1, "billing": 0.95},
     "cut": False,
-    "yes": ["contract"],
+    "yes": ["billing"],
     "decided": True,
     "reviewed": True,
 }
@@ -599,15 +599,17 @@ RISK_ANSWER = {
         {
             "level": "medium",
             "code": "checklist",
-            "params": {"question": "contract"},
+            "params": {"question": "billing"},
+            "explanation": "Changes what an order is charged.",
             "file": "app.py",
             "line": 1,
             "side": "RIGHT",
-            "explanation": "Adds a public route.",
+            "id": "W1",
+            "shown": True,
         },
         {"level": "low", "code": "no_tests", "params": {"srcLines": 60}},
     ],
-    "sensitive": [],
+    "sensitive": ["billing"],
     "usage": {"checklist": {"inputTokens": 900, "cost": 0.00004}},
 }
 RISK_FILES = [{"filename": "app.py", "additions": 60, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x"}]
@@ -750,6 +752,19 @@ class MergeRiskTests(_ServiceCase):
         self.env["CLOSED_FEATURES_SOURCE"] = "true"
         _, printed = self.run_logged(_answer)
         self.assertFalse([line for line in printed if "merge-risk" in line])
+        for code, why in (("no_patches", "the diff was too large to send"), ("no_model", "no_model")):
+            answer = {**unchecked, "unchecked": code}
+            _, printed = self.run_logged(
+                lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body)
+            )
+            self.assertIn(
+                f"::notice::merge-risk checklist did not run ({why}): the level reads as not assessed", printed
+            )
+        some = {**RISK_ANSWER, "facts": {**RISK_ANSWER["facts"], "patches": "some"}}
+        _, printed = self.run_logged(
+            lambda path, body: (200, some) if path == "/v1/merge-risk" else _answer(path, body)
+        )
+        self.assertIn("::notice::merge-risk read some of the patches: GitHub left some out", printed)
 
     def test_a_credentials_failure_is_logged_for_merge_risk_too(self):
         with mock.patch.object(remote_features, "_bearer", side_effect=RuntimeError("no OIDC token")):
@@ -779,22 +794,42 @@ class MergeRiskTests(_ServiceCase):
         ]
         self.assertEqual(providers, ["openai"] * 3)
 
-    def test_reasons_are_stored_verbatim_and_sensitive_keeps_only_questions(self):
-        linked = [
-            {**RISK_ANSWER["reasons"][0], "id": "W2"},
-            {**RISK_ANSWER["reasons"][1], "id": "W3", "relatedTo": "W2"},
-        ]
-        answer = {**RISK_ANSWER, "reasons": linked, "sensitive": ["contract", 3, None]}
+    def test_reasons_are_stored_verbatim(self):
+        linked = [RISK_ANSWER["reasons"][0], {**RISK_ANSWER["reasons"][1], "id": "W2", "relatedTo": "W1"}]
+        answer = {**RISK_ANSWER, "reasons": linked}
         self.run_service(lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body))
         self.assertEqual(self.result()["reasons"], linked)
-        self.assertEqual(self.result()["sensitive"], ["contract"])
 
-    def test_an_answer_without_a_known_status_or_lists_is_refused(self):
+    def test_an_answer_without_a_known_status_facts_or_lists_is_refused(self):
+        facts = RISK_ANSWER["facts"]
         refused = {
             "status": ({"status": "done"}, "the service returned merge-risk status 'done'"),
             "no status": ({"status": None}, "the service returned merge-risk status None"),
             "reasons": ({"reasons": None}, "the service returned no merge-risk reasons list"),
-            "sensitive": ({"sensitive": "contract"}, "the service returned no merge-risk sensitive list"),
+            "sensitive": ({"sensitive": "billing"}, "the service returned no merge-risk sensitive list"),
+            "sensitive non-string": (
+                {"sensitive": ["billing", 3]},
+                "the service returned a merge-risk sensitive question that is not a string",
+            ),
+            "reason without level": (
+                {"reasons": [{"code": "no_tests"}]},
+                "the service returned a merge-risk reason without a level and a code",
+            ),
+            "reason without code": (
+                {"reasons": [{"level": "low"}]},
+                "the service returned a merge-risk reason without a level and a code",
+            ),
+            "reason not an object": (
+                {"reasons": ["no_tests"]},
+                "the service returned a merge-risk reason without a level and a code",
+            ),
+            **{
+                f"facts without {fact}": (
+                    {"facts": {key: value for key, value in facts.items() if key != fact}},
+                    f"the service returned merge-risk facts without {fact}",
+                )
+                for fact in ("srcLines", "sourceFiles", "patches")
+            },
             "checklist": (
                 {"checklist": ["contract"]},
                 "the service returned a merge-risk checklist that is not an object",
@@ -809,15 +844,6 @@ class MergeRiskTests(_ServiceCase):
                 self.assertIsNone(self.result())
                 self.assertEqual(self.output(), "")
                 self.assertIn(f"::notice::merge-risk failed: {message}", printed)
-
-    def test_an_answer_the_line_cannot_carry_writes_neither_file_nor_line(self):
-        unreadable = {**RISK_ANSWER, "reasons": [{"code": "no_tests"}]}  # no level
-        _, printed = self.run_logged(
-            lambda path, body: (200, unreadable) if path == "/v1/merge-risk" else _answer(path, body)
-        )
-        self.assertIsNone(self.result())
-        self.assertEqual(self.output(), "")
-        self.assertIn("::notice::merge-risk failed: 'level'", printed)
 
     def test_merge_risk_compresses_fast_and_the_guide_as_before(self):
         presets = {}
