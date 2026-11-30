@@ -768,9 +768,8 @@ def merge_risk_line(result: dict) -> str | None:
         "head": result["headSha"],
         "checked": result["checklist"] is not None,
         "sensitive": result["sensitive"],
-        "srcLines": result["facts"].get("srcLines", 0),
-        "sourceFiles": result["facts"].get("sourceFiles", 0),
-        "patches": result["facts"].get("patches", "all"),
+        "srcLines": result["facts"]["srcLines"],
+        "sourceFiles": result["facts"]["sourceFiles"],
         "reasons": [
             {"level": reason["level"], "code": reason["code"], "params": reason.get("params") or {}}
             for reason in result["reasons"]
@@ -813,11 +812,14 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
         title, description, files = merge_risk_files(ctx)
         # With source off the description stays on the runner too: it can quote code.
         data = merge_risk_request(ctx, title, description if source_allowed(env) else "", files, source_allowed(env))
-        # The run's own provider, as for the guide: its model decides, and its code reaches no other
-        # model. Headers that cannot be built fail merge risk rather than fall back to ours.
-        answer = _post(f"{service_url.rstrip('/')}/v1/merge-risk", data, {**headers, **model_headers(env)}, timeout=120)
+        answer = _post(f"{service_url.rstrip('/')}/v1/merge-risk", data, headers, timeout=120)
         if not isinstance(answer, dict) or not isinstance(answer.get("facts"), dict):
             raise ValueError("the service returned no merge-risk facts")
+        if answer.get("status") not in ("ok", "partial"):
+            raise ValueError(f"the service returned merge-risk status {answer.get('status')!r}")
+        for field in ("reasons", "sensitive"):
+            if not isinstance(answer.get(field), list):
+                raise ValueError(f"the service returned no merge-risk {field} list")
         checklist = answer.get("checklist")
         result = {
             "feature": "merge-risk",
@@ -825,11 +827,12 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
             "repo": ctx["repo"],
             "pr": ctx["pr"],
             "headSha": ctx["head"],
-            "status": answer.get("status") or "ok",
+            "status": answer["status"],
             "facts": answer["facts"],
             "checklist": checklist if isinstance(checklist, dict) else None,
-            "reasons": answer.get("reasons") if isinstance(answer.get("reasons"), list) else [],
-            "sensitive": [str(question) for question in answer.get("sensitive") or [] if isinstance(question, str)],
+            # Verbatim, so keys the line does not read (an engine id, relatedTo) reach the artifact.
+            "reasons": answer["reasons"],
+            "sensitive": [question for question in answer["sensitive"] if isinstance(question, str)],
         }
         for step in ("unchecked", "unhinted", "undecided", "unreviewed"):
             if isinstance(answer.get(step), str):
@@ -837,7 +840,7 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
         if "unchecked" in result:
             why = "source is off for this workflow" if not source_allowed(env) else result["unchecked"]
             print(f"::notice::merge-risk checklist did not run ({why}): the level reads as not assessed")
-        elif result["facts"].get("patches", "all") != "all":
+        elif result["facts"]["patches"] != "all":
             print("::notice::merge-risk read some of the patches: GitHub or the size limit left some out")
         # Both are built before either is written, so the artifact and the comment never disagree.
         line, stored = merge_risk_line(result), json.dumps(result, ensure_ascii=False, indent=1)
@@ -853,17 +856,16 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
         print(f"::notice::merge-risk {'skipped' if isinstance(error, Skip) else 'failed'}: {error}")
 
 
-def _guide_and_architecture(pool, service_url: str, ctx: dict, bearer: dict, env: dict, artifact: Path) -> dict:
+def _guide_and_architecture(pool, service_url: str, ctx: dict, headers: dict, env: dict, artifact: Path) -> dict:
     """Collect the analysis once, ask for the guide and architecture side by side, and return
     architecture's envelope, which records why when neither request went out."""
     try:
-        headers = {**bearer, **model_headers(env)}
         guide_request, architecture_request = _requests(ctx, collect(env), env)
     except TooLarge as error:
         print(f"::notice::review-guide skipped: {error}")
         return _no_architecture(ctx, "skipped", str(error))
     except Exception as error:
-        reason = f"collecting inputs or credentials failed: {type(error).__name__}: {error}"
+        reason = f"collecting inputs failed: {type(error).__name__}: {error}"
         print(f"::notice::review-guide failed: {reason}")
         return _no_architecture(ctx, "failed", reason)
     guide = pool.submit(run_review_guide, service_url, guide_request, headers, artifact)
@@ -882,8 +884,10 @@ def main(env: dict | None = None) -> int:
         if not service_url.strip():
             return 0
         try:
-            bearer = _bearer(env)
-        except Exception as error:  # every request needs it, so each feature says it did not run
+            # The run's own provider for every feature: its model decides, and its code reaches no
+            # other model. Headers that cannot be built fail them all rather than fall back to ours.
+            headers = {**_bearer(env), **model_headers(env)}
+        except Exception as error:  # every request needs them, so each feature says it did not run
             reason = f"getting credentials failed: {type(error).__name__}: {error}"
             print(f"::notice::merge-risk failed: {reason}")
             print(f"::notice::review-guide failed: {reason}")
@@ -891,8 +895,8 @@ def main(env: dict | None = None) -> int:
         else:
             with ThreadPoolExecutor(max_workers=3) as pool:
                 # Before collecting the analysis, which merge risk does not need.
-                pool.submit(run_merge_risk, service_url, ctx, bearer, env, artifact)
-                architecture = _guide_and_architecture(pool, service_url, ctx, bearer, env, artifact)
+                pool.submit(run_merge_risk, service_url, ctx, headers, env, artifact)
+                architecture = _guide_and_architecture(pool, service_url, ctx, headers, env, artifact)
         path = artifact / "closed" / "architecture.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(architecture, ensure_ascii=False, indent=1))

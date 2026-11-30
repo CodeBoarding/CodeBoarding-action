@@ -761,6 +761,51 @@ class MergeRiskTests(_ServiceCase):
         self.assertIsNone(self.result())
         self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
 
+    def test_provider_headers_that_cannot_be_built_fail_every_feature_and_are_built_once(self):
+        with mock.patch.object(remote_features, "model_headers", side_effect=RuntimeError("bad key")) as build:
+            service, printed = self.run_logged(_answer)
+        reason = "getting credentials failed: RuntimeError: bad key"
+        self.assertIn(f"::notice::merge-risk failed: {reason}", printed)
+        self.assertIn(f"::notice::review-guide failed: {reason}", printed)
+        self.assertEqual(service.requests, [])
+        self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
+        self.env.update({"LLM": "openai", "OPENAI_API_KEY": "sk-their"})
+        with mock.patch.object(remote_features, "model_headers", wraps=remote_features.model_headers) as build:
+            service = self.run_service(_answer)
+        build.assert_called_once()
+        providers = [
+            {name.lower(): value for name, value in sent["headers"].items()}["x-llm-provider"]
+            for sent in service.requests
+        ]
+        self.assertEqual(providers, ["openai"] * 3)
+
+    def test_reasons_are_stored_verbatim_and_sensitive_keeps_only_questions(self):
+        linked = [
+            {**RISK_ANSWER["reasons"][0], "id": "W2"},
+            {**RISK_ANSWER["reasons"][1], "id": "W3", "relatedTo": "W2"},
+        ]
+        answer = {**RISK_ANSWER, "reasons": linked, "sensitive": ["contract", 3, None]}
+        self.run_service(lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body))
+        self.assertEqual(self.result()["reasons"], linked)
+        self.assertEqual(self.result()["sensitive"], ["contract"])
+
+    def test_an_answer_without_a_known_status_or_lists_is_refused(self):
+        refused = {
+            "status": ({"status": "done"}, "the service returned merge-risk status 'done'"),
+            "no status": ({"status": None}, "the service returned merge-risk status None"),
+            "reasons": ({"reasons": None}, "the service returned no merge-risk reasons list"),
+            "sensitive": ({"sensitive": "contract"}, "the service returned no merge-risk sensitive list"),
+        }
+        for case, (change, message) in refused.items():
+            with self.subTest(case=case):
+                answer = {**RISK_ANSWER, **change}
+                _, printed = self.run_logged(
+                    lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body)
+                )
+                self.assertIsNone(self.result())
+                self.assertEqual(self.output(), "")
+                self.assertIn(f"::notice::merge-risk failed: {message}", printed)
+
     def test_an_answer_the_line_cannot_carry_writes_neither_file_nor_line(self):
         unreadable = {**RISK_ANSWER, "reasons": [{"code": "no_tests"}]}  # no level
         _, printed = self.run_logged(
@@ -864,7 +909,7 @@ class MergeRiskLineTests(unittest.TestCase):
             "headSha": "abc123",
             "sensitive": ["signin"],
             "checklist": RISK_CHECKLIST,
-            "facts": {"srcLines": 1815, "sourceFiles": 31, "tests": 0},
+            "facts": {"srcLines": 1815, "sourceFiles": 31, "tests": 0, "patches": "some"},
             "reasons": [reason],
         }
         match = re.fullmatch(r"<!-- codeboarding:merge_risk (\{.*\}) -->", remote_features.merge_risk_line(result))
@@ -880,7 +925,6 @@ class MergeRiskLineTests(unittest.TestCase):
                 "sensitive": ["signin"],
                 "srcLines": 1815,
                 "sourceFiles": 31,
-                "patches": "all",
                 "reasons": [{"level": "medium", "code": "checklist", "params": reason["params"]}],
             },
         )
