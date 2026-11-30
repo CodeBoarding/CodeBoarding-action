@@ -768,8 +768,8 @@ class ArtifactTests(_Patched):
         new = [{"number": 30, "mergedAt": "2026-11-06T00:00:00Z"}]
         gh = FakeGitHub()
         asked = self.asked(new, {30: "h30"}, stored, gh)
-        self.assertEqual([n for n, _ in asked], [30, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10])
-        self.assertEqual([h for _, h in asked][:3], ["h30", "head19", "head18"])
+        self.assertEqual([number for number, _ in asked], [30, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10])
+        self.assertEqual([head for _, head in asked][:3], ["h30", "head19", "head18"])
         # The ten head commits come from one query.
         self.assertEqual(len(gh.calls("pullRequest(number:")), 1)
 

@@ -194,18 +194,18 @@ never carries `source.json`, and it is left out when no guide request goes out.
 
 A third request, `POST /v1/merge-risk`, goes to the same base URL at the same time and sends
 no analysis: only the pull request's title, description and changed files with their patches, as
-GitHub lists them. The service counts size and tests itself, asks a fixed nine-question checklist
+GitHub lists them. The service counts size and tests itself, asks a fixed eight-question checklist
 about the diff (sign-in and access, billing, stored data, releases, dependency and platform versions,
-public interfaces, calls to other services), has a model decide each answer and a second pass drop
-the false alarms, with a sentence and the changed line behind each risk it keeps. With your own
-provider key it sends the same provider headers as the guide: your model makes the decision and the
-review, and the checklist's classifier, which only CodeBoarding's key can reach, is skipped. With
+public interfaces), has a model decide each answer and a second pass drop the false alarms, with a
+sentence and the changed line behind each risk it keeps. With your own provider key it sends the
+same provider headers as the guide: your model makes the decision and the review, and the
+checklist's classifier, which only CodeBoarding's key can reach, is skipped. With
 `closed_features_source: false` it sends neither patches nor the description, only each file's
-path, additions and deletions; a diff too large to send with its patches goes the same way. Without patches the
-checklist cannot run: the answer comes back `partial` with size and tests only, the run logs a
-notice, and the web platform shows the level as not assessed rather than reading the silence as
-clean. This input does not keep code from the review guide, whose request carries the changed files
-at both commits.
+path, additions and deletions; a diff too large to send with its patches goes the same way.
+Without patches the checklist cannot run: the answer comes back `partial` with size and tests only,
+the run logs a notice, and the web platform shows the level as not assessed rather than reading the
+silence as clean. This input does not keep code from the review guide, whose request carries the
+changed files at both commits.
 The answer is saved as `closed/merge_risk.json` with the head it describes, and summed up in one
 hidden line of the review comment, `<!-- codeboarding:merge_risk {json} -->`, which the web
 platform's dashboard reads. When the request fails, or the pull request moved on to a newer head
@@ -218,7 +218,8 @@ Symlinks are not read. Individual files are capped at 300 KB and source at 16 MB
 source exceeds the 4.3 MB compressed request limit, it is omitted with a reason; architecture
 still runs with the required inputs. `closed_features_source: false` also omits source, and
 merge risk then sends its file list without patches and leaves out the pull request's description.
-An unsupported provider skips the guide, but architecture can still return measured findings.
+An unsupported provider skips the guide, but architecture can still return measured findings, and
+merge risk returns size and tests only (`unchecked: no_model`).
 
 ### Providers
 
