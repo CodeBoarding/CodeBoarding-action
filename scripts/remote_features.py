@@ -688,7 +688,7 @@ def _no_architecture(ctx: dict, status: str, reason: str) -> dict:
     """Preserve the architecture envelope even when the request cannot complete."""
     return {
         "feature": "architecture",
-        "schema": 1,
+        "schema": 2,
         "status": status,
         "repo": ctx["repo"],
         "pr": ctx["pr"],
