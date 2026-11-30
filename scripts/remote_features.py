@@ -8,8 +8,8 @@ including partial, skipped and failed results. The guide's request, exactly as s
 closed/bundle.json.xz, so a guide can be generated again from the same inputs. Merge risk is stored as
 closed/merge_risk.json when the service answered, and nothing is written when it did not. It sends
 only the pull request's title, description and changed files with their patches, never the
-analysis, and neither patches nor description when the workflow turns source off, in which case the service answers with size and tests
-alone and says its checklist did not run.
+analysis, and neither patches nor description when the workflow turns source off, in which case the
+service answers with size and tests alone and says its checklist did not run.
 
 What a request sends
 --------------------
@@ -810,16 +810,25 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
     happens to them, and a failure is one line in the log."""
     try:
         title, description, files = merge_risk_files(ctx)
+        source = source_allowed(env)
         # With source off the description stays on the runner too: it can quote code.
-        data = merge_risk_request(ctx, title, description if source_allowed(env) else "", files, source_allowed(env))
+        data = merge_risk_request(ctx, title, description if source else "", files, source)
         answer = _post(f"{service_url.rstrip('/')}/v1/merge-risk", data, headers, timeout=120)
         if not isinstance(answer, dict) or not isinstance(answer.get("facts"), dict):
             raise ValueError("the service returned no merge-risk facts")
+        for fact in ("srcLines", "sourceFiles", "patches"):
+            if fact not in answer["facts"]:
+                raise ValueError(f"the service returned merge-risk facts without {fact}")
         if answer.get("status") not in ("ok", "partial"):
             raise ValueError(f"the service returned merge-risk status {answer.get('status')!r}")
         for field in ("reasons", "sensitive"):
             if not isinstance(answer.get(field), list):
                 raise ValueError(f"the service returned no merge-risk {field} list")
+        for reason in answer["reasons"]:
+            if not isinstance(reason, dict) or "level" not in reason or "code" not in reason:
+                raise ValueError("the service returned a merge-risk reason without a level and a code")
+        if not all(isinstance(question, str) for question in answer["sensitive"]):
+            raise ValueError("the service returned a merge-risk sensitive question that is not a string")
         checklist = answer.get("checklist")
         if checklist is not None and not isinstance(checklist, dict):
             raise ValueError("the service returned a merge-risk checklist that is not an object")
@@ -834,16 +843,21 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
             "checklist": checklist,
             # Verbatim, so keys the line does not read (an engine id, relatedTo) reach the artifact.
             "reasons": answer["reasons"],
-            "sensitive": [question for question in answer["sensitive"] if isinstance(question, str)],
+            "sensitive": answer["sensitive"],
         }
         for step in ("unchecked", "unhinted", "undecided", "unreviewed"):
             if isinstance(answer.get(step), str):
                 result[step] = answer[step]
         if "unchecked" in result:
-            why = "source is off for this workflow" if not source_allowed(env) else result["unchecked"]
+            if not source:
+                why = "source is off for this workflow"
+            elif result["unchecked"] == "no_patches":
+                why = "the diff was too large to send"
+            else:
+                why = result["unchecked"]
             print(f"::notice::merge-risk checklist did not run ({why}): the level reads as not assessed")
         elif result["facts"]["patches"] != "all":
-            print("::notice::merge-risk read some of the patches: GitHub or the size limit left some out")
+            print("::notice::merge-risk read some of the patches: GitHub left some out")
         # Both are built before either is written, so the artifact and the comment never disagree.
         line, stored = merge_risk_line(result), json.dumps(result, ensure_ascii=False, indent=1)
         path = artifact / "closed" / MERGE_RISK_NAME
