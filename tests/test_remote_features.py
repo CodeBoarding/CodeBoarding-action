@@ -27,7 +27,7 @@ INPUTS = {"head.json", "base.json", "metadata.json", "pr.json", "pr-files.json",
 GUIDE = {"version": 1, "changes": [{"id": "u1"}]}
 ENVELOPE = {
     "feature": "architecture",
-    "schema": 1,
+    "schema": 2,
     "status": "partial",
     "repo": "o/r",
     "pr": 7,
