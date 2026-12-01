@@ -30,7 +30,7 @@ cache was free. Retention is the lever — see below.
 |---|---|---|---|
 | `codeboarding-review-<run>-<attempt>` | `analysis.json`, `health_report.json`, `metadata.json` | 14 days | the webview, humans |
 | `codeboarding-base-<cfg>-<merge_base>` | the merge base's own analysis | 30 days, renewed while still referenced | any later review forking from that commit |
-| `codeboarding-warmstart-<cfg>-pr<N>` | the working directory: graph, pickle, fingerprint, gate | **1 day**, configurable | only the next run of that pull request |
+| `codeboarding-warmstart-<cfg>-pr<N>` | the working directory: graph, pickle, fingerprint, gate | **5 days**, configurable | only the next run of that pull request |
 
 Bundles carry analysis state, not the engine's scratch: run logs and lock files
 are stripped before publication, since no reader inflates them and every fetch
@@ -91,10 +91,12 @@ them:
 - **30 days** for a base graph, which must outlive every review that names it.
   The renewal threshold is the review's own retention, so the surplus — 16 days
   here — is how long a base is reused before being republished.
-- **1 day** for the warm-start bundle, since only the next run reads it. This is
-  `warmstart_retention_days` if a repository wants longer. It behaves like the
-  old cache eviction: a pull request left alone longer than the window
-  re-derives from the base.
+- **5 days** for the warm-start bundle. Only the next run reads it, but a pull
+  request left alone longer than the window re-derives from the base, and that
+  run re-analyzes every file the pull request changed rather than the last push.
+  One day lost the chain over every weekend and every pause in review. Each push
+  stores its own copy (about 1.4 MB on a mid-size repository) until it expires,
+  so the cost is pushes × days. This is `warmstart_retention_days`.
 
 ## How a review resolves its two graphs
 

@@ -191,9 +191,9 @@ inputs:
     required: false
     default: 'codeboarding_branch'
   warmstart_retention_days:
-    description: 'Days to keep the reusable analysis. Only the next run reads it.'
+    description: 'Days to keep the reusable analysis. Only the next run reads it; a pull request idle for longer re-derives from the base.'
     required: false
-    default: '1'
+    default: '5'
   # Deprecated inputs. scripts/action/old_api_migrator.sh is the only reader.
   target_branch:
     description: 'Deprecated: sync analyzes the branch the run is on. Accepted only when it names that branch.'
