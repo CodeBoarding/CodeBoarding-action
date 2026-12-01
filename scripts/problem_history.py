@@ -581,16 +581,11 @@ def review_findings(gh: GitHub, repo: str, pr: int, sha: str) -> dict | None:
 
 
 def _unread(ledger: dict | None) -> list[dict]:
-    """The ledger's merged pull requests whose findings were never read. A ledger from before
-    `warningsRead` has no flag; a merge with warnings stored counts as read."""
-    warned = {w.get("pr") for w in (ledger or {}).get("warnings") or [] if isinstance(w, dict)}
+    """The ledger's merged pull requests whose findings were never read."""
     return [
         m
         for m in (ledger or {}).get("merged") or []
-        if isinstance(m, dict)
-        and isinstance(m.get("number"), int)
-        and m.get("warningsRead") is not True
-        and m["number"] not in warned
+        if isinstance(m, dict) and isinstance(m.get("number"), int) and m.get("warningsRead") is not True
     ]
 
 
