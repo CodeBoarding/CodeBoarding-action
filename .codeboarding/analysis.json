@@ -1,7 +1,7 @@
 {
  "metadata":{
-  "generated_at":"2026-11-29T03:55:16.962491+00:00",
-  "source_tree_hash":"5a7c9d11fd34a6bb05efb1ca2d956c2850c5b3f9ba6fca8551e6f33eb0ea7105",
+  "generated_at":"2026-12-01T14:57:32.800531+00:00",
+  "source_tree_hash":"7ce8670d3397e5e15bfd54ce7db181a46405002d8a4bac6cf197cd101c08f7ed",
   "repo_name":".codeboarding-target",
   "depth_level":1,
   "depth_cap":2,
@@ -43,7 +43,7 @@
   },
   "format_version":"v1"
  },
- "description":"Top-level GitHub Action automation scripts divided between local workflow orchestration (credential validation, CLI analysis execution, OIDC token relaying, and diagram generation) and remote CodeBoarding service integrations (packaging call graphs, side documents, and pull request context for review analysis, and synchronizing problem history).",
+ "description":"Provides GitHub Actions execution scripts for CodeBoarding workflows, encompassing preflight credential checks, analysis runner orchestration, visual Mermaid diff rendering, loopback OIDC token relays, and integration with remote CodeBoarding review and problem ledger services.",
  "files":{
   "scripts/action/credential_check.py":{
    "content_hash":"26bf0dbf16311140",
@@ -264,9 +264,9 @@
  },
  "components":[
   {
-   "name":"Action Workflow and Analysis Execution",
+   "name":"Action Execution And Relay",
    "component_id":"1",
-   "description":"Validates action inputs, authenticates LLM provider credentials, runs repository analyses, and renders visual architecture diffs.",
+   "description":"Coordinates repository analysis execution, LLM credential validation, diff visualization, and OIDC token relay.",
    "key_entities":[
     {
      "qualified_name":"scripts.action.credential_check.resolve",
@@ -374,25 +374,13 @@
    "components_relations":[]
   },
   {
-   "name":"Remote Review and Problem Ledger",
+   "name":"Remote Analysis Integration",
    "component_id":"2",
-   "description":"Packages call graphs, side documents, and pull request metadata for remote reviews while synchronizing issue and pull request problem history with the briefing service.",
+   "description":"Interfaces with the remote CodeBoarding service to submit review analyses, manage problem history, and evaluate merge risks.",
    "key_entities":[
-    {
-     "qualified_name":"scripts.remote_features.side_document",
-     "reference_file":"scripts/remote_features.py",
-     "reference_start_line":322,
-     "reference_end_line":357
-    },
+    {"qualified_name":"scripts.problem_history.issue_facts","reference_file":"scripts/problem_history.py","reference_start_line":297,"reference_end_line":335},
     {"qualified_name":"scripts.remote_features.call_graph","reference_file":"scripts/remote_features.py","reference_start_line":214,"reference_end_line":233},
-    {"qualified_name":"scripts.remote_features.collect","reference_file":"scripts/remote_features.py","reference_start_line":445,"reference_end_line":476},
-    {"qualified_name":"scripts.problem_history.GitHub","reference_file":"scripts/problem_history.py","reference_start_line":154,"reference_end_line":192},
-    {
-     "qualified_name":"scripts.problem_history.linked_pull_requests",
-     "reference_file":"scripts/problem_history.py",
-     "reference_start_line":252,
-     "reference_end_line":288
-    }
+    {"qualified_name":"scripts.remote_features._github","reference_file":"scripts/remote_features.py","reference_start_line":153,"reference_end_line":176}
    ],
    "source_cluster_ids":["4","5"],
    "can_expand":false,
