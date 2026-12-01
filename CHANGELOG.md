@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.20.0](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.19.2...v1.20.0) (2026-12-01)
+
+
+### Features
+
+* ask for merge risk in the run and keep it in the artifact and the review comment ([#179](https://github.com/CodeBoarding/CodeBoarding-action/issues/179)) ([59bc90d](https://github.com/CodeBoarding/CodeBoarding-action/commit/59bc90d66ab0e016c3eb3ef8756c2d7fb5621504))
+* keep the review guide's request in the review artifact ([#177](https://github.com/CodeBoarding/CodeBoarding-action/issues/177)) ([af787db](https://github.com/CodeBoarding/CodeBoarding-action/commit/af787dbfc2596b0680f0295497b8b55709268f64))
+
+
+### Bug Fixes
+
+* keep the review warm-start analysis for 5 days ([#183](https://github.com/CodeBoarding/CodeBoarding-action/issues/183)) ([c0d7ea3](https://github.com/CodeBoarding/CodeBoarding-action/commit/c0d7ea32f6e7262e2275e67d47f638652c3dc006))
+
 ## [1.19.2](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.19.1...v1.19.2) (2026-11-15)
 
 
