@@ -1040,6 +1040,30 @@ class PublishedStateTests(unittest.TestCase):
         review = next(s for s in self._uploads() if "review_artifact.outputs.artifact_dir" in s.get("path", ""))
         self.assertIn(f"'{review['retention-days']}'", renew)
 
+    def test_the_review_base_is_published_before_the_head_is_analyzed(self) -> None:
+        # A base built from scratch can take most of the job's time limit; a head
+        # analysis that then fails or times out must not take it down with it.
+        names = [s["name"] for s in self._steps()]
+        self.assertLess(names.index("Generate review baseline"), names.index("Publish base analysis"))
+        self.assertLess(names.index("Publish base analysis"), names.index("Analyze pull request"))
+
+    def test_sync_publishes_its_analysis_whatever_the_delivery_did(self) -> None:
+        # A refused push used to throw away a finished analysis, so the next run
+        # analyzed everything again.
+        name = "Publish baseline analysis for the analyzed commit"
+        names = [s["name"] for s in self._steps()]
+        step = next(s for s in self._uploads() if s["name"] == name)
+        self.assertGreater(names.index(name), names.index("Deliver baseline"))
+        self.assertIn("!cancelled()", step["if"])
+        self.assertIn("steps.sync_analyze.outcome == 'success'", step["if"])
+        self.assertNotIn("sync_commit", step["if"])
+        text = (ROOT / "action.yml").read_text(encoding="utf-8")
+        block = text[text.index(f"- name: {name}") :]
+        self.assertIn(
+            "codeboarding-base-${{ steps.state.outputs.cfg_hash }}-${{ steps.sync_analyze.outputs.analyzed_sha }}",
+            block[: block.index("\n\n")],
+        )
+
     def test_the_reusable_analysis_honours_the_configured_retention(self) -> None:
         warmstart = [s for s in self._uploads() if "warmstart" in s.get("path", "")]
         self.assertTrue(warmstart, "no warm-start publication step found")

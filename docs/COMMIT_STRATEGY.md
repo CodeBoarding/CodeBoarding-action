@@ -38,7 +38,11 @@ pays for them. Health configuration stays, because a run seeded from a bundle
 reads it.
 
 The base graph is published only by the run that *computed* it, so it is written
-about once per merge base rather than once per run — with two exceptions. A
+about once per merge base rather than once per run. It is published as soon as it
+exists, before the head is analyzed: building a base from scratch can take most of
+a job's time limit, and a run that then fails or times out on the head still saves
+it, so the next review starts from it instead of building it again. There are two
+exceptions to "once per merge base". A
 review artifact references a base by id for its whole retention, so a base about
 to expire inside that window is republished rather than left dangling under a
 review that outlives it. And when no artifact holds the base at all, because the
@@ -75,8 +79,11 @@ never fires.
 | `analysed_files_changed` | string | analysed files whose content hash differs between base and head; `unknown` when the analyses cannot say |
 | `pr_number`, `mode`, `seed_source`, `chain_depth` | string | provenance; nothing rendering a diagram needs them. `mode` is the head's engine mode |
 
-**A sync run** publishes the base graph under both the commit it analyzed and the
-baseline commit it writes on top, because a pull request opened either side of
+**A sync run** publishes the base graph under the commit it analyzed as soon as
+the analysis succeeds, whether or not delivering it does: a push the remote
+refuses must not throw the analysis away, and the next sync or review catches up
+from the artifact. When delivery writes a baseline commit on top (`in_place`), it
+is published under that commit too, because a pull request opened either side of
 that commit has a different merge base.
 
 ## Retention is what costs
@@ -195,9 +202,11 @@ a code branch that happens to be named `codeboarding/baseline` fails, before any
 during the analysis, the result is still saved for the commit it analyzed:
 entries are keyed by commit, and a branch that merges faster than sync runs would
 otherwise never be saved. Only an analysis of an older commit than the tip's is
-dropped, so the tip stays the latest diagram. If another sync moved the baseline branch, it builds on that tip once. A push the
-remote refuses while the tip did not move is a branch rule, and the run fails
-saying so.
+dropped, so the tip stays the latest diagram. If another sync moved the baseline branch, it builds on that tip once. A push GitHub
+refuses with a branch rule error (`GH006` for branch protection, `GH013` for a
+ruleset) fails the run naming the bypass to add; any other refusal while the tip
+did not move fails it asking to check the token. Either way the analysis is
+already published as an artifact.
 
 The tip is compared just before the push, not in the same transaction: if a sync
 of a newer commit lands in that window, the push is no longer a fast-forward and
@@ -234,7 +243,7 @@ from a same-repository pull request branch, can still push to the branch and pla
 the pickle sync loads.
 
 Creation is covered too, so the bypass actor must be the identity sync pushes as
-before the first sync, or that sync fails on the rule. Rulesets on a private repository need a paid GitHub plan
+before the first sync, or that sync fails on the rule, saying which bypass to add. Rulesets on a private repository need a paid GitHub plan
 (Pro, Team or Enterprise); on Free they apply to public repositories only.
 
 ## Trust boundary

@@ -37,4 +37,6 @@ stage "$state" base
 {
   echo "$result"
   echo "analysis_dir=$state"
+  # The base is published under this commit whatever the delivery does.
+  echo "analyzed_sha=$head_sha"
 } >> "$GITHUB_OUTPUT"

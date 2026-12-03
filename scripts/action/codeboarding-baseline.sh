@@ -105,7 +105,7 @@ from_codeboarding_baseline() {
 
 # Saves the analysis installed by install-sync.sh as one fast-forward commit on
 # BASELINE_BRANCH, never writing to the synced branch. Called by deliver-sync.sh,
-# whose REMOTE, BASE_SHA and emit_result it uses; always exits.
+# whose REMOTE, BASE_SHA, emit_result and refused_by_rule it uses; always exits.
 save_to_codeboarding_baseline() {
   local branch="$BASELINE_BRANCH" tree="$RUNNER_TEMP/codeboarding-baseline-tree"
   local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files new_tree tip tip_source parent commit now
@@ -171,13 +171,17 @@ CodeBoarding-Config: $CFG_HASH")
     commit="$(git commit-tree "$new_tree" ${parent[@]+"${parent[@]}"} \
       -m "chore(codeboarding): diagram of $SYNCED_BRANCH @${BASE_SHA:0:7}" "${trailers[@]}")"
     # Never forced: the parent is the tip just read, so this only ever fast-forwards.
-    if git push -q "$REMOTE" "$commit:refs/heads/$branch"; then
+    if pushed="$(git push -q "$REMOTE" "$commit:refs/heads/$branch" 2>&1)"; then
       emit_result "$files" true "$BASE_SHA"
       exit 0
     fi
+    echo "$pushed" >&2
+    if refused_by_rule "$pushed"; then
+      baseline_fail "GitHub refused the push to $branch because a ruleset or branch protection covers it. Add the identity sync pushes as (GitHub Actions for the default token, or the CodeBoarding app) as a bypass actor for $branch: https://github.com/CodeBoarding/CodeBoarding-action/blob/main/docs/COMMIT_STRATEGY.md#the-baseline-branch"
+    fi
     now="$(git ls-remote "$REMOTE" "refs/heads/$branch" | awk '{print $1; exit}')"
     if [ "$now" = "$tip" ]; then
-      baseline_fail "GitHub refused the push to $branch, most likely because a branch rule protects it. Add the identity sync pushes with (the CodeBoarding app, or GitHub Actions for the default token) as a bypass actor for $branch in the repository's rulesets, and check that github_token may push to it."
+      baseline_fail "GitHub refused the push to $branch. Check that github_token may push to it and that no branch rule covers it."
     fi
   done
   emit_result "$files" false "$BASE_SHA"

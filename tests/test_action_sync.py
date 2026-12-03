@@ -415,5 +415,40 @@ class SyncDeliveryTests(unittest.TestCase):
         # written on top, which differs only in files the fingerprint ignores.
         # A pull request branched either side of that commit must hit the cache.
         self.assertEqual(values["baseline_sha"], baseline_sha)
-        self.assertEqual(values["analyzed_sha"], self.analyzed_sha)
-        self.assertNotEqual(values["baseline_sha"], values["analyzed_sha"])
+        self.assertNotEqual(values["baseline_sha"], self.analyzed_sha)
+
+    def test_a_protected_branch_says_to_save_the_analysis_elsewhere(self) -> None:
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text(
+            '#!/bin/sh\necho "error: GH006: Protected branch update failed for refs/heads/main." >&2\nexit 1\n',
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+        output = self.root / "github-output"
+        result = subprocess.run(
+            [str(ROOT / "scripts" / "action" / "deliver-sync.sh")],
+            env={
+                "PATH": os.environ["PATH"],
+                "PYTHONPATH": str(self.core),
+                "ACTION_PATH": str(ROOT),
+                "ANALYSIS_DIR": str(self.analysis),
+                "CHECKOUT_DIR": str(self.checkout),
+                "GITHUB_OUTPUT": str(output),
+                "RUNNER_TEMP": str(self.root),
+                "GITHUB_SERVER_URL": str(self.root),
+                "GITHUB_TOKEN": "unused",
+                "REPOSITORY": "owner/repo",
+                "SYNCED_BRANCH": "main",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertNotEqual(result.returncode, 0)
+        values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
+        reason = values["failure_reason"]
+        self.assertIn("main is protected", reason)
+        self.assertIn("codeboarding_analysis_location: in_place", reason)
+        self.assertIn("#keep-the-baseline-current", reason)
+        self.assertIn(f"::error::{reason}", result.stdout)
