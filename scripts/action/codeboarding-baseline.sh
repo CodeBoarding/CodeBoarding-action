@@ -16,6 +16,10 @@ baseline_fail() {
   exit 1
 }
 
+# True when git push output $1 is GitHub refusing a branch rule: GH006 is classic
+# branch protection, GH013 a ruleset.
+refused_by_rule() { grep -qiE 'protected branch|GH006|GH013|rule violation' <<< "$1"; }
+
 # Returns 0 when branch $2 (BASELINE_BRANCH by default) exists in repository $1 and
 # 2 when it does not. Any other failure is retried once, so one network blip does
 # not fail the run.
@@ -108,7 +112,7 @@ from_codeboarding_baseline() {
 # whose REMOTE, BASE_SHA and emit_result it uses; always exits.
 save_to_codeboarding_baseline() {
   local branch="$BASELINE_BRANCH" tree="$RUNNER_TEMP/codeboarding-baseline-tree"
-  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files new_tree tip tip_source parent commit now
+  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files new_tree tip tip_source parent commit push_output now
   git_dir="$(git rev-parse --absolute-git-dir)"
   rm -rf "$tree" "$index"
   mkdir -p "$tree"
@@ -154,7 +158,7 @@ CodeBoarding-Config: $CFG_HASH")
       parent=(-p "$tip")
       if [ "$tip_source" = "$BASE_SHA" ] &&
         git diff --quiet -I '"generated_at"' -I '"timestamp"' "$tip" "$new_tree"; then
-        emit_result "$files" false "$BASE_SHA"
+        emit_result "$files" false
         echo "::notice::$branch already holds this analysis of $SYNCED_BRANCH @${BASE_SHA:0:7}."
         exit 0
       fi
@@ -162,7 +166,7 @@ CodeBoarding-Config: $CFG_HASH")
       if [ "$tip_source" != "$BASE_SHA" ]; then
         git fetch -q --depth="$(( CATCHUP_BOUND + 1 ))" "$REMOTE" "$SYNCED_BRANCH"
         if git merge-base --is-ancestor "$BASE_SHA" "$tip_source" 2>/dev/null; then
-          emit_result "$files" false "$BASE_SHA"
+          emit_result "$files" false
           echo "::notice::$branch already holds the analysis of a newer commit, ${tip_source:0:7}; leaving it."
           exit 0
         fi
@@ -171,16 +175,20 @@ CodeBoarding-Config: $CFG_HASH")
     commit="$(git commit-tree "$new_tree" ${parent[@]+"${parent[@]}"} \
       -m "chore(codeboarding): diagram of $SYNCED_BRANCH @${BASE_SHA:0:7}" "${trailers[@]}")"
     # Never forced: the parent is the tip just read, so this only ever fast-forwards.
-    if git push -q "$REMOTE" "$commit:refs/heads/$branch"; then
-      emit_result "$files" true "$BASE_SHA"
+    if push_output="$(git push -q "$REMOTE" "$commit:refs/heads/$branch" 2>&1)"; then
+      emit_result "$files" true
       exit 0
+    fi
+    echo "$push_output" >&2
+    if refused_by_rule "$push_output"; then
+      baseline_fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Add GitHub Actions (or the CodeBoarding app, if github_token is its token) as a bypass actor: https://github.com/CodeBoarding/CodeBoarding-action/blob/main/docs/COMMIT_STRATEGY.md#the-baseline-branch"
     fi
     now="$(git ls-remote "$REMOTE" "refs/heads/$branch" | awk '{print $1; exit}')"
     if [ "$now" = "$tip" ]; then
-      baseline_fail "GitHub refused the push to $branch, most likely because a branch rule protects it. Add the identity sync pushes with (the CodeBoarding app, or GitHub Actions for the default token) as a bypass actor for $branch in the repository's rulesets, and check that github_token may push to it."
+      baseline_fail "GitHub refused the push to $branch. Check that github_token may push to it and that no branch rule covers it."
     fi
   done
-  emit_result "$files" false "$BASE_SHA"
+  emit_result "$files" false
   echo "::notice::Another sync keeps updating $branch; leaving it to that run."
   exit 0
 }

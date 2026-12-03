@@ -392,8 +392,21 @@ runs:
         fi
         exit 1
 
-    # Before the checkout and the engine install, like the credential check: a sync
-    # that could not save its result fails in seconds, not after a full analysis.
+    - name: Configure analysis authentication
+      if: steps.guard.outputs.skip != 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: "$GITHUB_ACTION_PATH/scripts/action/configure-auth.sh"
+
+    # A spent quota stops the run here, in seconds, not at the first model call.
+    - name: Check LLM quota
+      id: quota
+      if: steps.guard.outputs.skip != 'true'
+      shell: bash
+      run: python3 "$GITHUB_ACTION_PATH/scripts/action/quota_check.py"
+
+    # A sync that could not save its result fails here, in seconds, not after a full analysis.
     - name: Check analysis branch
       id: analysis_check
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync'
@@ -454,13 +467,6 @@ runs:
           echo "::error::The installed CodeBoarding CLI cannot start; a dependency it imports is missing."
           exit 1
         }
-
-    - name: Configure analysis authentication
-      if: steps.guard.outputs.skip != 'true'
-      shell: bash
-      env:
-        ACTION_PATH: ${{ github.action_path }}
-      run: "$GITHUB_ACTION_PATH/scripts/action/configure-auth.sh"
 
     - name: Resolve analysis cache keys
       id: state
@@ -543,6 +549,7 @@ runs:
         ANALYSIS_DIR: ${{ steps.sync_analyze.outputs.analysis_dir }}
         CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
         SYNCED_BRANCH: ${{ steps.guard.outputs.synced_branch }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         BASELINE_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
         ENGINE_VERSION: ${{ steps.state.outputs.engine_version }}
         # Recorded with each baseline-branch commit, so a reader can tell which configuration made it.
@@ -553,15 +560,14 @@ runs:
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
 
     # Named for the commit pull requests branch from, so a review that forks there
-    # finds this graph and skips analyzing the base entirely. Published under both
-    # the analyzed commit and the baseline commit written on top, because a pull
-    # request opened either side of that commit has a different merge base.
-    - name: Publish baseline analysis
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.sync_commit.outputs.baseline_sha != '' && steps.state.outputs.cfg_hash != '' && github.server_url == 'https://github.com'
+    # finds this graph and skips analyzing the base entirely. Published whatever the
+    # delivery did, so a refused push does not throw the analysis away.
+    - name: Publish baseline analysis for the analyzed commit
+      if: "!cancelled() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.sync_analyze.outcome == 'success' && steps.state.outputs.cfg_hash != '' && github.server_url == 'https://github.com'"
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: codeboarding-base-${{ steps.state.outputs.cfg_hash }}-${{ steps.sync_commit.outputs.baseline_sha }}
+        name: codeboarding-base-${{ steps.state.outputs.cfg_hash }}-${{ steps.sync_analyze.outputs.analyzed_sha }}
         path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/base
         # Longer than a review's 14 days on purpose, and the margin is the whole
         # point: correctness comes from the renewal check, which republishes any
@@ -572,12 +578,14 @@ runs:
         retention-days: 30
         if-no-files-found: ignore
 
-    - name: Publish baseline analysis for the analyzed commit
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.sync_commit.outputs.analyzed_sha != '' && steps.sync_commit.outputs.analyzed_sha != steps.sync_commit.outputs.baseline_sha && steps.state.outputs.cfg_hash != '' && github.server_url == 'https://github.com'
+    # Also under the commit in_place writes on top of the analyzed one: a pull request
+    # opened either side of that commit has a different merge base.
+    - name: Publish baseline analysis for the baseline commit
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.sync_commit.outputs.baseline_sha != '' && steps.state.outputs.cfg_hash != '' && github.server_url == 'https://github.com'
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: codeboarding-base-${{ steps.state.outputs.cfg_hash }}-${{ steps.sync_commit.outputs.analyzed_sha }}
+        name: codeboarding-base-${{ steps.state.outputs.cfg_hash }}-${{ steps.sync_commit.outputs.baseline_sha }}
         path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/base
         # Longer than a review's 14 days on purpose, and the margin is the whole
         # point: correctness comes from the renewal check, which republishes any
@@ -614,7 +622,7 @@ runs:
         FILES: ${{ steps.sync_commit.outputs.files_written }}
         SAVED_TO: ${{ steps.guard.outputs.analysis_branch || steps.guard.outputs.synced_branch }}
         # A failed sync has no pull request to comment on; the summary is where it says why.
-        FAILURE_REASON: ${{ steps.guard.outputs.failure_reason || steps.analysis_check.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason }}
+        FAILURE_REASON: ${{ steps.guard.outputs.failure_reason || steps.analysis_check.outputs.failure_reason || steps.quota.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason }}
       run: "$GITHUB_ACTION_PATH/scripts/action/sync-summary.sh"
 
     - name: Generate review baseline
@@ -649,6 +657,28 @@ runs:
         # The head step below analyzes with the same credentials, and removes them.
         KEEP_AUTH: 'true'
       run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/review-generate-baseline.sh"'
+
+    # Published before the head is analyzed, so a run that then fails or times out
+    # does not leave the next review to build the base again.
+    # Only a trusted run publishes a base graph: it is named for a commit, so
+    # every pull request forking there would read it, and a fork's analysis must
+    # never be what they read.
+    - name: Publish base analysis
+      id: publish_base
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.review_baseline.outputs.publish_base == 'true' && steps.guard.outputs.is_fork != 'true' && steps.state.outputs.base_name != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.state.outputs.base_name }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/base
+        # Longer than a review's 14 days on purpose, and the margin is the whole
+        # point: correctness comes from the renewal check, which republishes any
+        # base with less than a review's lifetime left, while this surplus
+        # decides how often that fires. Equal lifetimes renew on every run and
+        # publish a base per run rather than per merge base — more storage, not
+        # less. 30 leaves a 16-day reuse window.
+        retention-days: 30
+        if-no-files-found: ignore
 
     - name: Analyze pull request
       id: review_analyze
@@ -685,26 +715,6 @@ runs:
         name: ${{ steps.state.outputs.warmstart_name }}
         path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/warmstart
         retention-days: ${{ inputs.warmstart_retention_days }}
-        if-no-files-found: ignore
-
-    # Only a trusted run publishes a base graph: it is named for a commit, so
-    # every pull request forking there would read it, and a fork's analysis must
-    # never be what they read.
-    - name: Publish base analysis
-      id: publish_base
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.review_baseline.outputs.publish_base == 'true' && steps.guard.outputs.is_fork != 'true' && steps.state.outputs.base_name != '' && github.server_url == 'https://github.com'
-      continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-      with:
-        name: ${{ steps.state.outputs.base_name }}
-        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/base
-        # Longer than a review's 14 days on purpose, and the margin is the whole
-        # point: correctness comes from the renewal check, which republishes any
-        # base with less than a review's lifetime left, while this surplus
-        # decides how often that fires. Equal lifetimes renew on every run and
-        # publish a base per run rather than per merge base — more storage, not
-        # less. 30 leaves a 16-day reuse window.
-        retention-days: 30
         if-no-files-found: ignore
 
     - name: Render review diagram
@@ -973,10 +983,11 @@ runs:
         if-no-files-found: error
         retention-days: 14
 
-    # The head and preview steps remove the credentials themselves; this covers a run that
-    # failed before them, and a setup PR's run, which keeps them for its previews.
+    # The analysis steps remove the credentials themselves; this covers a run that
+    # failed before them (they are configured ahead of the checkout), and a setup PR's
+    # run, which keeps them for its previews.
     - name: Remove analysis credentials
-      if: always() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
+      if: always() && steps.guard.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/action/clear-auth.sh"'
 
@@ -1008,6 +1019,6 @@ runs:
         message: |
           ### CodeBoarding review · failed
 
-          ${{ steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
+          ${{ steps.quota.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
 
           See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).

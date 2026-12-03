@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Starts the hosted credential relay when the resolved plan calls for it.
 #
-# The plan itself was decided by verify-credentials.sh before the checkout; this step only
-# does the part that needs the engine's Python present. A direct-provider run has
-# nothing to do here: its key never leaves the runner.
+# The plan was decided by verify-credentials.sh. The relay is stdlib-only, so it starts
+# before the checkout and the engine install, in time for the quota check. A
+# direct-provider run has nothing to do here: its key never leaves the runner.
 set -euo pipefail
 AUTH_DIR="${RUNNER_TEMP}/codeboarding-auth"
 HOSTED_PROXY_URL="https://auduihjmm4b735zci7vyabuikq0hppqn.lambda-url.us-east-1.on.aws"
