@@ -723,7 +723,8 @@ def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Pat
         if "x-llm-provider" in headers and "x-llm-api-key" not in headers:
             raise Skip("the service cannot call this run's provider")
         keep_bundle(artifact, data)
-        answer = _post(f"{service_url.rstrip('/')}/v1/review-guide", data, headers)
+        # Allow the 20-minute journey Lambda to finish and return its response.
+        answer = _post(f"{service_url.rstrip('/')}/v1/review-guide", data, headers, timeout=21 * 60)
         guide = answer.get("guide")
         if not isinstance(guide, dict):
             raise ValueError("the service returned no guide")
