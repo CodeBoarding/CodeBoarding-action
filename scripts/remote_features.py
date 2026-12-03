@@ -724,11 +724,15 @@ def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Pat
             raise Skip("the service cannot call this run's provider")
         keep_bundle(artifact, data)
         # Allow the 20-minute journey Lambda to finish and return its response.
+        print("Journey analysis: sending /v1/review-guide request; waiting for the service response.")
         answer = _post(f"{service_url.rstrip('/')}/v1/review-guide", data, headers, timeout=21 * 60)
         guide = answer.get("guide")
         if not isinstance(guide, dict):
             raise ValueError("the service returned no guide")
         (artifact / "review_guide.json").write_text(json.dumps(guide, ensure_ascii=False, indent=1))
+        journeys = guide.get("journeys")
+        count = f" ({len(journeys)} journeys)" if isinstance(journeys, list) else ""
+        print(f"Journey analysis: saved review_guide.json{count}.")
     except Exception as error:
         print(f"::notice::review-guide {'skipped' if isinstance(error, Skip) else 'failed'}: {error}")
 
@@ -847,6 +851,7 @@ def _guide_and_architecture(pool, service_url: str, ctx: dict, bearer: dict, env
     architecture's envelope, which records why when neither request went out."""
     try:
         headers = {**bearer, **model_headers(env)}
+        print("Journey analysis: preparing the analysis bundle.")
         guide_request, architecture_request = _requests(ctx, collect(env), env)
     except TooLarge as error:
         print(f"::notice::review-guide skipped: {error}")
