@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -19,11 +20,17 @@ class _Upstream:
     """Answers every request with one status and body, and records what was asked."""
 
     def __init__(self, status: int, body: bytes) -> None:
-        requests: list[tuple[str, str, str]] = []
+        requests: list[dict[str, str | None]] = []
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
-                requests.append((self.path, self.headers.get("Authorization", ""), self.headers.get("Content-Length")))
+                requests.append(
+                    {
+                        "path": self.path,
+                        "authorization": self.headers.get("Authorization"),
+                        "content_length": self.headers.get("Content-Length"),
+                    }
+                )
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -61,12 +68,12 @@ class QuotaCheckTests(unittest.TestCase):
         self.addCleanup(upstream.close)
         return upstream
 
-    def _check(self, **env: str) -> tuple[subprocess.CompletedProcess, str]:
+    def _check(self) -> tuple[subprocess.CompletedProcess, str]:
         output = self.root / "github-output"
         output.write_text("")
         result = subprocess.run(
             ["python3", str(SCRIPT)],
-            env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(output), **env},
+            env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(self.root), "GITHUB_OUTPUT": str(output)},
             capture_output=True,
             text=True,
             check=False,
@@ -80,11 +87,12 @@ class QuotaCheckTests(unittest.TestCase):
         result, output = self._check()
 
         self.assertEqual(result.returncode, 1)
-        self.assertIn("failure_reason=This account's free CodeBoarding quota is used up", output)
+        self.assertIn("failure_reason=Your CodeBoarding quota is used up", output)
+        self.assertIn("https://codeboarding.org/pricing", output)
         self.assertIn("::error title=CodeBoarding LLM quota::", result.stdout)
-        # Asked through the relay, which signs it; no body, so the proxy runs no model.
-        self.assertEqual([path for path, _auth, _length in proxy.requests], ["/models"])
-        self.assertIn(proxy.requests[0][2], (None, "0"))
+        # No body, so the proxy runs no model.
+        self.assertEqual([request["path"] for request in proxy.requests], ["/models"])
+        self.assertIn(proxy.requests[0]["content_length"], (None, "0"))
 
     def test_a_hosted_quota_with_room_lets_the_run_go_on(self) -> None:
         proxy = self._upstream(200, {"data": []})
@@ -132,12 +140,10 @@ class OpenRouterKeyTests(unittest.TestCase):
     """The key's own limit, read in-process so the URL can point at a local server."""
 
     def setUp(self) -> None:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("quota_check", SCRIPT)
-        assert spec and spec.loader
-        self.module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.module)
+        module_spec = importlib.util.spec_from_file_location("quota_check", SCRIPT)
+        assert module_spec and module_spec.loader
+        self.module = importlib.util.module_from_spec(module_spec)
+        module_spec.loader.exec_module(self.module)
         temp_dir = tempfile.TemporaryDirectory()
         self.addCleanup(temp_dir.cleanup)
         self.auth = Path(temp_dir.name)
@@ -146,8 +152,8 @@ class OpenRouterKeyTests(unittest.TestCase):
         (self.auth / "provider-name").write_text("openrouter")
         (self.auth / "env" / "OPENROUTER_API_KEY").write_text("sk-or-user")
 
-    def _verdict(self, data: dict) -> tuple[str | None, list]:
-        upstream = _Upstream(200, json.dumps({"data": data}).encode())
+    def _verdict(self, key_data: dict) -> tuple[str | None, list[dict[str, str | None]]]:
+        upstream = _Upstream(200, json.dumps({"data": key_data}).encode())
         self.addCleanup(upstream.close)
         self.module.OPENROUTER_KEY_URL = f"{upstream.url}/api/v1/key"
         return self.module.verdict(self.auth), upstream.requests
@@ -156,7 +162,8 @@ class OpenRouterKeyTests(unittest.TestCase):
         reason, requests = self._verdict({"limit": 5, "limit_remaining": 0})
 
         self.assertEqual(reason, self.module.KEY_SPENT)
-        self.assertEqual(requests[0][:2], ("/api/v1/key", "Bearer sk-or-user"))
+        self.assertEqual(requests[0]["path"], "/api/v1/key")
+        self.assertEqual(requests[0]["authorization"], "Bearer sk-or-user")
 
     def test_a_key_with_room_or_no_limit_lets_the_run_go_on(self) -> None:
         for remaining in (3.5, None):

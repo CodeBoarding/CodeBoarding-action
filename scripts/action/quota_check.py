@@ -2,8 +2,7 @@
 """Stops a run whose LLM can no longer be called, before any analysis starts.
 
 A spent quota otherwise shows at the first model call, after the static analysis.
-Only a definite "spent" stops the run: a check that cannot reach a verdict leaves the
-analysis to try, as every run did before this existed.
+Only a definite "spent" stops the run; any other answer lets the analysis try.
 """
 
 from __future__ import annotations
@@ -15,12 +14,11 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-DOCS = "https://github.com/CodeBoarding/CodeBoarding-action#authentication-and-providers"
 OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 
 HOSTED_SPENT = (
-    "This account's free CodeBoarding quota is used up for the week, so no analysis ran; it resets weekly. "
-    f"Wait for the reset, or switch to `llm: license` or your own provider key ([how]({DOCS}))."
+    "Your CodeBoarding quota is used up, so no analysis ran. "
+    "Buy a license at https://codeboarding.org/pricing, or wait for the weekly reset."
 )
 KEY_SPENT = (
     "The key in `openrouter_api_key` has reached its OpenRouter spending limit, so no analysis ran. "
@@ -32,8 +30,8 @@ def _get(url: str, headers: dict[str, str] | None = None) -> tuple[int, bytes]:
     try:
         with urlopen(Request(url, headers=headers or {}), timeout=30) as response:  # nosec B310 - fixed URLs
             return response.status, response.read()
-    except HTTPError as response:
-        return response.code, response.read()
+    except HTTPError as error:
+        return error.code, error.read()
 
 
 def verdict(auth_dir: Path) -> str | None:
@@ -41,9 +39,8 @@ def verdict(auth_dir: Path) -> str | None:
     tier = (auth_dir / "tier").read_text(encoding="utf-8").strip()
     env = auth_dir / "env"
     if tier in ("hosted", "license"):
-        # Through the relay, which signs the request as this run. The proxy checks the
-        # quota on every request before forwarding it; one without a body runs no model
-        # and is not metered, so asking costs nothing. Paid licences always pass.
+        # Asked through the relay, which signs the request as this run. The proxy checks
+        # the quota before forwarding; a request without a body runs no model and costs nothing.
         status, _ = _get((env / "OPENROUTER_BASE_URL").read_text(encoding="utf-8").rstrip("/") + "/models")
         if status == 402:
             return HOSTED_SPENT
@@ -57,9 +54,9 @@ def verdict(auth_dir: Path) -> str | None:
     if status != 200:
         print(f"::notice::Could not check the OpenRouter key's limit (HTTP {status}); analyzing anyway.")
         return None
-    # null means the key has no limit.
     remaining = json.loads(body).get("data", {}).get("limit_remaining")
-    if isinstance(remaining, (int, float)) and not isinstance(remaining, bool) and remaining <= 0:
+    # None means the key has no limit.
+    if remaining is not None and remaining <= 0:
         return KEY_SPENT
     return None
 
@@ -67,8 +64,8 @@ def verdict(auth_dir: Path) -> str | None:
 def main() -> int:
     try:
         reason = verdict(Path(os.environ["RUNNER_TEMP"]) / "codeboarding-auth")
-    except Exception as exc:  # best effort: never the reason a run fails
-        print(f"::notice::Could not check the LLM quota ({type(exc).__name__}); analyzing anyway.")
+    except Exception as error:  # best effort: never the reason a run fails
+        print(f"::notice::Could not check the LLM quota ({type(error).__name__}); analyzing anyway.")
         return 0
     if reason is None:
         return 0

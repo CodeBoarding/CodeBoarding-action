@@ -105,7 +105,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         (only,) = self._branch_log()
         self.assertEqual(only.split(), [git(self.remote, "rev-parse", BRANCH)], "the branch must have no parent")
         self.assertEqual(values["committed"], "true")
-        self.assertEqual(values["baseline_sha"], main_before, "artifacts are named for the analysed commit")
+        self.assertEqual(values["baseline_sha"], "", "nothing is written on main to publish under")
         files = set(git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines())
         self.assertEqual(
             files,

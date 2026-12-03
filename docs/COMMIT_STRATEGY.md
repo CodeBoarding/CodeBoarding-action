@@ -42,10 +42,9 @@ about once per merge base rather than once per run. It is published as soon as i
 exists, before the head is analyzed: building a base from scratch can take most of
 a job's time limit, and a run that then fails or times out on the head still saves
 it, so the next review starts from it instead of building it again. There are two
-exceptions to "once per merge base". A
-review artifact references a base by id for its whole retention, so a base about
-to expire inside that window is republished rather than left dangling under a
-review that outlives it. And when no artifact holds the base at all, because the
+exceptions to "once per merge base". A review artifact references a base by id
+for its whole retention, so a base about to expire inside that window is
+republished rather than left dangling under a review that outlives it. And when no artifact holds the base at all, because the
 upload failed or because a fork review publishes nothing, the review artifact
 carries the graph inline and leaves `base_artifact` empty: a reader should prefer
 an inline `base_analysis.json` and fall back to the named artifact — ten runs on one pull request
@@ -79,10 +78,9 @@ never fires.
 | `analysed_files_changed` | string | analysed files whose content hash differs between base and head; `unknown` when the analyses cannot say |
 | `pr_number`, `mode`, `seed_source`, `chain_depth` | string | provenance; nothing rendering a diagram needs them. `mode` is the head's engine mode |
 
-**A sync run** publishes the base graph under the commit it analyzed as soon as
-the analysis succeeds, whether or not delivering it does: a push the remote
-refuses must not throw the analysis away, and the next sync or review catches up
-from the artifact. When delivery writes a baseline commit on top (`in_place`), it
+**A sync run** publishes the base graph under the commit it analyzed whether or
+not delivering it succeeds, so a push the remote refuses does not throw the
+analysis away: the next sync or review catches up from the artifact. When delivery writes a baseline commit on top (`in_place`), it
 is published under that commit too, because a pull request opened either side of
 that commit has a different merge base.
 
@@ -205,8 +203,8 @@ otherwise never be saved. Only an analysis of an older commit than the tip's is
 dropped, so the tip stays the latest diagram. If another sync moved the baseline branch, it builds on that tip once. A push GitHub
 refuses with a branch rule error (`GH006` for branch protection, `GH013` for a
 ruleset) fails the run naming the bypass to add; any other refusal while the tip
-did not move fails it asking to check the token. Either way the analysis is
-already published as an artifact.
+did not move fails it asking to check the token. On github.com the analysis is
+still published as an artifact.
 
 The tip is compared just before the push, not in the same transaction: if a sync
 of a newer commit lands in that window, the push is no longer a fast-forward and

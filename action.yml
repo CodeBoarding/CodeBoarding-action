@@ -399,17 +399,14 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: "$GITHUB_ACTION_PATH/scripts/action/configure-auth.sh"
 
-    # Before the checkout and the engine install, like the credential check. A spent
-    # quota otherwise shows at the first model call, after the static analysis, which on
-    # a large repository is most of an hour in.
+    # A spent quota stops the run here, in seconds, not at the first model call.
     - name: Check LLM quota
       id: quota
       if: steps.guard.outputs.skip != 'true'
       shell: bash
       run: python3 "$GITHUB_ACTION_PATH/scripts/action/quota_check.py"
 
-    # Before the checkout and the engine install, like the credential check: a sync
-    # that could not save its result fails in seconds, not after a full analysis.
+    # A sync that could not save its result fails here, in seconds, not after a full analysis.
     - name: Check analysis branch
       id: analysis_check
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync'
@@ -552,6 +549,7 @@ runs:
         ANALYSIS_DIR: ${{ steps.sync_analyze.outputs.analysis_dir }}
         CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
         SYNCED_BRANCH: ${{ steps.guard.outputs.synced_branch }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         BASELINE_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
         ENGINE_VERSION: ${{ steps.state.outputs.engine_version }}
         # Recorded with each baseline-branch commit, so a reader can tell which configuration made it.
@@ -563,8 +561,7 @@ runs:
 
     # Named for the commit pull requests branch from, so a review that forks there
     # finds this graph and skips analyzing the base entirely. Published whatever the
-    # delivery did: a refused push must not throw away an hour of analysis, and the
-    # next sync or review catches up from this artifact instead of starting over.
+    # delivery did, so a refused push does not throw the analysis away.
     - name: Publish baseline analysis for the analyzed commit
       if: "!cancelled() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.sync_analyze.outcome == 'success' && steps.state.outputs.cfg_hash != '' && github.server_url == 'https://github.com'"
       continue-on-error: true
@@ -581,10 +578,10 @@ runs:
         retention-days: 30
         if-no-files-found: ignore
 
-    # Also under the baseline commit written on top, which only exists once delivered:
-    # a pull request opened either side of that commit has a different merge base.
-    - name: Publish baseline analysis
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.sync_commit.outputs.baseline_sha != '' && steps.sync_commit.outputs.baseline_sha != steps.sync_analyze.outputs.analyzed_sha && steps.state.outputs.cfg_hash != '' && github.server_url == 'https://github.com'
+    # Also under the commit in_place writes on top of the analyzed one: a pull request
+    # opened either side of that commit has a different merge base.
+    - name: Publish baseline analysis for the baseline commit
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.sync_commit.outputs.baseline_sha != '' && steps.state.outputs.cfg_hash != '' && github.server_url == 'https://github.com'
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
@@ -661,9 +658,8 @@ runs:
         KEEP_AUTH: 'true'
       run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/review-generate-baseline.sh"'
 
-    # Published as soon as it exists, ahead of the head analysis: a base built from
-    # scratch can take most of the job's time, and a run that then fails or times
-    # out on the head must not leave the next review to build it again.
+    # Published before the head is analyzed, so a run that then fails or times out
+    # does not leave the next review to build the base again.
     # Only a trusted run publishes a base graph: it is named for a commit, so
     # every pull request forking there would read it, and a fork's analysis must
     # never be what they read.
