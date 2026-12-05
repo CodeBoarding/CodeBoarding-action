@@ -392,21 +392,8 @@ runs:
         fi
         exit 1
 
-    - name: Configure analysis authentication
-      if: steps.guard.outputs.skip != 'true'
-      shell: bash
-      env:
-        ACTION_PATH: ${{ github.action_path }}
-      run: "$GITHUB_ACTION_PATH/scripts/action/configure-auth.sh"
-
-    # A spent quota stops the run here, in seconds, not at the first model call.
-    - name: Check LLM quota
-      id: quota
-      if: steps.guard.outputs.skip != 'true'
-      shell: bash
-      run: python3 "$GITHUB_ACTION_PATH/scripts/action/quota_check.py"
-
-    # A sync that could not save its result fails here, in seconds, not after a full analysis.
+    # Before the checkout and the engine install, like the credential check: a sync
+    # that could not save its result fails in seconds, not after a full analysis.
     - name: Check analysis branch
       id: analysis_check
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync'
@@ -467,6 +454,13 @@ runs:
           echo "::error::The installed CodeBoarding CLI cannot start; a dependency it imports is missing."
           exit 1
         }
+
+    - name: Configure analysis authentication
+      if: steps.guard.outputs.skip != 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+      run: "$GITHUB_ACTION_PATH/scripts/action/configure-auth.sh"
 
     - name: Resolve analysis cache keys
       id: state
@@ -622,7 +616,7 @@ runs:
         FILES: ${{ steps.sync_commit.outputs.files_written }}
         SAVED_TO: ${{ steps.guard.outputs.analysis_branch || steps.guard.outputs.synced_branch }}
         # A failed sync has no pull request to comment on; the summary is where it says why.
-        FAILURE_REASON: ${{ steps.guard.outputs.failure_reason || steps.analysis_check.outputs.failure_reason || steps.quota.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason }}
+        FAILURE_REASON: ${{ steps.guard.outputs.failure_reason || steps.analysis_check.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason }}
       run: "$GITHUB_ACTION_PATH/scripts/action/sync-summary.sh"
 
     - name: Generate review baseline
@@ -983,11 +977,10 @@ runs:
         if-no-files-found: error
         retention-days: 14
 
-    # The analysis steps remove the credentials themselves; this covers a run that
-    # failed before them (they are configured ahead of the checkout), and a setup PR's
-    # run, which keeps them for its previews.
+    # The head and preview steps remove the credentials themselves; this covers a run that
+    # failed before them, and a setup PR's run, which keeps them for its previews.
     - name: Remove analysis credentials
-      if: always() && steps.guard.outputs.skip != 'true'
+      if: always() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/action/clear-auth.sh"'
 
@@ -1019,6 +1012,6 @@ runs:
         message: |
           ### CodeBoarding review · failed
 
-          ${{ steps.quota.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
+          ${{ steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
 
           See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
