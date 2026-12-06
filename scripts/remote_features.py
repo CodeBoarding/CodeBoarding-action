@@ -128,6 +128,13 @@ MERGE_RISK_FIELDS = ("filename", "additions", "deletions", "patch")
 # preset, so its patches go before compressing rather than after.
 MERGE_RISK_PRESET = 1
 MERGE_RISK_PATCH_RATIO = 10
+# Why the checklist did not run, worded for the log; a code the service adds later reads as itself.
+MERGE_RISK_UNCHECKED = {
+    "no_patches": "the diff was too large to send",
+    "no_model": "no model was available to answer it",
+    "quota": "the model's quota ran out",
+    "timeout": "the model took too long to answer",
+}
 # The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
 MAX_MARKER_CHARS = 8_000
 
@@ -849,12 +856,8 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
             if isinstance(answer.get(step), str):
                 result[step] = answer[step]
         if "unchecked" in result:
-            if not source:
-                why = "source is off for this workflow"
-            elif result["unchecked"] == "no_patches":
-                why = "the diff was too large to send"
-            else:
-                why = result["unchecked"]
+            code = result["unchecked"]
+            why = MERGE_RISK_UNCHECKED.get(code, code) if source else "source is off for this workflow"
             print(f"::notice::merge-risk checklist did not run ({why}): the level reads as not assessed")
         elif result["facts"]["patches"] != "all":
             print("::notice::merge-risk read some of the patches: GitHub left some out")

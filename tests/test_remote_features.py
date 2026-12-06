@@ -752,7 +752,11 @@ class MergeRiskTests(_ServiceCase):
         self.env["CLOSED_FEATURES_SOURCE"] = "true"
         _, printed = self.run_logged(_answer)
         self.assertFalse([line for line in printed if "merge-risk" in line])
-        for code, why in (("no_patches", "the diff was too large to send"), ("no_model", "no_model")):
+        for code, why in (
+            ("no_patches", "the diff was too large to send"),
+            ("no_model", "no model was available to answer it"),
+            ("a_new_code", "a_new_code"),
+        ):
             answer = {**unchecked, "unchecked": code}
             _, printed = self.run_logged(
                 lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body)
