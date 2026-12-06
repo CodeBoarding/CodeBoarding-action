@@ -385,8 +385,9 @@ class SyncDeliveryTests(unittest.TestCase):
     def _git(self, cwd: Path, *args: str) -> str:
         return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=True).stdout.strip()
 
-    def test_it_publishes_the_analysis_under_both_commits(self) -> None:
+    def _deliver(self, **env: str) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
         output = self.root / "github-output"
+        output.write_text("", encoding="utf-8")
         result = subprocess.run(
             [str(ROOT / "scripts" / "action" / "deliver-sync.sh")],
             env={
@@ -401,19 +402,51 @@ class SyncDeliveryTests(unittest.TestCase):
                 "GITHUB_TOKEN": "unused",
                 "REPOSITORY": "owner/repo",
                 "SYNCED_BRANCH": "main",
+                **env,
             },
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-
         values = dict(line.split("=", 1) for line in output.read_text(encoding="utf-8").splitlines() if "=" in line)
+        return result, values
+
+    def _protect_main(self) -> None:
+        hook = self.remote / "hooks" / "pre-receive"
+        hook.write_text(
+            '#!/bin/sh\necho "error: GH006: Protected branch update failed for refs/heads/main." >&2\nexit 1\n',
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+
+    def test_it_publishes_the_analysis_under_both_commits(self) -> None:
+        result, values = self._deliver()
+
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         self.assertEqual(values["committed"], "true")
-        baseline_sha = self._git(self.checkout, "rev-parse", "HEAD")
         # The analysis describes the tree it ran on and the baseline commit
         # written on top, which differs only in files the fingerprint ignores.
         # A pull request branched either side of that commit must hit the cache.
-        self.assertEqual(values["baseline_sha"], baseline_sha)
-        self.assertEqual(values["analyzed_sha"], self.analyzed_sha)
-        self.assertNotEqual(values["baseline_sha"], values["analyzed_sha"])
+        self.assertEqual(values["baseline_sha"], self._git(self.checkout, "rev-parse", "HEAD"))
+        self.assertNotEqual(values["baseline_sha"], self.analyzed_sha)
+
+    def test_a_protected_default_branch_says_to_save_the_analysis_elsewhere(self) -> None:
+        self._protect_main()
+
+        result, values = self._deliver(DEFAULT_BRANCH="main")
+
+        self.assertNotEqual(result.returncode, 0)
+        reason = values["failure_reason"]
+        self.assertIn("Remove `codeboarding_analysis_location: in_place`", reason)
+        self.assertIn("#keep-the-baseline-current", reason)
+        self.assertIn(f"::error::{reason}", result.stdout)
+
+    def test_a_protected_branch_other_than_the_default_names_the_bypass(self) -> None:
+        # codeboarding/baseline holds only the default branch's analysis, so moving there fails too.
+        self._protect_main()
+
+        result, values = self._deliver(DEFAULT_BRANCH="trunk")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("bypass actor", values["failure_reason"])
+        self.assertNotIn("codeboarding_analysis_location", values["failure_reason"])

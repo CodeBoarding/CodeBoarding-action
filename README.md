@@ -45,7 +45,7 @@ jobs:
        startsWith(github.event.comment.body, '/codeboarding') &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     permissions:
       contents: read
       actions: read        # download the analysis an earlier run published
@@ -60,7 +60,7 @@ jobs:
   sync:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     permissions:
       contents: write
       actions: read        # catch up from an analysis a review saved
@@ -71,6 +71,8 @@ jobs:
           mode: sync
           llm: hosted
 ```
+
+A first analysis of a large repository, around a million lines, can take over an hour, hence `timeout-minutes: 180`; GitHub bills the minutes used, not the limit.
 
 Both jobs use the default `codeboarding_analysis_location`, so review always reads the analysis where sync saves it. If you set it, set it in both jobs. Keep both jobs in this one file: a repository running CodeBoarding from more than one workflow file is an [older setup](#moving-an-existing-setup), which the CodeBoarding dashboard flags and offers to fold into one.
 
@@ -380,7 +382,7 @@ Off by default. With `problem_history: 'true'` on the sync job, every sync (a pu
   sync:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     permissions:
       contents: write        # also writes codeboarding/briefing
       actions: read          # also reads merged pull requests' review artifacts

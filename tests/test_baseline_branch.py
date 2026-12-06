@@ -105,7 +105,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         (only,) = self._branch_log()
         self.assertEqual(only.split(), [git(self.remote, "rev-parse", BRANCH)], "the branch must have no parent")
         self.assertEqual(values["committed"], "true")
-        self.assertEqual(values["baseline_sha"], main_before, "artifacts are named for the analysed commit")
+        self.assertEqual(values["baseline_sha"], "", "nothing is written on main to publish under")
         files = set(git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines())
         self.assertEqual(
             files,
@@ -165,11 +165,14 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         )
         hook.chmod(0o755)
 
-        result, _values = self._deliver(expect_ok=False)
+        result, values = self._deliver(expect_ok=False)
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(f"GitHub refused the push to {BRANCH}", result.stdout)
         self.assertIn("bypass actor", result.stdout)
+        # The sync summary repeats it, so it says why without opening the log.
+        self.assertIn("a ruleset or branch protection covers it", values["failure_reason"])
+        self.assertIn("COMMIT_STRATEGY.md#the-baseline-branch", values["failure_reason"])
 
     def _check(self, synced: str) -> subprocess.CompletedProcess:
         (self.root / "check-output").write_text("", encoding="utf-8")
@@ -477,9 +480,11 @@ class BaselineBranchReadTests(unittest.TestCase):
         self.assertNotEqual(base["components"], ["stale"])
 
     def test_sync_continues_from_the_branch_tip(self) -> None:
-        self._analyze(ANALYSIS_KIND="sync")
+        values = self._analyze(ANALYSIS_KIND="sync")
 
         self.assertEqual(self._modes(), ["incremental"])
+        # Named before delivery, so the analysis is published even when delivery fails.
+        self.assertEqual(values["analyzed_sha"], git(self.checkout, "rev-parse", "HEAD"))
 
     def test_sync_replaces_the_committed_state_with_the_branch_tip(self) -> None:
         # Switching from push: the checkout still holds the old committed baseline.
