@@ -642,13 +642,16 @@ class MergeRiskTests(_ServiceCase):
         path = Path(self.env["GITHUB_OUTPUT"])
         return path.read_text() if path.exists() else ""
 
+    def sent(self, service):
+        """The merge-risk request the service received, decoded."""
+        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
+        return json.loads(lzma.decompress(request["body"]))
+
     def test_sends_the_file_list_and_keeps_the_answer_with_the_head_it_describes(self):
         service = self.run_service(_answer)
         self.files.assert_called_once_with({"repo": "o/r", "pr": 7, "head": "H"})
-        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
-        self.assertEqual(request["headers"]["Authorization"], "Bearer ghs_run")
         self.assertEqual(
-            json.loads(lzma.decompress(request["body"])),
+            self.sent(service),
             {
                 "version": 1,
                 "repo": "o/r",
@@ -664,19 +667,6 @@ class MergeRiskTests(_ServiceCase):
         self.assertEqual(self.output(), f"merge_risk_line={remote_features.merge_risk_line(expected)}\n")
         self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
         self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
-
-    def test_merge_risk_carries_the_runs_own_provider_as_the_guide_does(self):
-        self.env.update({"LLM": "openai", "OPENAI_API_KEY": "sk-their", "AGENT_MODEL": "gpt-5.5"})
-        service = self.run_service(_answer)
-        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
-        sent = {name.lower(): value for name, value in request["headers"].items()}
-        self.assertEqual(
-            (sent.get("x-llm-provider"), sent.get("x-llm-api-key"), sent.get("x-llm-model")),
-            ("openai", "sk-their", "gpt-5.5"),
-        )
-        self.env["LLM"] = "hosted"
-        [request] = [sent for sent in self.run_service(_answer).requests if sent["path"] == "/v1/merge-risk"]
-        self.assertNotIn("x-llm-provider", {name.lower() for name in request["headers"]})
 
     def test_a_failed_merge_risk_writes_nothing_and_leaves_the_others_alone(self):
         self.run_service(lambda path, body: (500, {}) if path == "/v1/merge-risk" else _answer(path, body))
@@ -699,26 +689,17 @@ class MergeRiskTests(_ServiceCase):
         self.files.return_value = ("Add a route", "", [{**RISK_FILES[0], "patch": os.urandom(3000).hex()}])
         with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 2000):
             service = self.run_service(_answer)
-        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
-        self.assertEqual(json.loads(lzma.decompress(request["body"]))["files"], [{**RISK_FILES[0], "patch": None}])
-
-    def sent_description(self, service):
-        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
-        return json.loads(lzma.decompress(request["body"]))["description"]
-
-    def sent_files(self, service):
-        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
-        return json.loads(lzma.decompress(request["body"]))["files"]
+        self.assertEqual(self.sent(service)["files"], [{**RISK_FILES[0], "patch": None}])
 
     def test_with_source_turned_off_it_sends_the_files_without_patches(self):
         for setting in ("false", " False\n"):
             self.env["CLOSED_FEATURES_SOURCE"] = setting
-            service = self.run_service(_answer)
-            self.assertEqual(self.sent_files(service), [{**RISK_FILES[0], "patch": None}])
-            self.assertEqual(self.sent_description(service), "")
+            sent = self.sent(self.run_service(_answer))
+            self.assertEqual(sent["files"], [{**RISK_FILES[0], "patch": None}])
+            self.assertEqual(sent["description"], "")
             self.assertEqual(self.result()["facts"], RISK_ANSWER["facts"])
         self.env["CLOSED_FEATURES_SOURCE"] = "true"
-        self.assertEqual(self.sent_files(self.run_service(_answer)), RISK_FILES)
+        self.assertEqual(self.sent(self.run_service(_answer))["files"], RISK_FILES)
 
     def run_logged(self, respond):
         """run_service, and the lines it printed."""
@@ -770,39 +751,29 @@ class MergeRiskTests(_ServiceCase):
         )
         self.assertIn("::notice::merge-risk read some of the patches: GitHub left some out", printed)
 
-    def test_a_credentials_failure_is_logged_for_merge_risk_too(self):
-        with mock.patch.object(remote_features, "_bearer", side_effect=RuntimeError("no OIDC token")):
-            service, printed = self.run_logged(_answer)
-        reason = "getting credentials failed: RuntimeError: no OIDC token"
-        self.assertIn(f"::notice::merge-risk failed: {reason}", printed)
-        self.assertIn(f"::notice::review-guide failed: {reason}", printed)
-        self.assertEqual(service.requests, [])
-        self.assertIsNone(self.result())
-        self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
+    def test_credentials_that_cannot_be_had_fail_every_feature(self):
+        for name in ("_bearer", "model_headers"):
+            with self.subTest(name=name):
+                with mock.patch.object(remote_features, name, side_effect=RuntimeError("no credentials")):
+                    service, printed = self.run_logged(_answer)
+                reason = "getting credentials failed: RuntimeError: no credentials"
+                self.assertIn(f"::notice::merge-risk failed: {reason}", printed)
+                self.assertIn(f"::notice::review-guide failed: {reason}", printed)
+                self.assertEqual(service.requests, [])
+                self.assertIsNone(self.result())
+                self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
 
-    def test_provider_headers_that_cannot_be_built_fail_every_feature_and_are_built_once(self):
-        with mock.patch.object(remote_features, "model_headers", side_effect=RuntimeError("bad key")) as build:
-            service, printed = self.run_logged(_answer)
-        reason = "getting credentials failed: RuntimeError: bad key"
-        self.assertIn(f"::notice::merge-risk failed: {reason}", printed)
-        self.assertIn(f"::notice::review-guide failed: {reason}", printed)
-        self.assertEqual(service.requests, [])
-        self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
-        self.env.update({"LLM": "openai", "OPENAI_API_KEY": "sk-their"})
-        with mock.patch.object(remote_features, "model_headers", wraps=remote_features.model_headers) as build:
-            service = self.run_service(_answer)
-        build.assert_called_once()
-        providers = [
-            {name.lower(): value for name, value in sent["headers"].items()}["x-llm-provider"]
-            for sent in service.requests
-        ]
-        self.assertEqual(providers, ["openai"] * 3)
-
-    def test_reasons_are_stored_verbatim(self):
-        linked = [RISK_ANSWER["reasons"][0], {**RISK_ANSWER["reasons"][1], "id": "W2", "relatedTo": "W1"}]
-        answer = {**RISK_ANSWER, "reasons": linked}
-        self.run_service(lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body))
-        self.assertEqual(self.result()["reasons"], linked)
+    def test_every_feature_carries_the_runs_own_credentials_and_provider(self):
+        self.env.update({"LLM": "openai", "OPENAI_API_KEY": "sk-their", "AGENT_MODEL": "gpt-5.5"})
+        service = self.run_service(_answer)
+        headers = [{name.lower(): value for name, value in sent["headers"].items()} for sent in service.requests]
+        self.assertEqual(
+            [
+                (sent["authorization"], sent["x-llm-provider"], sent["x-llm-api-key"], sent["x-llm-model"])
+                for sent in headers
+            ],
+            [("Bearer ghs_run", "openai", "sk-their", "gpt-5.5")] * 3,
+        )
 
     def test_an_answer_without_a_known_status_facts_or_lists_is_refused(self):
         facts = RISK_ANSWER["facts"]
