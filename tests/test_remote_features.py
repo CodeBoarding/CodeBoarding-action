@@ -431,7 +431,7 @@ class _ServiceCase(unittest.TestCase):
             ("call_graph", {"return_value": {"nodes": {}, "edges": []}}),
             ("read_analysis", {"return_value": (_analysis([]), {})}),
             # MergeRiskTests gives the pull request some files.
-            ("merge_risk_files", {"side_effect": remote_features.Skip("no files in this stub")}),
+            ("merge_risk_pull", {"side_effect": remote_features.Skip("no files in this stub")}),
         ):
             patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
@@ -628,7 +628,7 @@ class MergeRiskTests(_ServiceCase):
     def setUp(self):
         super().setUp()
         patch = mock.patch.object(
-            remote_features, "merge_risk_files", return_value=("Add a route", "Adds GET /items.", RISK_FILES)
+            remote_features, "merge_risk_pull", return_value=("Add a route", "Adds GET /items.", RISK_FILES)
         )
         self.files = patch.start()
         self.addCleanup(patch.stop)
@@ -883,7 +883,7 @@ class MergeRiskTests(_ServiceCase):
         self.assertLess(elapsed, 5)
 
 
-class MergeRiskFilesTests(unittest.TestCase):
+class MergeRiskPullTests(unittest.TestCase):
     """The file list is the pull request's, page by page, and only while its head is the run's."""
 
     def test_reads_every_page_and_keeps_the_fields_the_service_reads(self):
@@ -898,7 +898,7 @@ class MergeRiskFilesTests(unittest.TestCase):
             return pages[path.rsplit("&", 1)[1]]
 
         with mock.patch.object(remote_features, "_github_json", side_effect=github):
-            title, description, files = remote_features.merge_risk_files({"repo": "o/r", "pr": 7, "head": "H"})
+            title, description, files = remote_features.merge_risk_pull({"repo": "o/r", "pr": 7, "head": "H"})
         self.assertEqual((title, description, len(files)), ("Add files", "Why.", 130))
         self.assertEqual(files[129], {"filename": "f129.py", "additions": 129, "deletions": 0, "patch": None})
 
@@ -908,7 +908,7 @@ class MergeRiskFilesTests(unittest.TestCase):
 
         with mock.patch.object(remote_features, "_github_json", side_effect=github):
             with self.assertRaises(remote_features.Skip):
-                remote_features.merge_risk_files({"repo": "o/r", "pr": 7, "head": "H"})
+                remote_features.merge_risk_pull({"repo": "o/r", "pr": 7, "head": "H"})
 
 
 class MergeRiskLineTests(unittest.TestCase):

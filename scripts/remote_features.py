@@ -741,7 +741,7 @@ def run_architecture(service_url: str, ctx: dict, data: bytes, headers: dict) ->
         return _no_architecture(ctx, "skipped" if isinstance(error, Skip) else "failed", str(error))
 
 
-def merge_risk_files(ctx: dict) -> tuple[str, str, list[dict]]:
+def merge_risk_pull(ctx: dict) -> tuple[str, str, list[dict]]:
     """The pull request's title, description and changed files as GitHub lists them (at most 3,000, a very large
     file without its patch), or Skip when the head moved on, since a newer run answers for that head."""
     files: list[dict] = []
@@ -809,7 +809,7 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
     the step's `merge_risk_line` output. It needs neither the analysis nor the guide, so it runs whatever
     happens to them, and a failure is one line in the log."""
     try:
-        title, description, files = merge_risk_files(ctx)
+        title, description, files = merge_risk_pull(ctx)
         source = source_allowed(env)
         # With source off the description stays on the runner too: it can quote code.
         data = merge_risk_request(ctx, title, description if source else "", files, source)
