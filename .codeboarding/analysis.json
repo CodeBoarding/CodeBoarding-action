@@ -1,49 +1,41 @@
 {
  "metadata":{
-  "generated_at":"2026-12-06T16:57:51.086092+00:00",
-  "source_tree_hash":"514aa3b0d43f946491edd48be17645f180f93ceb66a4b741d92fb4f50d7c1b45",
+  "generated_at":"2026-12-06T23:12:53.997277+00:00",
+  "source_tree_hash":"557fb6880172ab35e9662409c24eec2256fecb1231035e4383b6b7e54ba8cc37",
   "repo_name":".codeboarding-target",
   "depth_level":1,
   "depth_cap":2,
   "file_coverage_summary":{"total_files":69,"analyzed":6,"not_analyzed":63,"not_analyzed_by_reason":{"other":39,"codeboardingignore":24}},
   "tree_spec":{
-   "version":4,
-   "grouper":"affinity",
-   "machinery":[],
+   "version":5,
    "scopes":{
     "root":{
-     "axis":"island",
-     "rung":"island",
+     "rung":"folders",
      "leaf_reason":"",
      "last_id":2,
      "rules":[
-      {
-       "id":"1",
-       "name":"Other files",
-       "origin":"island",
-       "prefixes":[["scripts","action","credential_check.py"],["scripts","analyze_repository.py"],["scripts","diff_to_mermaid.py"],["scripts","oidc_relay.py"]],
-       "fallback_prefixes":[["scripts"]]
-      },
-      {
-       "id":"2",
-       "name":"problem_history",
-       "origin":"grouped",
-       "prefixes":[["scripts","problem_history.py"],["scripts","remote_features.py"]],
-       "terms":["problem","remote"],
-       "parts":[
-        {"id":"","name":"problem_history","origin":"file","prefixes":[["scripts","problem_history.py"]]},
-        {"id":"","name":"remote_features","origin":"file","prefixes":[["scripts","remote_features.py"]]}
-       ]
-      }
+      {"id":"1","name":"files in this folder","origin":"folders","fallback_prefixes":[["scripts"]]},
+      {"id":"2","name":"action/","origin":"folders","prefixes":[["scripts","action"]]}
      ]
     },
-    "1":{"axis":"","rung":"leaf","leaf_reason":"small: 4 units, at most 7; nothing to un-merge","last_id":0,"rules":[]},
-    "2":{"axis":"","rung":"leaf","leaf_reason":"small: 2 units, at most 7; un-merge failed the guard","last_id":0,"rules":[]}
+    "1":{
+     "rung":"files",
+     "leaf_reason":"",
+     "last_id":5,
+     "rules":[
+      {"id":"1.1","name":"remote_features.py","origin":"files","prefixes":[["scripts","remote_features.py"]]},
+      {"id":"1.2","name":"problem_history.py","origin":"files","prefixes":[["scripts","problem_history.py"]]},
+      {"id":"1.3","name":"diff_to_mermaid.py","origin":"files","prefixes":[["scripts","diff_to_mermaid.py"]]},
+      {"id":"1.4","name":"oidc_relay.py","origin":"files","prefixes":[["scripts","oidc_relay.py"]]},
+      {"id":"1.5","name":"analyze_repository.py","origin":"files","prefixes":[["scripts","analyze_repository.py"]]}
+     ]
+    },
+    "2":{"rung":"leaf","leaf_reason":"one file","last_id":0,"rules":[]}
    }
   },
   "format_version":"v1"
  },
- "description":"Provides GitHub Actions execution scripts for CodeBoarding workflows, encompassing preflight credential checks, analysis runner orchestration, visual Mermaid diff rendering, loopback OIDC token relays, and integration with remote CodeBoarding review and problem ledger services.",
+ "description":"This scope provides execution and integration utilities that drive the CodeBoarding GitHub Action. These scripts validate user and provider credentials, run local OIDC token relays to authenticate with hosted proxies, invoke CLI analysis commands and verify their JSON output, render visual Mermaid diff diagrams for pull request reviews, and communicate with external services to assess merge risk and maintain problem history ledgers.",
  "files":{
   "scripts/action/credential_check.py":{
    "content_hash":"26bf0dbf16311140",
@@ -264,16 +256,10 @@
  },
  "components":[
   {
-   "name":"Action Execution And Relay",
+   "name":"Analysis and Reporting Utilities",
    "component_id":"1",
-   "description":"Coordinates repository analysis execution, LLM credential validation, diff visualization, and OIDC token relay.",
+   "description":"Orchestrates repository analysis execution, generates architectural diff diagrams, relays OIDC authentication tokens, and synchronizes remote review features.",
    "key_entities":[
-    {
-     "qualified_name":"scripts.action.credential_check.resolve",
-     "reference_file":"scripts/action/credential_check.py",
-     "reference_start_line":261,
-     "reference_end_line":328
-    },
     {"qualified_name":"scripts.analyze_repository.main","reference_file":"scripts/analyze_repository.py","reference_start_line":130,"reference_end_line":174},
     {
      "qualified_name":"scripts.diff_to_mermaid.load_analysis",
@@ -281,36 +267,13 @@
      "reference_start_line":117,
      "reference_end_line":134
     },
-    {"qualified_name":"scripts.oidc_relay.RelayServer","reference_file":"scripts/oidc_relay.py","reference_start_line":155,"reference_end_line":161}
+    {"qualified_name":"scripts.oidc_relay.RelayServer","reference_file":"scripts/oidc_relay.py","reference_start_line":155,"reference_end_line":161},
+    {"qualified_name":"scripts.remote_features.call_graph","reference_file":"scripts/remote_features.py","reference_start_line":214,"reference_end_line":233},
+    {"qualified_name":"scripts.problem_history.GitHub","reference_file":"scripts/problem_history.py","reference_start_line":154,"reference_end_line":192}
    ],
-   "source_cluster_ids":["0","1","2","3"],
-   "can_expand":false,
+   "source_cluster_ids":["1","2","3","4","5"],
+   "can_expand":true,
    "file_methods":[
-    "BL_Hn5EW47i7",
-    "y_N3ypbETHzC",
-    "tFPBfoUxxUsu",
-    "D5LaxkcDXFeV",
-    "RNdQbdLXbW3n",
-    "Vl0R2cnnvk0e",
-    "2rvMt_gaDgiz",
-    "U0CkDBmVrllf",
-    "g2FHQLMnyKhY",
-    "zAR_FZBjWECc",
-    "oFQJMZ9xlbj0",
-    "3pU9zl_iEGKl",
-    "l7W5IYftD5Oh",
-    "SvuVsYx2NrZh",
-    "oHu1A0-S46bB",
-    "cWsopUD-iZ8S",
-    "VuV_4yoUGynV",
-    "taVlCvGumFk0",
-    "xHNzt6EHt-eW",
-    "iEmwAAoDRfPB",
-    "apoHxnGZbrn2",
-    "yos07msCdqbU",
-    "SzWnQY-8ZS9Y",
-    "1opxbdaqW8io",
-    "2uAQUkmqMJfC",
     "a21wnclUp8t_",
     "2THeQc6hkC5N",
     "JUp5i965PowD",
@@ -368,23 +331,7 @@
     "Gxb9ZJCNDVzT",
     "iHTyMFL6cvGF",
     "JItZfWAgwt2C",
-    "Lb_LPCpOaj33"
-   ],
-   "components":[],
-   "components_relations":[]
-  },
-  {
-   "name":"Remote Analysis Integration",
-   "component_id":"2",
-   "description":"Interfaces with the remote CodeBoarding service to submit review analyses, manage problem history, and evaluate merge risks.",
-   "key_entities":[
-    {"qualified_name":"scripts.problem_history.issue_facts","reference_file":"scripts/problem_history.py","reference_start_line":297,"reference_end_line":335},
-    {"qualified_name":"scripts.remote_features.call_graph","reference_file":"scripts/remote_features.py","reference_start_line":214,"reference_end_line":233},
-    {"qualified_name":"scripts.remote_features._github","reference_file":"scripts/remote_features.py","reference_start_line":153,"reference_end_line":176}
-   ],
-   "source_cluster_ids":["4","5"],
-   "can_expand":false,
-   "file_methods":[
+    "Lb_LPCpOaj33",
     "b7gOxGaiOpxG",
     "gBXG4zsu5S5C",
     "RX9oFvN0jGlv",
@@ -482,6 +429,62 @@
     "HxH1Km8rIeTR",
     "cSzFW5Ghn6F4",
     "2gC5kZNJFnTp"
+   ],
+   "components":[],
+   "components_relations":[]
+  },
+  {
+   "name":"LLM Credential Validation",
+   "component_id":"2",
+   "description":"Validates and resolves model provider credentials, license keys, and runner environment settings to guard GitHub Action workflow executions.",
+   "key_entities":[
+    {
+     "qualified_name":"scripts.action.credential_check.resolve",
+     "reference_file":"scripts/action/credential_check.py",
+     "reference_start_line":261,
+     "reference_end_line":328
+    },
+    {
+     "qualified_name":"scripts.action.credential_check.ConfigError",
+     "reference_file":"scripts/action/credential_check.py",
+     "reference_start_line":59,
+     "reference_end_line":73
+    },
+    {
+     "qualified_name":"scripts.action.credential_check.read_inputs",
+     "reference_file":"scripts/action/credential_check.py",
+     "reference_start_line":141,
+     "reference_end_line":151
+    }
+   ],
+   "source_cluster_ids":["0"],
+   "can_expand":false,
+   "file_methods":[
+    "BL_Hn5EW47i7",
+    "y_N3ypbETHzC",
+    "tFPBfoUxxUsu",
+    "D5LaxkcDXFeV",
+    "RNdQbdLXbW3n",
+    "Vl0R2cnnvk0e",
+    "2rvMt_gaDgiz",
+    "U0CkDBmVrllf",
+    "g2FHQLMnyKhY",
+    "zAR_FZBjWECc",
+    "oFQJMZ9xlbj0",
+    "3pU9zl_iEGKl",
+    "l7W5IYftD5Oh",
+    "SvuVsYx2NrZh",
+    "oHu1A0-S46bB",
+    "cWsopUD-iZ8S",
+    "VuV_4yoUGynV",
+    "taVlCvGumFk0",
+    "xHNzt6EHt-eW",
+    "iEmwAAoDRfPB",
+    "apoHxnGZbrn2",
+    "yos07msCdqbU",
+    "SzWnQY-8ZS9Y",
+    "1opxbdaqW8io",
+    "2uAQUkmqMJfC"
    ],
    "components":[],
    "components_relations":[]
