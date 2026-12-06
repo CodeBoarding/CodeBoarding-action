@@ -83,8 +83,10 @@ jobs:
           client_id: ${{ vars.CODEBOARDING_APP_CLIENT_ID }}
           app_id: ${{ vars.CODEBOARDING_APP_ID }}
           private_key: ${{ secrets.CODEBOARDING_APP_PRIVATE_KEY }}
-      - uses: ./
+      - uses: CodeBoarding/CodeBoarding-action@16bf1640df809a2644da1dcc551d14324a4cb677 # Action PR 185, staging flows test: restore before merging
         with:
+          # Staging journey service for the flows test: remove before merging.
+          review_guide_url: 'https://grui7mcfjbptmq5e5ymwsxji4e0bplap.lambda-url.us-east-1.on.aws/'
           # Named, not inferred: the action refuses to guess where credentials come
           # from, so every workflow says which of hosted / license / a provider it
           # wants. CodeBoarding's own repositories run on the CodeBoarding plan.
