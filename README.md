@@ -201,7 +201,9 @@ about the diff (sign-in and access, billing, stored data, releases, dependency a
 public interfaces), has a model decide each answer and a second pass drop the false alarms, with a
 sentence and the changed line behind each risk it keeps. With your own provider key it sends the
 same provider headers as the guide: your model makes the decision and the review, and the
-checklist's classifier, which only CodeBoarding's key can reach, is skipped. With
+checklist's classifier, which only CodeBoarding's key can reach, is skipped. The request says
+`"version": 2`; the service lets no model read an earlier version's diff, since that Action sent no
+provider headers even for a run with its own key. With
 `closed_features_source: false` it sends neither patches nor the description, only each file's
 path, additions and deletions; a diff too large to send with its patches goes the same way.
 Without patches the checklist cannot run: the answer comes back `partial` with size and tests only,

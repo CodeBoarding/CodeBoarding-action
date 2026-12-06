@@ -653,7 +653,7 @@ class MergeRiskTests(_ServiceCase):
         self.assertEqual(
             self.sent(service),
             {
-                "version": 1,
+                "version": 2,
                 "repo": "o/r",
                 "pr": 7,
                 "title": "Add a route",

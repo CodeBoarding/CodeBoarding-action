@@ -794,7 +794,7 @@ def merge_risk_request(ctx: dict, title: str, description: str, files: list[dict
     source off, or when the file list is over either limit with them: before compressing when the JSON
     alone is over MERGE_RISK_PATCH_RATIO times the compressed limit. Sizes and paths count without them."""
     body = {
-        "version": 1,
+        "version": 2,
         "repo": ctx["repo"],
         "pr": ctx["pr"],
         "title": title,
