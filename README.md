@@ -430,7 +430,7 @@ The update runs after the baseline is saved, stops itself after 10 minutes and n
 | `model` | both | empty | Default model for both analysis and parsing. |
 | `agent_model` | both | empty | Analysis-only override for `model`. |
 | `parsing_model` | both | empty | Parsing-only override for `model`. |
-| `depth_cap` | both | `2` | Positive integer maximum analysis depth, including full-analysis fallbacks. Changing it rebuilds incompatible state. |
+| `depth_cap` | both | `2` | Positive integer maximum analysis depth, including full-analysis fallbacks. Write it as a plain number, the same on every CodeBoarding step in the repository; the action refuses to run otherwise. Changing it rebuilds incompatible state. |
 | `github_token` | both | `${{ github.token }}` | Token for comments and sync delivery. |
 | `codeboarding_analysis_location` | both | `codeboarding_branch` | Where the synced branch's analysis is stored: `codeboarding_branch` (on `codeboarding/baseline`, for the default branch; the code is never written) or `in_place` (committed as `.codeboarding/` on the synced branch). Sync saves it there and review reads it from there. |
 | `warmstart_retention_days` | review | `5` | Days to keep the reusable analysis. Only the next run reads it; a pull request idle for longer re-derives from the base. |
@@ -448,7 +448,15 @@ seeds an incremental analysis of the PR head and publishes both states. Later
 runs prefer compatible prior PR state for incremental updates, while the review
 still compares the merge base with the current head.
 
-Set `depth_cap` in the action's `with:` block (for example, `depth_cap: 4`).
+Set `depth_cap` in the action's `with:` block (for example, `depth_cap: 4`), as a
+plain number, and set the same value on every CodeBoarding step: the review job, the
+sync job, and any other workflow that uses the action. Every stored analysis is named for
+the depth it was made at, so a review only starts from what sync saved when the two match;
+a review at depth 4 next to a sync at the default 2 would analyse every base from scratch
+while every run looked fine. So both modes read the repository's workflows before analysing
+and fail, naming each step and its depth, unless every CodeBoarding step has the depth the
+run was given. A step without `depth_cap` counts as the default 2. An expression is refused,
+even when every step writes the same one, because it can resolve differently in each job.
 This configuration is authoritative: stored `metadata.depth_cap` is checked for
 compatibility, not inherited, and legacy `metadata.depth_level` is not used as a
 fallback. Missing or incompatible baseline depth triggers a rebuild.

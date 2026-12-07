@@ -40,6 +40,8 @@ jobs:
             exit 1
           fi
           python -m pip install --disable-pip-version-check "$requirement"
+      - name: Check one depth across CodeBoarding steps with the installed release's PyYAML
+        run: python -m unittest tests.test_depth_check -v
       - name: Check the provider table against the installed release
         run: python -m unittest tests.test_provider_table_drift -v
       - name: Build side documents with the installed release

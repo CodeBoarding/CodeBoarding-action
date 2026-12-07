@@ -140,7 +140,11 @@ inputs:
     required: false
     default: ''
   depth_cap:
-    description: 'Positive integer analysis depth cap, used for both review and sync, including full fallbacks.'
+    description: >-
+      Positive integer analysis depth cap, used for both review and sync, including full
+      fallbacks. Write it as a plain number, the same on every CodeBoarding step in the
+      repository (or on none): a review starts from what sync saved only at the same depth,
+      so the action refuses to run when two steps differ.
     required: false
     default: '2'
   review_guide_url:
@@ -456,6 +460,19 @@ runs:
           exit 1
         }
 
+    # Both modes, before anything is analysed: a review starts from what sync saved only at the
+    # same depth, so two CodeBoarding steps at different depths would never share an analysis.
+    - name: Check every CodeBoarding step runs at one depth
+      id: depth
+      if: steps.guard.outputs.skip != 'true'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        REPOSITORY: ${{ github.repository }}
+        DEPTH_CAP: ${{ inputs.depth_cap }}
+      run: python "$GITHUB_ACTION_PATH/scripts/action/depth_check.py"
+
     - name: Configure analysis authentication
       if: steps.guard.outputs.skip != 'true'
       shell: bash
@@ -617,7 +634,7 @@ runs:
         FILES: ${{ steps.sync_commit.outputs.files_written }}
         SAVED_TO: ${{ steps.guard.outputs.analysis_branch || steps.guard.outputs.synced_branch }}
         # A failed sync has no pull request to comment on; the summary is where it says why.
-        FAILURE_REASON: ${{ steps.guard.outputs.failure_reason || steps.analysis_check.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason }}
+        FAILURE_REASON: ${{ steps.guard.outputs.failure_reason || steps.analysis_check.outputs.failure_reason || steps.depth.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason }}
       run: "$GITHUB_ACTION_PATH/scripts/action/sync-summary.sh"
 
     - name: Generate review baseline
@@ -1013,6 +1030,6 @@ runs:
         message: |
           ### CodeBoarding review · failed
 
-          ${{ steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
+          ${{ steps.depth.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
 
           See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
