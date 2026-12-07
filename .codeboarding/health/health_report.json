@@ -1,7 +1,7 @@
 {
   "repository_name": ".codeboarding-target",
-  "timestamp": "2026-12-06T23:11:39.975559+00:00",
-  "overall_score": 1.0,
+  "timestamp": "2026-12-07T00:01:02.807765+00:00",
+  "overall_score": 0.9997005988023951,
   "check_summaries": [
     {
       "check_name": "function_size",
@@ -28,12 +28,34 @@
       "description": "Detects unused imports, variables, functions, and dead code via LSP diagnostics",
       "languages": [],
       "check_type": "standard",
-      "total_entities_checked": 0,
-      "findings_count": 0,
+      "total_entities_checked": 1,
+      "findings_count": 1,
       "warning_count": 0,
-      "score": 1.0,
-      "finding_groups": []
+      "score": 0.95,
+      "finding_groups": [
+        {
+          "severity": "info",
+          "threshold": 0,
+          "description": "Variables declared but never used",
+          "entities": [
+            {
+              "entity_name": "[unused_variable] \"_args\" is not accessed",
+              "file_path": "scripts/problem_history.py",
+              "line_start": 150,
+              "line_end": 150,
+              "metric_value": 0.0
+            }
+          ]
+        }
+      ]
     }
   ],
-  "file_summaries": []
+  "file_summaries": [
+    {
+      "file_path": "scripts/problem_history.py",
+      "total_findings": 1,
+      "warning_findings": 0,
+      "composite_risk_score": 10.0
+    }
+  ]
 }
