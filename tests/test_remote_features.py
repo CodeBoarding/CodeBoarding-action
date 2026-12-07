@@ -27,7 +27,7 @@ INPUTS = {"head.json", "base.json", "metadata.json", "pr.json", "pr-files.json",
 GUIDE = {"version": 1, "changes": [{"id": "u1"}]}
 ENVELOPE = {
     "feature": "architecture",
-    "schema": 1,
+    "schema": 2,
     "status": "partial",
     "repo": "o/r",
     "pr": 7,
@@ -431,7 +431,7 @@ class _ServiceCase(unittest.TestCase):
             ("call_graph", {"return_value": {"nodes": {}, "edges": []}}),
             ("read_analysis", {"return_value": (_analysis([]), {})}),
             # MergeRiskTests gives the pull request some files.
-            ("merge_risk_files", {"side_effect": remote_features.Skip("no files in this stub")}),
+            ("merge_risk_pull", {"side_effect": remote_features.Skip("no files in this stub")}),
         ):
             patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
@@ -582,10 +582,35 @@ class EndpointTests(_ServiceCase):
             self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "skipped")
 
 
+RISK_CHECKLIST = {
+    "model": "typesafe/jev-1.14-20261014",
+    "version": 1,
+    "probabilities": {"signin": 0.1, "billing": 0.95},
+    "cut": False,
+    "yes": ["billing"],
+    "decided": True,
+    "reviewed": True,
+}
 RISK_ANSWER = {
-    "facts": {"files": 1, "sourceFiles": 1, "srcLines": 60, "tests": 0, "dirs": 1, "areas": [], "deps": []},
-    "reasons": [{"level": "low", "code": "no_tests", "params": {"srcLines": 60}}],
-    "sensitive": False,
+    "status": "ok",
+    "facts": {"files": 1, "sourceFiles": 1, "srcLines": 60, "tests": 0, "patches": "all"},
+    "checklist": RISK_CHECKLIST,
+    "reasons": [
+        {
+            "level": "medium",
+            "code": "checklist",
+            "params": {"question": "billing"},
+            "explanation": "Changes what an order is charged.",
+            "file": "app.py",
+            "line": 1,
+            "side": "RIGHT",
+            "id": "W1",
+            "shown": True,
+        },
+        {"level": "low", "code": "no_tests", "params": {"srcLines": 60}},
+    ],
+    "sensitive": ["billing"],
+    "usage": {"checklist": {"inputTokens": 900, "cost": 0.00004}},
 }
 RISK_FILES = [{"filename": "app.py", "additions": 60, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x"}]
 
@@ -602,7 +627,9 @@ class MergeRiskTests(_ServiceCase):
 
     def setUp(self):
         super().setUp()
-        patch = mock.patch.object(remote_features, "merge_risk_files", return_value=RISK_FILES)
+        patch = mock.patch.object(
+            remote_features, "merge_risk_pull", return_value=("Add a route", "Adds GET /items.", RISK_FILES)
+        )
         self.files = patch.start()
         self.addCleanup(patch.stop)
         self.env["GITHUB_OUTPUT"] = str(Path(self.env["ARTIFACT_DIR"]).parent / "github_output")
@@ -615,15 +642,27 @@ class MergeRiskTests(_ServiceCase):
         path = Path(self.env["GITHUB_OUTPUT"])
         return path.read_text() if path.exists() else ""
 
+    def sent(self, service):
+        """The merge-risk request the service received, decoded."""
+        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
+        return json.loads(lzma.decompress(request["body"]))
+
     def test_sends_the_file_list_and_keeps_the_answer_with_the_head_it_describes(self):
         service = self.run_service(_answer)
         self.files.assert_called_once_with({"repo": "o/r", "pr": 7, "head": "H"})
-        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
-        self.assertEqual(request["headers"]["Authorization"], "Bearer ghs_run")
         self.assertEqual(
-            json.loads(lzma.decompress(request["body"])), {"version": 1, "repo": "o/r", "pr": 7, "files": RISK_FILES}
+            self.sent(service),
+            {
+                "version": 2,
+                "repo": "o/r",
+                "pr": 7,
+                "title": "Add a route",
+                "description": "Adds GET /items.",
+                "files": RISK_FILES,
+            },
         )
-        expected = {"feature": "merge-risk", "schema": 1, "repo": "o/r", "pr": 7, "headSha": "H", **RISK_ANSWER}
+        stored = {key: value for key, value in RISK_ANSWER.items() if key != "usage"}
+        expected = {"feature": "merge-risk", "schema": 2, "repo": "o/r", "pr": 7, "headSha": "H", **stored}
         self.assertEqual(self.result(), expected)
         self.assertEqual(self.output(), f"merge_risk_line={remote_features.merge_risk_line(expected)}\n")
         self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
@@ -647,24 +686,20 @@ class MergeRiskTests(_ServiceCase):
         self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
 
     def test_without_room_for_patches_it_sends_the_files_without_them(self):
-        self.files.return_value = [{**RISK_FILES[0], "patch": os.urandom(3000).hex()}]
+        self.files.return_value = ("Add a route", "", [{**RISK_FILES[0], "patch": os.urandom(3000).hex()}])
         with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 2000):
             service = self.run_service(_answer)
-        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
-        self.assertEqual(json.loads(lzma.decompress(request["body"]))["files"], [{**RISK_FILES[0], "patch": None}])
-
-    def sent_files(self, service):
-        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
-        return json.loads(lzma.decompress(request["body"]))["files"]
+        self.assertEqual(self.sent(service)["files"], [{**RISK_FILES[0], "patch": None}])
 
     def test_with_source_turned_off_it_sends_the_files_without_patches(self):
         for setting in ("false", " False\n"):
             self.env["CLOSED_FEATURES_SOURCE"] = setting
-            service = self.run_service(_answer)
-            self.assertEqual(self.sent_files(service), [{**RISK_FILES[0], "patch": None}])
+            sent = self.sent(self.run_service(_answer))
+            self.assertEqual(sent["files"], [{**RISK_FILES[0], "patch": None}])
+            self.assertEqual(sent["description"], "")
             self.assertEqual(self.result()["facts"], RISK_ANSWER["facts"])
         self.env["CLOSED_FEATURES_SOURCE"] = "true"
-        self.assertEqual(self.sent_files(self.run_service(_answer)), RISK_FILES)
+        self.assertEqual(self.sent(self.run_service(_answer))["files"], RISK_FILES)
 
     def run_logged(self, respond):
         """run_service, and the lines it printed."""
@@ -675,40 +710,115 @@ class MergeRiskTests(_ServiceCase):
             self.assertEqual(remote_features.main(self.env), 0)
         return service, [call.args[0] for call in log.call_args_list]
 
-    def test_withheld_patches_are_logged_and_ride_on_the_line(self):
-        withheld = {**RISK_ANSWER, "facts": {**RISK_ANSWER["facts"], "patches": "none"}}
+    def test_a_checklist_that_did_not_run_is_logged_stored_and_rides_on_the_line(self):
+        unchecked = {
+            **RISK_ANSWER,
+            "status": "partial",
+            "unchecked": "no_patches",
+            "checklist": None,
+            "facts": {**RISK_ANSWER["facts"], "patches": "none"},
+            "reasons": [RISK_ANSWER["reasons"][1]],
+        }
         self.env["CLOSED_FEATURES_SOURCE"] = "false"
         _, printed = self.run_logged(
-            lambda path, body: (200, withheld) if path == "/v1/merge-risk" else _answer(path, body)
+            lambda path, body: (200, unchecked) if path == "/v1/merge-risk" else _answer(path, body)
         )
         self.assertIn(
-            "::notice::merge-risk read none of the patches (source is off for this workflow): "
-            "mentions and new dependencies not checked",
+            "::notice::merge-risk checklist did not run (source is off for this workflow): "
+            "the level reads as not assessed",
             printed,
         )
-        self.assertIn('"patches":"none"', self.output())
+        self.assertEqual((self.result()["status"], self.result()["unchecked"]), ("partial", "no_patches"))
+        self.assertIn('"checked":false', self.output())
         self.env["CLOSED_FEATURES_SOURCE"] = "true"
         _, printed = self.run_logged(_answer)
-        self.assertFalse([line for line in printed if "read none" in line or "read some" in line])
-
-    def test_a_credentials_failure_is_logged_for_merge_risk_too(self):
-        with mock.patch.object(remote_features, "_bearer", side_effect=RuntimeError("no OIDC token")):
-            service, printed = self.run_logged(_answer)
-        reason = "getting credentials failed: RuntimeError: no OIDC token"
-        self.assertIn(f"::notice::merge-risk failed: {reason}", printed)
-        self.assertIn(f"::notice::review-guide failed: {reason}", printed)
-        self.assertEqual(service.requests, [])
-        self.assertIsNone(self.result())
-        self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
-
-    def test_an_answer_the_line_cannot_carry_writes_neither_file_nor_line(self):
-        unreadable = {**RISK_ANSWER, "reasons": [{"code": "no_tests"}]}  # no level
+        self.assertFalse([line for line in printed if "merge-risk" in line])
+        for code, why in (
+            ("no_patches", "the diff was too large to send"),
+            ("no_model", "no model was available to answer it"),
+            ("a_new_code", "a_new_code"),
+        ):
+            answer = {**unchecked, "unchecked": code}
+            _, printed = self.run_logged(
+                lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body)
+            )
+            self.assertIn(
+                f"::notice::merge-risk checklist did not run ({why}): the level reads as not assessed", printed
+            )
+        some = {**RISK_ANSWER, "facts": {**RISK_ANSWER["facts"], "patches": "some"}}
         _, printed = self.run_logged(
-            lambda path, body: (200, unreadable) if path == "/v1/merge-risk" else _answer(path, body)
+            lambda path, body: (200, some) if path == "/v1/merge-risk" else _answer(path, body)
         )
-        self.assertIsNone(self.result())
-        self.assertEqual(self.output(), "")
-        self.assertIn("::notice::merge-risk failed: 'level'", printed)
+        self.assertIn("::notice::merge-risk read some of the patches: GitHub left some out", printed)
+
+    def test_credentials_that_cannot_be_had_fail_every_feature(self):
+        for name in ("_bearer", "model_headers"):
+            with self.subTest(name=name):
+                with mock.patch.object(remote_features, name, side_effect=RuntimeError("no credentials")):
+                    service, printed = self.run_logged(_answer)
+                reason = "getting credentials failed: RuntimeError: no credentials"
+                self.assertIn(f"::notice::merge-risk failed: {reason}", printed)
+                self.assertIn(f"::notice::review-guide failed: {reason}", printed)
+                self.assertEqual(service.requests, [])
+                self.assertIsNone(self.result())
+                self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
+
+    def test_every_feature_carries_the_runs_own_credentials_and_provider(self):
+        self.env.update({"LLM": "openai", "OPENAI_API_KEY": "sk-their", "AGENT_MODEL": "gpt-5.5"})
+        service = self.run_service(_answer)
+        headers = [{name.lower(): value for name, value in sent["headers"].items()} for sent in service.requests]
+        self.assertEqual(
+            [
+                (sent["authorization"], sent["x-llm-provider"], sent["x-llm-api-key"], sent["x-llm-model"])
+                for sent in headers
+            ],
+            [("Bearer ghs_run", "openai", "sk-their", "gpt-5.5")] * 3,
+        )
+
+    def test_an_answer_without_a_known_status_facts_or_lists_is_refused(self):
+        facts = RISK_ANSWER["facts"]
+        refused = {
+            "status": ({"status": "done"}, "the service returned merge-risk status 'done'"),
+            "no status": ({"status": None}, "the service returned merge-risk status None"),
+            "reasons": ({"reasons": None}, "the service returned no merge-risk reasons list"),
+            "sensitive": ({"sensitive": "billing"}, "the service returned no merge-risk sensitive list"),
+            "sensitive non-string": (
+                {"sensitive": ["billing", 3]},
+                "the service returned a merge-risk sensitive question that is not a string",
+            ),
+            "reason without level": (
+                {"reasons": [{"code": "no_tests"}]},
+                "the service returned a merge-risk reason without a level and a code",
+            ),
+            "reason without code": (
+                {"reasons": [{"level": "low"}]},
+                "the service returned a merge-risk reason without a level and a code",
+            ),
+            "reason not an object": (
+                {"reasons": ["no_tests"]},
+                "the service returned a merge-risk reason without a level and a code",
+            ),
+            **{
+                f"facts without {fact}": (
+                    {"facts": {key: value for key, value in facts.items() if key != fact}},
+                    f"the service returned merge-risk facts without {fact}",
+                )
+                for fact in ("srcLines", "sourceFiles", "patches")
+            },
+            "checklist": (
+                {"checklist": ["contract"]},
+                "the service returned a merge-risk checklist that is not an object",
+            ),
+        }
+        for case, (change, message) in refused.items():
+            with self.subTest(case=case):
+                answer = {**RISK_ANSWER, **change}
+                _, printed = self.run_logged(
+                    lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body)
+                )
+                self.assertIsNone(self.result())
+                self.assertEqual(self.output(), "")
+                self.assertIn(f"::notice::merge-risk failed: {message}", printed)
 
     def test_merge_risk_compresses_fast_and_the_guide_as_before(self):
         presets = {}
@@ -739,7 +849,7 @@ class MergeRiskTests(_ServiceCase):
 
         started = time.monotonic()
         with mock.patch.object(lzma, "compress", side_effect=recording):
-            data = remote_features.merge_risk_request({"repo": "o/r", "pr": 7}, files, with_patches=True)
+            data = remote_features.merge_risk_request({"repo": "o/r", "pr": 7}, "t", "", files, with_patches=True)
         elapsed = time.monotonic() - started
         sent = json.loads(lzma.decompress(data))["files"]
         self.assertEqual(sent, [{**file, "patch": None} for file in files])
@@ -748,7 +858,7 @@ class MergeRiskTests(_ServiceCase):
         self.assertLess(elapsed, 5)
 
 
-class MergeRiskFilesTests(unittest.TestCase):
+class MergeRiskPullTests(unittest.TestCase):
     """The file list is the pull request's, page by page, and only while its head is the run's."""
 
     def test_reads_every_page_and_keeps_the_fields_the_service_reads(self):
@@ -759,12 +869,12 @@ class MergeRiskFilesTests(unittest.TestCase):
 
         def github(path):
             if path.endswith("/pulls/7"):
-                return {"head": {"sha": "H"}}
+                return {"head": {"sha": "H"}, "title": "Add files", "body": "Why."}
             return pages[path.rsplit("&", 1)[1]]
 
         with mock.patch.object(remote_features, "_github_json", side_effect=github):
-            files = remote_features.merge_risk_files({"repo": "o/r", "pr": 7, "head": "H"})
-        self.assertEqual(len(files), 130)
+            title, description, files = remote_features.merge_risk_pull({"repo": "o/r", "pr": 7, "head": "H"})
+        self.assertEqual((title, description, len(files)), ("Add files", "Why.", 130))
         self.assertEqual(files[129], {"filename": "f129.py", "additions": 129, "deletions": 0, "patch": None})
 
     def test_a_head_that_moved_on_is_skipped(self):
@@ -773,15 +883,16 @@ class MergeRiskFilesTests(unittest.TestCase):
 
         with mock.patch.object(remote_features, "_github_json", side_effect=github):
             with self.assertRaises(remote_features.Skip):
-                remote_features.merge_risk_files({"repo": "o/r", "pr": 7, "head": "H"})
+                remote_features.merge_risk_pull({"repo": "o/r", "pr": 7, "head": "H"})
 
 
 class MergeRiskLineTests(unittest.TestCase):
     def test_a_negative_number_reads_back_and_an_oversized_line_is_left_out(self):
         result = {
             "headSha": "abc123",
-            "sensitive": False,
-            "facts": {"srcLines": 3, "sourceFiles": 1, "deps": [], "areas": []},
+            "sensitive": [],
+            "checklist": None,
+            "facts": {"srcLines": 3, "sourceFiles": 1},
             "reasons": [{"level": "low", "code": "future_rule", "params": {"delta": -4}}],
         }
         line = remote_features.merge_risk_line(result)
@@ -791,17 +902,19 @@ class MergeRiskLineTests(unittest.TestCase):
         self.assertIsNone(remote_features.merge_risk_line(huge))
 
     def test_nothing_in_the_line_can_end_the_comment_and_json_reads_it_back(self):
-        reason = {"level": "medium", "code": "area_changed", "params": {"files": ["a-->b<c>=.ts"]}, "file": "x"}
+        reason = {
+            "level": "medium",
+            "code": "checklist",
+            "params": {"question": "a-->b<c>=d"},
+            "file": "x",
+            "line": 3,
+            "explanation": "Calls --> the <billing> service.",
+        }
         result = {
             "headSha": "abc123",
-            "sensitive": True,
-            "facts": {
-                "srcLines": 1815,
-                "sourceFiles": 31,
-                "tests": 0,
-                "deps": ["zod"],
-                "areas": [{"name": "Sign-in and access", "critical": True}, {"name": "Review", "critical": False}],
-            },
+            "sensitive": ["signin"],
+            "checklist": RISK_CHECKLIST,
+            "facts": {"srcLines": 1815, "sourceFiles": 31, "tests": 0, "patches": "some"},
             "reasons": [reason],
         }
         match = re.fullmatch(r"<!-- codeboarding:merge_risk (\{.*\}) -->", remote_features.merge_risk_line(result))
@@ -811,15 +924,13 @@ class MergeRiskLineTests(unittest.TestCase):
         self.assertEqual(
             json.loads(payload),
             {
-                "v": 1,
+                "v": 2,
                 "head": "abc123",
-                "sensitive": True,
-                "areas": ["Sign-in and access"],
-                "deps": ["zod"],
+                "checked": True,
+                "sensitive": ["signin"],
                 "srcLines": 1815,
                 "sourceFiles": 31,
-                "patches": "all",
-                "reasons": [{"level": "medium", "code": "area_changed", "params": reason["params"]}],
+                "reasons": [{"level": "medium", "code": "checklist", "params": reason["params"]}],
             },
         )
 

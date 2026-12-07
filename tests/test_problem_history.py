@@ -34,7 +34,7 @@ ENV = {
     "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.test/token",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc",
 }
-ENVELOPE = {"feature": "architecture", "schema": 1, "status": "ok", "pr": 41, "data": {"findings": [{}]}}
+ENVELOPE = {"feature": "architecture", "schema": 2, "status": "ok", "pr": 41, "data": {"findings": [{}]}}
 
 
 def ledger(**fields):
@@ -764,13 +764,12 @@ class ArtifactTests(_Patched):
         merged = [{"number": n, "mergedAt": f"2026-11-01T{n:02d}:00:00Z"} for n in range(1, 21)]
         merged[19]["warningsRead"] = True  # #20 read
         merged[18]["warningsRead"] = False  # #19 not
-        stored = {"merged": merged, "warnings": [{"id": "warning:o/r#18:x", "pr": 18}]}
+        stored = {"merged": merged}
         new = [{"number": 30, "mergedAt": "2026-11-06T00:00:00Z"}]
         gh = FakeGitHub()
         asked = self.asked(new, {30: "h30"}, stored, gh)
-        # #18 has warnings stored, which a ledger from before warningsRead counts as read.
-        self.assertEqual([n for n, _ in asked], [30, 19, 17, 16, 15, 14, 13, 12, 11, 10, 9])
-        self.assertEqual([h for _, h in asked][:3], ["h30", "head19", "head17"])
+        self.assertEqual([number for number, _ in asked], [30, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10])
+        self.assertEqual([head for _, head in asked][:3], ["h30", "head19", "head18"])
         # The ten head commits come from one query.
         self.assertEqual(len(gh.calls("pullRequest(number:")), 1)
 
