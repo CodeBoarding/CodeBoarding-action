@@ -1,7 +1,7 @@
 {
  "metadata":{
-  "generated_at":"2026-12-07T00:01:27.362919+00:00",
-  "source_tree_hash":"317d833653eb3a23a3428554da2c22a7dca60da43487f3d5d53dc1590111d5f7",
+  "generated_at":"2026-12-07T12:41:29.747416+00:00",
+  "source_tree_hash":"5760b132481cbf0d62289826fe0c7ea490b8b16637e8c7c3ac18a2be997cdc83",
   "repo_name":".codeboarding-target",
   "depth_level":1,
   "depth_cap":2,
@@ -169,7 +169,7 @@
    }
   },
   "scripts/remote_features.py":{
-   "content_hash":"ec709c4e865689c1",
+   "content_hash":"68b4f57a6e758da8",
    "module_hash":"3ff4e89377d4c687",
    "methods":{
     "scripts.remote_features.Skip":[142,143,"CLASS","2baab45c3c2e218f","V25eXCxxJMKn"],
@@ -217,14 +217,14 @@
     "scripts.remote_features._requests":[674,691,"FUNCTION","c539c85426c7b897","8OBn8D4k3KzD"],
     "scripts.remote_features._no_architecture":[694,707,"FUNCTION","fb43710249792a31","V1cB6pv7U62Y"],
     "scripts.remote_features.keep_bundle":[710,723,"FUNCTION","533c5e4cf1a01eba","RPa-Y6BSm5V3"],
-    "scripts.remote_features.run_review_guide":[726,737,"FUNCTION","0c3297a508434f51","PsEv0vuZn1A5"],
-    "scripts.remote_features.run_architecture":[740,748,"FUNCTION","e9da9bccd6889845","UgRMptwlsTfH"],
-    "scripts.remote_features.merge_risk_pull":[751,763,"FUNCTION","e8df255f6bb13baa","u24jz3wDL55z"],
-    "scripts.remote_features.merge_risk_line":[766,789,"FUNCTION","21f8afa41da5ee0e","xyRd1tijP-XM"],
-    "scripts.remote_features.merge_risk_request":[792,811,"FUNCTION","1e23a64403fc1038","fxXmJy3LarKP"],
-    "scripts.remote_features.run_merge_risk":[814,875,"FUNCTION","13ed64b9593387ae","HxH1Km8rIeTR"],
-    "scripts.remote_features._guide_and_architecture":[878,893,"FUNCTION","bbace6b3d69ba455","cSzFW5Ghn6F4"],
-    "scripts.remote_features.main":[896,926,"FUNCTION","b6f9264c9742c42b","2gC5kZNJFnTp"]
+    "scripts.remote_features.run_review_guide":[726,742,"FUNCTION","1a385fa8abffeb25","PsEv0vuZn1A5"],
+    "scripts.remote_features.run_architecture":[745,753,"FUNCTION","e9da9bccd6889845","UgRMptwlsTfH"],
+    "scripts.remote_features.merge_risk_pull":[756,768,"FUNCTION","e8df255f6bb13baa","u24jz3wDL55z"],
+    "scripts.remote_features.merge_risk_line":[771,794,"FUNCTION","21f8afa41da5ee0e","xyRd1tijP-XM"],
+    "scripts.remote_features.merge_risk_request":[797,816,"FUNCTION","1e23a64403fc1038","fxXmJy3LarKP"],
+    "scripts.remote_features.run_merge_risk":[819,880,"FUNCTION","13ed64b9593387ae","HxH1Km8rIeTR"],
+    "scripts.remote_features._guide_and_architecture":[883,899,"FUNCTION","87e6194611229516","cSzFW5Ghn6F4"],
+    "scripts.remote_features.main":[902,932,"FUNCTION","b6f9264c9742c42b","2gC5kZNJFnTp"]
    }
   },
   "scripts/action/credential_check.py":{
