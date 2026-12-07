@@ -88,6 +88,8 @@ class OneDepthContractTests(unittest.TestCase):
                 self.assertEqual(code, 1, log)
                 self.assertIn("`.github/workflows/codeboarding.yml` job `review` has depth_cap 4", reason)
                 self.assertIn("job `sync` has no depth_cap, so the default 2", reason)
+                self.assertIn("To fix it, set `depth_cap: 4` in the `with:` block of every CodeBoarding step", reason)
+                self.assertIn("https://github.com/CodeBoarding/CodeBoarding-action#inputs", reason)
                 self.assertIn("::error title=CodeBoarding depth_cap::", log)
 
     def test_steps_in_different_files_must_agree(self):
@@ -99,7 +101,8 @@ class OneDepthContractTests(unittest.TestCase):
         expression = "${{ github.event_name == 'push' && 2 || 4 }}"
         code, _, reason = run({"a.yml": job(depth=f'"{expression}"'), "b.yml": job("sync", f'"{expression}"')}, "4")
         self.assertEqual(code, 1)
-        self.assertIn("Write depth_cap as a plain number", reason)
+        self.assertIn("needs depth_cap as a plain number", reason)
+        self.assertIn("write a number such as `depth_cap: 4` on every CodeBoarding step", reason)
 
     def test_steps_that_agree_with_each_other_but_not_with_this_run_fail(self):
         code, _, reason = run({"a.yml": job(depth="4"), "b.yml": job("sync", "4")}, "2")

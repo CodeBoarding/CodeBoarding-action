@@ -21,6 +21,7 @@ from pathlib import Path
 import yaml
 
 OWN_REPOSITORY = "codeboarding/codeboarding-action"
+README = "https://github.com/CodeBoarding/CodeBoarding-action#inputs"
 USES = re.compile(r"^[\w.-]+/codeboarding-action(@|$)", re.I)
 
 
@@ -58,19 +59,26 @@ def check(root: Path, repository: str, default: str, running: str) -> tuple[list
             continue
         text = str(written).strip()
         if isinstance(written, bool) or not text.isdigit() or int(text) < 1:
+            suggested = str(int(running)) if running.isdigit() else default
             return [], (
-                f"{where} sets depth_cap to `{text}`. Write depth_cap as a plain number, the same on "
-                "every CodeBoarding step: an expression can resolve differently in each job."
+                f"{where} sets depth_cap to `{text}`. CodeBoarding needs depth_cap as a plain number, the "
+                "same on every CodeBoarding step, because an expression can resolve differently in each job "
+                "and a review reuses what sync saved only at the same depth. To fix it, write a number such "
+                f"as `depth_cap: {suggested}` on every CodeBoarding step under `.github/workflows/`, then "
+                f"run this again. More: {README}"
             )
         found.append((where, int(text), f"depth_cap {int(text)}"))
     log = [f"{where}: {said}" for where, _, said in found]
     if {str(depth) for _, depth, _ in found} <= {str(int(running)) if running.isdigit() else running}:
         return log, None
     listed = "; ".join(f"{where} has {said}" for where, _, said in found)
+    highest = max([depth for _, depth, _ in found] + ([int(running)] if running.isdigit() else []))
     return log, (
-        "Every CodeBoarding step in this repository must run at the same depth_cap: a review starts from "
-        f"the analysis sync saved only when both were made at the same depth. This run has depth_cap {running}; "
-        f"{listed}. Set the same depth_cap on each, then run this again."
+        "CodeBoarding steps in this repository run at different depths, so a review never starts from "
+        f"the analysis sync saved and every run fails until they match. This run has depth_cap {running}; "
+        f"{listed}. To fix it, set `depth_cap: {highest}` in the `with:` block of every CodeBoarding step "
+        f"under `.github/workflows/` (or remove depth_cap from all of them for the default {default}), "
+        f"then run this again. More: {README}"
     )
 
 
