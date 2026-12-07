@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.20.0](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.19.2...v1.20.0) (2026-12-07)
+
+
+### Features
+
+* ask for merge risk in the run and keep it in the artifact and the review comment ([#179](https://github.com/CodeBoarding/CodeBoarding-action/issues/179)) ([59bc90d](https://github.com/CodeBoarding/CodeBoarding-action/commit/59bc90d66ab0e016c3eb3ef8756c2d7fb5621504))
+* carry the merge-risk checklist into the run's files ([#181](https://github.com/CodeBoarding/CodeBoarding-action/issues/181)) ([a643938](https://github.com/CodeBoarding/CodeBoarding-action/commit/a64393893ebec03f5dbe332b33565a6f509a7166))
+* keep the review guide's request in the review artifact ([#177](https://github.com/CodeBoarding/CodeBoarding-action/issues/177)) ([af787db](https://github.com/CodeBoarding/CodeBoarding-action/commit/af787dbfc2596b0680f0295497b8b55709268f64))
+
+
+### Bug Fixes
+
+* keep the review warm-start analysis for 5 days ([#183](https://github.com/CodeBoarding/CodeBoarding-action/issues/183)) ([c0d7ea3](https://github.com/CodeBoarding/CodeBoarding-action/commit/c0d7ea32f6e7262e2275e67d47f638652c3dc006))
+* save the base as soon as it is built, and explain refused pushes ([#184](https://github.com/CodeBoarding/CodeBoarding-action/issues/184)) ([1a05a05](https://github.com/CodeBoarding/CodeBoarding-action/commit/1a05a0560b49bd0462a8572a9e7446f7d0dd3f7b))
+* update CodeBoarding dependency to 0.16.0 ([#186](https://github.com/CodeBoarding/CodeBoarding-action/issues/186)) ([f1ea16a](https://github.com/CodeBoarding/CodeBoarding-action/commit/f1ea16ac35c721bc1ef42cfc3b85a849a13489b0))
+* wait for the 20-minute review guide Lambda ([#185](https://github.com/CodeBoarding/CodeBoarding-action/issues/185)) ([5619a7a](https://github.com/CodeBoarding/CodeBoarding-action/commit/5619a7a426ed22c78a5a70a679b2225426e7e2b8))
+
 ## [1.19.2](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.19.1...v1.19.2) (2026-11-15)
 
 
