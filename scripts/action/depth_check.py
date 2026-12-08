@@ -4,9 +4,9 @@
 The depth is part of every stored analysis's name (resolve-cache-keys.sh), so a review starts
 from what sync saved only when both ran at the same depth. Two jobs at different depths still
 go green, while every review silently analyses its base from scratch. This reads the workflows
-of the commit being analysed and refuses to run unless every step that uses this action writes
-the same depth_cap, as a plain number, and it is the depth this run was given. An expression is
-refused, because it can resolve differently in each job.
+GitHub started this run from (github.sha) and refuses to run unless every step that uses this
+action writes the same depth_cap, as a plain number, and it is the depth this run was given. An
+expression is refused, because it can resolve differently in each job.
 
 It runs after the engine install and reads YAML with the PyYAML the engine depends on.
 """
@@ -16,13 +16,31 @@ from __future__ import annotations
 import os
 import re
 import sys
+import uuid
 from pathlib import Path
 
 import yaml
 
 OWN_REPOSITORY = "codeboarding/codeboarding-action"
 README = "https://github.com/CodeBoarding/CodeBoarding-action#inputs"
-USES = re.compile(r"^[\w.-]+/codeboarding-action(@|$)", re.I)
+USES = re.compile(r"^codeboarding/codeboarding-action(@|$)", re.I)
+KEEP = {"tag:yaml.org,2002:null", "tag:yaml.org,2002:merge"}
+
+
+class TextLoader(yaml.SafeLoader):
+    """Reads every scalar as the text GitHub passes to the action: `010` is 10 and `on` stays `on`."""
+
+
+TextLoader.yaml_implicit_resolvers = {
+    first: [(tag, pattern) for tag, pattern in resolvers if tag in KEEP]
+    for first, resolvers in yaml.SafeLoader.yaml_implicit_resolvers.items()
+}
+
+
+def _plain(text: object, limit: int = 120) -> str:
+    """One line of at most `limit` characters, so nothing from a workflow can start a log command."""
+    line = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text)).strip()
+    return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
 def _uses_this_action(uses: object, repository: str) -> bool:
@@ -30,23 +48,28 @@ def _uses_this_action(uses: object, repository: str) -> bool:
     return bool(USES.match(uses)) or (uses.rstrip("/") in (".", "./") and repository.lower() == OWN_REPOSITORY)
 
 
+def _disabled(job: dict) -> bool:
+    return re.sub(r"\s+", "", str(job.get("if", ""))) in ("false", "${{false}}")
+
+
 def steps(root: Path, repository: str):
     """Where each CodeBoarding step is, and its `with:` inputs."""
     workflows = root / ".github" / "workflows"
     for path in sorted([*workflows.glob("*.yml"), *workflows.glob("*.yaml")]):
         try:
-            workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+            workflow = yaml.load(path.read_text(encoding="utf-8"), Loader=TextLoader)
         except (OSError, UnicodeDecodeError, yaml.YAMLError):
             continue  # GitHub cannot run it either
         jobs = workflow.get("jobs") if isinstance(workflow, dict) else None
         for job_id, job in (jobs if isinstance(jobs, dict) else {}).items():
-            listed = job.get("steps") if isinstance(job, dict) else None
+            if not isinstance(job, dict) or _disabled(job):
+                continue
+            listed = job.get("steps")
             for step in listed if isinstance(listed, list) else []:
                 if isinstance(step, dict) and _uses_this_action(step.get("uses"), repository):
                     inputs = step.get("with")
-                    yield f"`{path.relative_to(root).as_posix()}` job `{job_id}`", (
-                        inputs if isinstance(inputs, dict) else {}
-                    )
+                    where = f"`{_plain(path.relative_to(root).as_posix())}` job `{_plain(job_id)}`"
+                    yield where, (inputs if isinstance(inputs, dict) else {})
 
 
 def check(root: Path, repository: str, default: str, running: str) -> tuple[list[str], str | None]:
@@ -54,11 +77,11 @@ def check(root: Path, repository: str, default: str, running: str) -> tuple[list
     found = []
     for where, inputs in steps(root, repository):
         written = inputs.get("depth_cap")
-        if written is None or str(written).strip() == "":
+        text = "" if written is None else _plain(written)
+        if text == "":
             found.append((where, int(default), f"no depth_cap, so the default {default}"))
             continue
-        text = str(written).strip()
-        if isinstance(written, bool) or not text.isdigit() or int(text) < 1:
+        if not isinstance(written, str) or not text.isdigit() or int(text) < 1:
             suggested = str(int(running)) if running.isdigit() else default
             return [], (
                 f"{where} sets depth_cap to `{text}`. CodeBoarding needs depth_cap as a plain number, the "
@@ -89,15 +112,17 @@ def main() -> int:
         Path(os.environ["CHECKOUT_DIR"]),
         os.environ.get("REPOSITORY", ""),
         default,
-        os.environ.get("DEPTH_CAP") or default,
+        _plain(os.environ.get("DEPTH_CAP") or default),
     )
     for line in log:
         print(line.replace("`", ""))
     if reason is None:
         return 0
-    print(f"::error title=CodeBoarding depth_cap::{reason.replace('`', '')}")
+    annotation = reason.replace("`", "").replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::error title=CodeBoarding depth_cap::{annotation}")
+    delimiter = f"EOF_{uuid.uuid4().hex}"
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-        output.write(f"failure_reason={reason}\n")
+        output.write(f"failure_reason<<{delimiter}\n{reason}\n{delimiter}\n")
     return 1
 
 

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,7 @@ HAS_YAML = importlib.util.find_spec("yaml") is not None
 
 
 def run(files: dict[str, str], depth: str = "", repository: str = "acme/app") -> tuple[int, str, str]:
-    """Runs the check with this run's depth_cap over a checkout holding these workflows."""
+    """Runs the check with this run's depth_cap over the workflows this run started from."""
     with tempfile.TemporaryDirectory() as root:
         workflows = Path(root, ".github", "workflows")
         workflows.mkdir(parents=True)
@@ -39,7 +40,10 @@ def run(files: dict[str, str], depth: str = "", repository: str = "acme/app") ->
             "GITHUB_OUTPUT": str(output),
         }
         result = subprocess.run([sys.executable, str(SCRIPT)], env=env, capture_output=True, text=True, check=False)
-        reason = output.read_text(encoding="utf-8").partition("failure_reason=")[2].strip()
+        written = output.read_text(encoding="utf-8")
+        match = re.fullmatch(r"failure_reason<<(\S+)\n(.*)\n\1\n", written, re.S)
+        assert written == "" or match, written
+        reason = match.group(2) if match else ""
         return result.returncode, result.stdout + result.stderr, reason
 
 
@@ -97,6 +101,16 @@ class OneDepthContractTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("`.github/workflows/codeboarding-sync.yml` job `run` has depth_cap 3", reason)
 
+    def test_steps_that_agree_with_each_other_but_not_with_this_run_fail(self):
+        code, _, reason = run({"a.yml": job(depth="4"), "b.yml": job("sync", "4")}, "2")
+        self.assertEqual(code, 1)
+        self.assertIn("This run has depth_cap 2", reason)
+
+
+@unittest.skipUnless(HAS_YAML, "PyYAML comes with the pinned CodeBoarding release")
+class PlainNumberTests(unittest.TestCase):
+    """depth_cap is read as the text GitHub passes to the action, and only a whole number counts."""
+
     def test_an_expression_is_refused_even_when_every_step_writes_the_same_one(self):
         expression = "${{ github.event_name == 'push' && 2 || 4 }}"
         code, _, reason = run({"a.yml": job(depth=f'"{expression}"'), "b.yml": job("sync", f'"{expression}"')}, "4")
@@ -104,10 +118,15 @@ class OneDepthContractTests(unittest.TestCase):
         self.assertIn("needs depth_cap as a plain number", reason)
         self.assertIn("write a number such as `depth_cap: 4` on every CodeBoarding step", reason)
 
-    def test_steps_that_agree_with_each_other_but_not_with_this_run_fail(self):
-        code, _, reason = run({"a.yml": job(depth="4"), "b.yml": job("sync", "4")}, "2")
-        self.assertEqual(code, 1)
-        self.assertIn("This run has depth_cap 2", reason)
+    def test_values_that_are_not_whole_numbers_are_refused(self):
+        for written in ("true", "4.0", "[4]", "{a: 4}", "0"):
+            with self.subTest(depth_cap=written):
+                code, log, reason = run({"a.yml": job(depth=written)}, "4")
+                self.assertEqual(code, 1, log)
+                self.assertIn("needs depth_cap as a plain number", reason)
+
+    def test_leading_zeros_read_as_github_reads_them(self):
+        self.assertEqual(run({"a.yml": job(depth="010"), "b.yml": job("sync", "10")}, "10")[0], 0)
 
 
 @unittest.skipUnless(HAS_YAML, "PyYAML comes with the pinned CodeBoarding release")
@@ -144,6 +163,30 @@ class AgreeingWorkflowsTests(unittest.TestCase):
         other = job(depth="9", uses="someone/other-action@v1")
         self.assertEqual(run({"a.yml": job(depth="4"), "b.yml": other, "c.yml": "jobs: [\n"}, "4")[0], 0)
 
+    def test_only_codeboardings_own_action_counts(self):
+        namesake = job(depth="9", uses="someone/CodeBoarding-action@v1")
+        self.assertEqual(run({"a.yml": job(depth="4"), "b.yml": namesake}, "4")[0], 0)
+
+    def test_a_job_that_never_runs_is_not_read(self):
+        for condition in ("false", "${{ false }}"):
+            with self.subTest(condition=condition):
+                off = job("sync", "9").replace("    runs-on:", f"    if: {condition}\n    runs-on:")
+                self.assertEqual(run({"a.yml": job(depth="4"), "b.yml": off}, "4")[0], 0)
+        conditional = job("sync", "9").replace("    runs-on:", "    if: github.event_name == 'push'\n    runs-on:")
+        self.assertEqual(run({"a.yml": job(depth="4"), "b.yml": conditional}, "4")[0], 1)
+
+    def test_a_job_named_on_keeps_its_name(self):
+        code, _, reason = run({"a.yml": job(depth="4").replace("  run:", "  on:"), "b.yml": job("sync")}, "4")
+        self.assertEqual(code, 1)
+        self.assertIn("`.github/workflows/a.yml` job `on` has depth_cap 4", reason)
+
+    def test_text_from_a_workflow_cannot_start_a_log_command_or_an_output(self):
+        crafted = 'jobs:\n  "x\\n::warning::forged\\nfailure_reason=forged":\n' + job(depth="9").split("  run:\n", 1)[1]
+        code, log, reason = run({"a.yml": job(depth="4"), "b.yml": crafted}, "4")
+        self.assertEqual(code, 1, log)
+        self.assertFalse([line for line in log.splitlines() if line.startswith("::") and "::error " not in line], log)
+        self.assertIn("job `x ::warning::forged failure_reason=forged` has depth_cap 9", reason)
+
     def test_the_local_action_counts_only_in_the_actions_own_repository(self):
         files = {"a.yml": job(depth="4"), "b.yml": job("sync", uses="./")}
         self.assertEqual(run(files, "4", repository="acme/app")[0], 0)
@@ -167,6 +210,18 @@ class WiringTests(unittest.TestCase):
         self.assertIn("if: steps.guard.outputs.skip != 'true'\n", block)
         self.assertIn("DEPTH_CAP: ${{ inputs.depth_cap }}", block)
         self.assertNotIn("continue-on-error", block)
+
+    def test_it_reads_the_workflows_this_run_started_from_not_the_pull_request_head(self):
+        checkout = ACTION.index("- name: Checkout the workflows this run started from")
+        step = ACTION.index("- name: Check every CodeBoarding step runs at one depth")
+        self.assertLess(checkout, step)
+        block = ACTION[checkout:step]
+        self.assertIn("repository: ${{ github.repository }}\n", block)
+        self.assertIn("ref: ${{ github.sha }}\n", block)
+        self.assertIn("path: .codeboarding-workflows\n", block)
+        check = ACTION[step : ACTION.index("- name:", step + 10)]
+        self.assertIn("CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-workflows\n", check)
+        self.assertNotIn(".codeboarding-target", check)
 
     def test_its_reason_reaches_the_pull_request_and_the_sync_summary(self):
         review = ACTION[ACTION.index("- name: Post review failure") :]

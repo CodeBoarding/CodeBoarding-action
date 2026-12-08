@@ -460,6 +460,23 @@ runs:
           exit 1
         }
 
+    # The workflows GitHub started this run from: github.sha is the pull request merged into its
+    # base for a review, the default branch for a /codeboarding comment and the pushed commit for
+    # sync. The analysis target above is the pull request head, whose copy of the workflows may
+    # be older than the ones that run.
+    - name: Checkout the workflows this run started from
+      if: steps.guard.outputs.skip != 'true'
+      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      with:
+        repository: ${{ github.repository }}
+        ref: ${{ github.sha }}
+        token: ${{ inputs.github_token }}
+        fetch-depth: 1
+        persist-credentials: false
+        sparse-checkout: .github/workflows/
+        sparse-checkout-cone-mode: false
+        path: .codeboarding-workflows
+
     # Both modes, before anything is analysed: a review starts from what sync saved only at the
     # same depth, so two CodeBoarding steps at different depths would never share an analysis.
     - name: Check every CodeBoarding step runs at one depth
@@ -468,10 +485,14 @@ runs:
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
-        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-workflows
         REPOSITORY: ${{ github.repository }}
         DEPTH_CAP: ${{ inputs.depth_cap }}
-      run: python "$GITHUB_ACTION_PATH/scripts/action/depth_check.py"
+      run: |
+        status=0
+        python "$GITHUB_ACTION_PATH/scripts/action/depth_check.py" || status=$?
+        rm -rf "$CHECKOUT_DIR"
+        exit "$status"
 
     - name: Configure analysis authentication
       if: steps.guard.outputs.skip != 'true'

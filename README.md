@@ -453,10 +453,12 @@ plain number, and set the same value on every CodeBoarding step: the review job,
 sync job, and any other workflow that uses the action. Every stored analysis is named for
 the depth it was made at, so a review only starts from what sync saved when the two match;
 a review at depth 4 next to a sync at the default 2 would analyse every base from scratch
-while every run looked fine. So both modes read the repository's workflows before analysing
-and fail, naming each step and its depth, unless every CodeBoarding step has the depth the
-run was given. A step without `depth_cap` counts as the default 2. An expression is refused,
-even when every step writes the same one, because it can resolve differently in each job.
+while every run looked fine. So both modes read the workflows GitHub started the run from
+(for a pull request, the pull request merged into its base, so a branch made before a depth
+change still passes) and fail, naming each step and its depth, unless every
+`CodeBoarding/CodeBoarding-action` step has the depth the run was given. Jobs marked
+`if: false` are skipped. A step without `depth_cap` counts as the default 2. An expression is
+refused, even when every step writes the same one, because it can resolve differently in each job.
 This configuration is authoritative: stored `metadata.depth_cap` is checked for
 compatibility, not inherited, and legacy `metadata.depth_level` is not used as a
 fallback. Missing or incompatible baseline depth triggers a rebuild.
