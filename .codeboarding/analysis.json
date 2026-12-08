@@ -1,11 +1,11 @@
 {
  "metadata":{
-  "generated_at":"2026-12-07T16:21:51.922554+00:00",
-  "source_tree_hash":"36925691af3dfba441e17d2ec9b9f1f87222632aa48ca8d2c8c755284cacf221",
+  "generated_at":"2026-12-08T09:22:21.200211+00:00",
+  "source_tree_hash":"d10967da9aa12a302b75bcac9cd522b5f762a6f341c2a6a265fd825c322c8e52",
   "repo_name":".codeboarding-target",
   "depth_level":1,
   "depth_cap":2,
-  "file_coverage_summary":{"total_files":69,"analyzed":6,"not_analyzed":63,"not_analyzed_by_reason":{"other":39,"codeboardingignore":24}},
+  "file_coverage_summary":{"total_files":71,"analyzed":7,"not_analyzed":64,"not_analyzed_by_reason":{"other":39,"codeboardingignore":25}},
   "tree_spec":{
    "version":5,
    "scopes":{
@@ -40,7 +40,7 @@
   },
   "format_version":"v1"
  },
- "description":"This scope provides execution and integration utilities that drive the CodeBoarding GitHub Action. These scripts validate user and provider credentials, run local OIDC token relays to authenticate with hosted proxies, invoke CLI analysis commands and verify their JSON output, render visual Mermaid diff diagrams for pull request reviews, and communicate with external services to assess merge risk and maintain problem history ledgers.",
+ "description":"This scope provides execution and integration utilities that drive the CodeBoarding GitHub Action. These scripts validate user credentials, depth configuration, and workflow inputs, run local OIDC token relays to authenticate with hosted proxies, invoke CLI analysis commands and verify output, render visual Mermaid diff diagrams for pull request reviews, and communicate with external services to assess merge risk and maintain problem history ledgers.",
  "files":{
   "scripts/analyze_repository.py":{
    "content_hash":"2c3eccb47daa8aac",
@@ -257,6 +257,19 @@
     "scripts.action.credential_check.write_auth_dir":[429,469,"FUNCTION","35b0b557c638ebea","1opxbdaqW8io"],
     "scripts.action.credential_check.main":[472,509,"FUNCTION","1d67aac61f0b0b91","2uAQUkmqMJfC"]
    }
+  },
+  "scripts/action/depth_check.py":{
+   "content_hash":"ac2d5f9927463438",
+   "module_hash":"0fb195f34efa9565",
+   "methods":{
+    "scripts.action.depth_check.TextLoader":[31,32,"CLASS","7a92cf1d68506631","ZIss0SJqMOct"],
+    "scripts.action.depth_check._plain":[41,44,"FUNCTION","aa5f22b79c2379a5","UiAuViPmnPR6"],
+    "scripts.action.depth_check._uses_this_action":[47,49,"FUNCTION","869ae44b45e5c3ec","0B0Ku80T28LT"],
+    "scripts.action.depth_check._disabled":[52,54,"FUNCTION","a8daae29f90442a7","kbmGP-K_KLUH"],
+    "scripts.action.depth_check.steps":[57,74,"FUNCTION","7238a2a5e48262ce","LHXddyHqOV-p"],
+    "scripts.action.depth_check.check":[77,107,"FUNCTION","dd8762b8bad94414","8_RM5_k3qADH"],
+    "scripts.action.depth_check.main":[110,128,"FUNCTION","084481ed7a3b7475","yrJjlAzNUV-E"]
+   }
   }
  },
  "components":[
@@ -439,9 +452,9 @@
    "components_relations":[]
   },
   {
-   "name":"LLM Credential Validation",
+   "name":"Action Input Validation",
    "component_id":"2",
-   "description":"Validates and resolves model provider credentials, license keys, and runner environment settings to guard GitHub Action workflow executions.",
+   "description":"Validates model provider credentials, license keys, and workflow depth configuration to guard GitHub Action executions.",
    "key_entities":[
     {
      "qualified_name":"scripts.action.credential_check.resolve",
@@ -455,12 +468,8 @@
      "reference_start_line":59,
      "reference_end_line":73
     },
-    {
-     "qualified_name":"scripts.action.credential_check.read_inputs",
-     "reference_file":"scripts/action/credential_check.py",
-     "reference_start_line":141,
-     "reference_end_line":151
-    }
+    {"qualified_name":"scripts.action.depth_check.check","reference_file":"scripts/action/depth_check.py","reference_start_line":77,"reference_end_line":107},
+    {"qualified_name":"scripts.action.depth_check.main","reference_file":"scripts/action/depth_check.py","reference_start_line":110,"reference_end_line":128}
    ],
    "source_cluster_ids":["0"],
    "can_expand":false,
@@ -489,7 +498,14 @@
     "yos07msCdqbU",
     "SzWnQY-8ZS9Y",
     "1opxbdaqW8io",
-    "2uAQUkmqMJfC"
+    "2uAQUkmqMJfC",
+    "ZIss0SJqMOct",
+    "UiAuViPmnPR6",
+    "0B0Ku80T28LT",
+    "kbmGP-K_KLUH",
+    "LHXddyHqOV-p",
+    "8_RM5_k3qADH",
+    "yrJjlAzNUV-E"
    ],
    "components":[],
    "components_relations":[]
