@@ -115,18 +115,15 @@ class PlainNumberTests(unittest.TestCase):
         expression = "${{ github.event_name == 'push' && 2 || 4 }}"
         code, _, reason = run({"a.yml": job(depth=f'"{expression}"'), "b.yml": job("sync", f'"{expression}"')}, "4")
         self.assertEqual(code, 1)
-        self.assertIn("needs depth_cap as a plain number", reason)
+        self.assertIn("needs depth_cap as a positive whole number", reason)
         self.assertIn("write a number such as `depth_cap: 4` on every CodeBoarding step", reason)
 
     def test_values_that_are_not_whole_numbers_are_refused(self):
-        for written in ("true", "4.0", "[4]", "{a: 4}", "0"):
+        for written in ("true", "4.0", "[4]", "{a: 4}", "0", "04", "'²'"):
             with self.subTest(depth_cap=written):
                 code, log, reason = run({"a.yml": job(depth=written)}, "4")
                 self.assertEqual(code, 1, log)
-                self.assertIn("needs depth_cap as a plain number", reason)
-
-    def test_leading_zeros_read_as_github_reads_them(self):
-        self.assertEqual(run({"a.yml": job(depth="010"), "b.yml": job("sync", "10")}, "10")[0], 0)
+                self.assertIn("needs depth_cap as a positive whole number", reason)
 
 
 @unittest.skipUnless(HAS_YAML, "PyYAML comes with the pinned CodeBoarding release")
@@ -167,11 +164,13 @@ class AgreeingWorkflowsTests(unittest.TestCase):
         namesake = job(depth="9", uses="someone/CodeBoarding-action@v1")
         self.assertEqual(run({"a.yml": job(depth="4"), "b.yml": namesake}, "4")[0], 0)
 
-    def test_a_job_that_never_runs_is_not_read(self):
+    def test_a_job_or_step_that_never_runs_is_not_read(self):
         for condition in ("false", "${{ false }}"):
             with self.subTest(condition=condition):
                 off = job("sync", "9").replace("    runs-on:", f"    if: {condition}\n    runs-on:")
                 self.assertEqual(run({"a.yml": job(depth="4"), "b.yml": off}, "4")[0], 0)
+        step_off = job("sync", "9").replace("      - uses:", "      - if: false\n        uses:")
+        self.assertEqual(run({"a.yml": job(depth="4"), "b.yml": step_off}, "4")[0], 0)
         conditional = job("sync", "9").replace("    runs-on:", "    if: github.event_name == 'push'\n    runs-on:")
         self.assertEqual(run({"a.yml": job(depth="4"), "b.yml": conditional}, "4")[0], 1)
 

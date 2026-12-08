@@ -5,7 +5,7 @@ The depth is part of every stored analysis's name (resolve-cache-keys.sh), so a 
 from what sync saved only when both ran at the same depth. Two jobs at different depths still
 go green, while every review silently analyses its base from scratch. This reads the workflows
 GitHub started this run from (github.sha) and refuses to run unless every step that uses this
-action writes the same depth_cap, as a plain number, and it is the depth this run was given. An
+action writes the same depth_cap, as a positive whole number, and it is the depth this run was given. An
 expression is refused, because it can resolve differently in each job.
 
 It runs after the engine install and reads YAML with the PyYAML the engine depends on.
@@ -25,6 +25,7 @@ OWN_REPOSITORY = "codeboarding/codeboarding-action"
 README = "https://github.com/CodeBoarding/CodeBoarding-action#inputs"
 USES = re.compile(r"^codeboarding/codeboarding-action(@|$)", re.I)
 KEEP = {"tag:yaml.org,2002:null", "tag:yaml.org,2002:merge"}
+WHOLE = re.compile(r"[1-9][0-9]*")  # what analysis-state.sh accepts
 
 
 class TextLoader(yaml.SafeLoader):
@@ -48,8 +49,9 @@ def _uses_this_action(uses: object, repository: str) -> bool:
     return bool(USES.match(uses)) or (uses.rstrip("/") in (".", "./") and repository.lower() == OWN_REPOSITORY)
 
 
-def _disabled(job: dict) -> bool:
-    return re.sub(r"\s+", "", str(job.get("if", ""))) in ("false", "${{false}}")
+def _disabled(block: dict) -> bool:
+    """A job or step that GitHub never runs."""
+    return re.sub(r"\s+", "", str(block.get("if", ""))) in ("false", "${{false}}")
 
 
 def steps(root: Path, repository: str):
@@ -66,7 +68,7 @@ def steps(root: Path, repository: str):
                 continue
             listed = job.get("steps")
             for step in listed if isinstance(listed, list) else []:
-                if isinstance(step, dict) and _uses_this_action(step.get("uses"), repository):
+                if isinstance(step, dict) and not _disabled(step) and _uses_this_action(step.get("uses"), repository):
                     inputs = step.get("with")
                     where = f"`{_plain(path.relative_to(root).as_posix())}` job `{_plain(job_id)}`"
                     yield where, (inputs if isinstance(inputs, dict) else {})
@@ -81,10 +83,10 @@ def check(root: Path, repository: str, default: str, running: str) -> tuple[list
         if text == "":
             found.append((where, int(default), f"no depth_cap, so the default {default}"))
             continue
-        if not isinstance(written, str) or not text.isdigit() or int(text) < 1:
-            suggested = str(int(running)) if running.isdigit() else default
+        if not isinstance(written, str) or not WHOLE.fullmatch(text):
+            suggested = running if WHOLE.fullmatch(running) else default
             return [], (
-                f"{where} sets depth_cap to `{text}`. CodeBoarding needs depth_cap as a plain number, the "
+                f"{where} sets depth_cap to `{text}`. CodeBoarding needs depth_cap as a positive whole number, the "
                 "same on every CodeBoarding step, because an expression can resolve differently in each job "
                 "and a review reuses what sync saved only at the same depth. To fix it, write a number such "
                 f"as `depth_cap: {suggested}` on every CodeBoarding step under `.github/workflows/`, then "
@@ -92,10 +94,10 @@ def check(root: Path, repository: str, default: str, running: str) -> tuple[list
             )
         found.append((where, int(text), f"depth_cap {int(text)}"))
     log = [f"{where}: {said}" for where, _, said in found]
-    if {str(depth) for _, depth, _ in found} <= {str(int(running)) if running.isdigit() else running}:
+    if {str(depth) for _, depth, _ in found} <= {running}:
         return log, None
     listed = "; ".join(f"{where} has {said}" for where, _, said in found)
-    highest = max([depth for _, depth, _ in found] + ([int(running)] if running.isdigit() else []))
+    highest = max([depth for _, depth, _ in found] + ([int(running)] if WHOLE.fullmatch(running) else []))
     return log, (
         "CodeBoarding steps in this repository run at different depths, so a review never starts from "
         f"the analysis sync saved and every run fails until they match. This run has depth_cap {running}; "

@@ -142,7 +142,7 @@ inputs:
   depth_cap:
     description: >-
       Positive integer analysis depth cap, used for both review and sync, including full
-      fallbacks. Write it as a plain number, the same on every CodeBoarding step in the
+      fallbacks. Write it as a positive whole number, the same on every CodeBoarding step in the
       repository (or on none): a review starts from what sync saved only at the same depth,
       so the action refuses to run when two steps differ.
     required: false
