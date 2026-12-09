@@ -231,7 +231,7 @@ and calls no model, so no provider headers are sent. The request carries the ana
 (which component holds each file, nothing more), the repository's newest 100 tag names, and
 `facts.json`: facts about the repository, never its function bodies. They are every tracked path; the
 full text of its manifests and lockfiles (npm, yarn, pnpm, pyproject, setup.py, setup.cfg, requirements,
-uv, poetry, Maven, Gradle and its version catalogs, .NET project and package files), TypeScript configs,
+uv, poetry, Maven, Gradle with its properties and version catalogs, .NET project and package files), TypeScript configs,
 workflows, Dockerfiles, CI files and shell scripts; and the import, package and namespace statements of
 `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`, `.kt` and `.cs` files, each
 with its line, read past comments and strings (minified JS and TypeScript declarations are not read).

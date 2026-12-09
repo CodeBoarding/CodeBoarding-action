@@ -57,7 +57,7 @@ VENDORED = re.compile(r"(^|/)(node_modules|bower_components|vendor|third_party|\
 MANIFESTS = re.compile(
     r"(^|/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|[tj]sconfig[^/]*\.json"
     r"|pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.(txt|in)|uv\.lock|poetry\.lock"
-    r"|pom\.xml|(build|settings)\.gradle(\.kts)?|gradle/libs\.versions\.toml"
+    r"|pom\.xml|(build|settings)\.gradle(\.kts)?|gradle\.properties|gradle/libs\.versions\.toml"
     r"|[^/]*\.(cs|fs|vb)proj|Directory\.(Build|Packages)\.props|packages\.config|packages\.lock\.json"
     r"|action\.ya?ml|Dockerfile[^/]*|[^/]*\.dockerfile|[^/]*\.sh|\.gitlab-ci\.yml"
     r"|azure-pipelines[^/]*\.ya?ml|Jenkinsfile)$"

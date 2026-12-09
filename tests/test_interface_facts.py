@@ -45,6 +45,7 @@ class CollectTests(unittest.TestCase):
             "Dockerfile.dev",
             "Jenkinsfile",
             "app/build.gradle.kts",
+            "app/gradle.properties",
             "app/gradle/libs.versions.toml",
             "package.json",
             "packages.lock.json",
