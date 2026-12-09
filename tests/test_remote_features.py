@@ -1108,69 +1108,38 @@ def _interface_answer(path, body):
 
 
 class InterfaceRequestTests(unittest.TestCase):
-    def test_manifests_then_code_then_tests_and_nothing_else(self):
-        manifests = [
-            ".github/workflows/ci.yml",
-            "Directory.Packages.props",
-            "Dockerfile.dev",
-            "Jenkinsfile",
-            "app/build.gradle.kts",
-            "gradle/libs.versions.toml",
-            "package.json",
-            "packages.lock.json",
-            "poetry.lock",
-            "pom.xml",
-            "pyproject.toml",
-            "requirements-dev.txt",
-            "scripts/install.sh",
-            "src/App/App.csproj",
-            "tsconfig.base.json",
-            "uv.lock",
-            "web/package-lock.json",
-            "web/yarn.lock",
-        ]
-        code = ["src/C.java", "src/E.cs", "src/a.py", "src/b.ts", "src/d.kt", "src/f.mjs"]
-        tests = ["src/b.test.ts", "src/test/java/CTest.java", "test_x.py", "tests/test_a.py"]
-        others = ["README.md", "src/data.json", "node_modules/n/index.js", "vendor/v.py", ".venv/x.py", "big.py"]
-        others += ["dist/index.js", "build/lib/a.py", "src/types.d.ts", "web/app.min.js", "deploy.cfg"]
-        with tempfile.TemporaryDirectory() as tmp:
-            checkout = Path(tmp)
-            _git(checkout, "init", "-q")
-            files = {name: "x" for name in manifests + code + tests + others}
-            # A lockfile may be larger than code may.
-            files.update({"big.py": "x" * 300_001, "web/package-lock.json": "x" * 300_001})
-            _commit(checkout, files)
-            (checkout / "binary.py").write_bytes(b"\xff")
-            (checkout / "link.py").symlink_to(checkout / "src" / "a.py")
-            _git(checkout, "add", "-A")
-            (checkout / "untracked.py").write_text("x")
-            found = [name for name, _ in remote_features.interface_files(checkout)]
-        self.assertEqual(found, sorted(manifests) + sorted(code) + sorted(tests))
-
-    def test_a_request_over_the_limit_keeps_the_first_files_and_fits(self):
-        files = [("package.json", "{}")] + [(f"src/m{i:02}.py", os.urandom(3000).hex()) for i in range(20)]
-        files.append(("tests/test_m.py", os.urandom(3000).hex()))
+    def test_facts_the_analysis_takes_over_the_limit_are_fitted_again(self):
+        statements = {f"src/m{i:02}.py": [[1, f"import {os.urandom(1500).hex()}"]] for i in range(20)}
+        statements["tests/test_m.py"] = [[1, f"import {os.urandom(1500).hex()}"]]
+        paths = sorted(["package.json", *statements])
+        facts = {"version": 1, "paths": paths, "manifests": {"package.json": "{}"}, "statements": statements}
+        facts["left_out"] = []
+        analysis = json.dumps({"components": [{"component_id": os.urandom(20_000).hex()}]})
         with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 40_000):
-            data, left_out = remote_features.interface_request("o/r", "S", ["v1"], '{"components": []}', files)
+            self.assertEqual(remote_features.interface_facts.fit(facts, 40_000), facts, "the facts alone fit")
+            data, sent = remote_features.interface_request("o/r", "S", ["v1"], analysis, facts)
         self.assertLessEqual(len(data), 40_000)
         body = json.loads(lzma.decompress(data))
         expected = {"version": 1, "repo": "o/r", "sha": "S", "tags": ["v1"]}
         self.assertEqual({key: body[key] for key in expected}, expected)
-        self.assertEqual(body["files"]["analysis.json"], '{"components": []}')
-        kept = list(json.loads(body["files"]["source.json"]))
-        self.assertEqual(kept + left_out, [name for name, _ in files], "kept in order, left out from the end")
-        self.assertEqual((kept[0], left_out[-1]), ("package.json", "tests/test_m.py"))
+        self.assertEqual(body["files"]["analysis.json"], analysis)
+        self.assertEqual(json.loads(body["files"]["facts.json"]), sent)
+        self.assertEqual(sent["paths"], paths, "every path is still sent")
+        self.assertIn("tests/test_m.py", sent["left_out"], "tests go first")
+        code = [path for path in sent["left_out"] if path.startswith("src/")]
+        self.assertEqual(sorted(sent["statements"]) + code, sorted(statements)[:-1], "then code from the end")
 
     def test_too_large_once_not_even_the_analysis_fits(self):
-        compress = mock.Mock(wraps=lzma.compress)
+        facts = {"version": 1, "paths": ["a.py"], "manifests": {}, "statements": {"a.py": [[1, "import x"]]}}
+        facts["left_out"] = []
         analysis = json.dumps({"components": [{"component_id": os.urandom(2000).hex()}]})
         with (
             mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 1000),
-            mock.patch.object(lzma, "compress", compress),
+            mock.patch.object(remote_features.interface_facts, "fit", wraps=remote_features.interface_facts.fit) as fit,
             self.assertRaises(remote_features.TooLarge),
         ):
-            remote_features.interface_request("o/r", "S", None, analysis, [("a.py", "x")])
-        self.assertEqual(compress.call_count, 2, "once with the file, once without")
+            remote_features.interface_request("o/r", "S", None, analysis, facts)
+        fit.assert_not_called()
 
     def test_tags_are_one_sorted_page_or_none_when_github_does_not_give_them(self):
         env = {"REPOSITORY": "o/r", "GITHUB_TOKEN": "t", "GITHUB_GRAPHQL_URL": "https://api.example/graphql"}
@@ -1184,7 +1153,8 @@ class InterfaceRequestTests(unittest.TestCase):
                     self.assertIsNone(remote_features.repository_tags(env))
         with mock.patch.object(remote_features, "_github", side_effect=OSError("down")), mock.patch("builtins.print"):
             self.assertIsNone(remote_features.repository_tags(env))
-        data, _ = remote_features.interface_request("o/r", "S", None, "{}", [])
+        facts = {"version": 1, "paths": [], "manifests": {}, "statements": {}, "left_out": []}
+        data, _ = remote_features.interface_request("o/r", "S", None, "{}", facts)
         self.assertNotIn("tags", json.loads(lzma.decompress(data)), "unknown, not none")
 
 
@@ -1215,7 +1185,11 @@ class InterfaceSyncTests(unittest.TestCase):
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
             "RUNNER_TEMP": str(root),
         }
-        stubs = (("_bearer", {"Authorization": "Bearer oidc"}), ("repository_tags", ["v1.0.0"]), ("read_analysis", parsed))
+        stubs = (
+            ("_bearer", {"Authorization": "Bearer oidc"}),
+            ("repository_tags", ["v1.0.0"]),
+            ("read_analysis", parsed),
+        )
         for name, value in stubs:
             patch = mock.patch.object(remote_features, name, return_value=value)
             patch.start()
@@ -1244,8 +1218,14 @@ class InterfaceSyncTests(unittest.TestCase):
         self.assertEqual(
             json.loads(body["files"]["analysis.json"]), {"components": [{**component, "components": [inner]}]}
         )
-        source = {"package.json": '{"name": "a"}', "src/a.ts": "import x from 'y'\n"}
-        self.assertEqual(json.loads(body["files"]["source.json"]), source)
+        facts = {
+            "version": 1,
+            "paths": ["package.json", "src/a.ts"],
+            "manifests": {"package.json": '{"name": "a"}'},
+            "statements": {"src/a.ts": [[1, "import x from 'y'"]]},
+            "left_out": [],
+        }
+        self.assertEqual(json.loads(body["files"]["facts.json"]), facts)
         answer = _interface_answer("", request["body"])[1]
         self.assertEqual(self.written(), [answer, answer])
         self.assertFalse((self.analysis / "interface.json").exists(), "never in the state a later run seeds from")
@@ -1356,9 +1336,13 @@ class InterfaceReviewTests(unittest.TestCase):
                 if kept is not None:
                     saved.write_text(kept if isinstance(kept, str) else json.dumps(kept))
                 service, _ = self.run_interface(_interface_answer)
-                sources = {_sent(r)["sha"]: json.loads(_sent(r)["files"]["source.json"]) for r in service.requests}
-                self.assertEqual(sources[self.base], {"package.json": '{"version": "1"}'}, "read at the merge base")
-                self.assertEqual(sources[self.head], {"a.py": "import os\n", "package.json": '{"version": "2"}'})
+                facts = {_sent(r)["sha"]: json.loads(_sent(r)["files"]["facts.json"]) for r in service.requests}
+                self.assertEqual(
+                    facts[self.base]["manifests"], {"package.json": '{"version": "1"}'}, "at the merge base"
+                )
+                self.assertEqual(facts[self.base]["paths"], ["package.json"])
+                self.assertEqual(facts[self.head]["manifests"], {"package.json": '{"version": "2"}'})
+                self.assertEqual(facts[self.head]["statements"], {"a.py": [[1, "import os"]]})
                 self.assertEqual(self.closed(), ["interface.base.json", "interface.json"])
                 base = json.loads((self.artifact / "closed" / "interface.base.json").read_text())
                 self.assertEqual(base["sha"], self.base)
@@ -1370,8 +1354,8 @@ class InterfaceReviewTests(unittest.TestCase):
         _git(left, "checkout", "-q", "--detach", self.base)
         self.env["GITHUB_SERVER_URL"] = str(left.parent / "nowhere")
         service, printed = self.run_interface(_interface_answer)
-        sources = {_sent(r)["sha"]: json.loads(_sent(r)["files"]["source.json"]) for r in service.requests}
-        self.assertEqual(sources[self.base], {"package.json": '{"version": "1"}'}, printed)
+        facts = {_sent(r)["sha"]: json.loads(_sent(r)["files"]["facts.json"]) for r in service.requests}
+        self.assertEqual(facts[self.base]["manifests"], {"package.json": '{"version": "1"}'}, printed)
         self.assertTrue(left.is_dir(), "not ours to remove")
 
     def test_a_failed_head_writes_neither_and_a_failed_base_keeps_the_head(self):

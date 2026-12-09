@@ -16,9 +16,10 @@ The interface (what a commit provides to and requires from other repositories) i
 closed/interface.json, the service's answer byte for byte, and the merge base's as
 closed/interface.base.json when the base analysis carries none of that commit from the same extractor.
 Its request sends the component tree (which component holds each file), the repository's newest tag
-names and source.json with the manifests, lockfiles, install steps and code the service reads: manifests
-first, tests last, as many as fit. Sync saves the analysed commit's beside the analysis directory, for
-the baseline commit to carry. Without source, or when the service refuses the caller, it is skipped.
+names and facts.json: the manifests, the import, package and namespace statements and the tracked paths
+the service reads, collected by interface_facts.py, never a function body. Sync saves the analysed
+commit's beside the analysis directory, for the baseline commit to carry. Without source, or when the
+service refuses the caller, it is skipped.
 
 What a request sends
 --------------------
@@ -96,6 +97,9 @@ from urllib.error import HTTPError
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # however this script was loaded
+import interface_facts  # noqa: E402
+
 # The service's limits on a request, which move with it. A Function URL takes 6 MB, measured after
 # base64, and a compressed body goes through base64 on the way in: 4.5 MB of it arrives, and 5 MB is
 # refused with a 413. Decompressed, the service refuses a feature request over 256 MiB and a problem
@@ -149,34 +153,8 @@ MERGE_RISK_UNCHECKED = {
 }
 # The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
 MAX_MARKER_CHARS = 8_000
-# What /v1/interface has rules for (licensing-aws remote_analysis/interface/): manifests and lockfiles,
-# TypeScript configs and the files its install-step rule reads, by name, then the code it reads imports from.
-INTERFACE_MANIFESTS = re.compile(
-    r"(^|/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|[tj]sconfig[\w.-]*\.json"
-    r"|pyproject\.toml|setup\.(py|cfg)|requirements[\w.-]*\.(txt|in)|uv\.lock|poetry\.lock"
-    r"|pom\.xml|(build|settings)\.gradle(\.kts)?|gradle/libs\.versions\.toml"
-    r"|[^/]+\.(cs|fs|vb)proj|Directory\.(Build|Packages)\.props|packages\.config|packages\.lock\.json"
-    r"|action\.ya?ml|Dockerfile[\w.-]*|[\w.-]+\.dockerfile|[\w.-]+\.sh|\.gitlab-ci\.yml"
-    r"|azure-pipelines[\w.-]*\.ya?ml|Jenkinsfile)$"
-    r"|^\.github/workflows/[^/]+\.ya?ml$|^\.circleci/config\.yml$"
-)
-INTERFACE_CODE = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt", ".cs")
-# Vendored code is never a repository's own interface, and the service drops it too; build output and
-# declaration files repeat the code they come from.
-INTERFACE_EXCLUDE = re.compile(
-    r"(^|/)(node_modules|bower_components|vendor|third_party|\.venv|venv|site-packages|dist|build)/"
-    r"|\.min\.js$|\.d\.[cm]?ts$"
-)
-# Tests provide and require nothing, but name local modules; a request that cannot hold everything drops them first.
-INTERFACE_TESTS = re.compile(
-    r"(^|/)(tests?|__tests__|specs?|testing|fixtures?|__fixtures__|__mocks__)/"
-    r"|(^|/)test_[^/]*$|_test\.py$|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.(cs|java|kt)$"
-)
-# Lockfiles are often larger than a source file may be; this many bytes of one are still worth sending.
-MAX_MANIFEST_BYTES = 8_000_000
-# The JSON the first request may be. One over MAX_COMPRESSED_BYTES is built again with fewer files, a little
-# under what the ratio it measured says fits, up to INTERFACE_COMPRESSIONS times in all.
-INTERFACE_JSON_BYTES = 40_000_000
+# A request whose facts and analysis together are over MAX_COMPRESSED_BYTES fits its facts again to what the
+# ratio it measured says is left, up to INTERFACE_COMPRESSIONS times in all.
 INTERFACE_COMPRESSIONS = 3
 # The service parses and calls no model; past this the run goes on without the interface.
 INTERFACE_TIMEOUT = 180
@@ -592,35 +570,25 @@ def source_allowed(env: dict) -> bool:
     return env.get("CLOSED_FEATURES_SOURCE", "true").strip().lower() != "false"
 
 
-def tracked_text(checkout: Path, limit):
-    """The checkout's tracked files in path order, as (name, text, size), each read only when it is no larger
-    than `limit(name)` bytes (0 for a file not wanted). A file not UTF-8, a symlink or under one is left out."""
-    listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z"], capture_output=True, check=True).stdout
-    for name in listed.decode("utf-8", "replace").split("\0"):
-        most = limit(name) if name else 0
-        if not most:
-            continue
-        try:
-            path = _checkout_file(checkout, name)
-            size = path.stat().st_size
-            if size <= most and path.is_file():
-                yield name, path.read_text(encoding="utf-8"), size
-        except (OSError, UnicodeDecodeError):
-            continue
-
-
 def collect_source(env: dict) -> tuple[str | None, str | None]:
     """Tracked architecture source, within fixed size and extension limits, or an omission reason."""
     if not source_allowed(env):
         return None, "turned off by the workflow"
+    checkout = Path(env["CHECKOUT_DIR"])
+    listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z"], capture_output=True, check=True).stdout
     total = 0
     files: dict[str, str] = {}
-
-    def limit(name: str) -> int:
-        return MAX_FILE_BYTES if name.endswith(SOURCE_EXTENSIONS) and not SOURCE_EXCLUDE.search(name) else 0
-
-    for name, text, size in tracked_text(Path(env["CHECKOUT_DIR"]), limit):
-        files[name] = text
+    for name in listed.decode("utf-8", "replace").split("\0"):
+        if not name or not name.endswith(SOURCE_EXTENSIONS) or SOURCE_EXCLUDE.search(name):
+            continue
+        try:
+            path = _checkout_file(checkout, name)
+            size = path.stat().st_size
+            if size > MAX_FILE_BYTES or not path.is_file():
+                continue
+            files[name] = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
         total += size
         if total > MAX_SOURCE_BYTES:
             return None, f"its source is over the {MAX_SOURCE_BYTES / 1e6:.0f} MB limit"
@@ -948,49 +916,27 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
 # --- Interface ------------------------------------------------------------------------------------
 
 
-def interface_files(checkout: Path) -> list[tuple[str, str]]:
-    """The tracked files the interface reads, in the order a request keeps them: manifests, lockfiles and
-    install steps (up to MAX_MANIFEST_BYTES each), then code, then tests (up to MAX_FILE_BYTES each), each
-    in path order."""
-    ranks: dict[str, int] = {}
-
-    def limit(name: str) -> int:
-        if INTERFACE_EXCLUDE.search(name):
-            return 0
-        if INTERFACE_MANIFESTS.search(name):
-            ranks[name] = 0
-            return MAX_MANIFEST_BYTES
-        if name.endswith(INTERFACE_CODE):
-            ranks[name] = 2 if INTERFACE_TESTS.search(name) else 1
-            return MAX_FILE_BYTES
-        return 0
-
-    found = sorted((ranks[name], name, text) for name, text, _ in tracked_text(checkout, limit))
-    return [(name, text) for _, name, text in found]
-
-
-def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str, files: list[tuple[str, str]]):
-    """The interface request and the names of the files left out of it, from the end of `files`. Its JSON
-    is held to INTERFACE_JSON_BYTES, counted per file rather than serialised again, and compressed at
-    MERGE_RISK_PRESET, since this request is not kept either. Only when that is over the compressed limit
-    is it built again, a little under what the ratio just measured says fits."""
+def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str, facts: dict) -> tuple[bytes, dict]:
+    """The interface request, and the facts it sends. The facts fit the compressed limit alone; only when
+    the analysis beside them takes the request over it are they fitted again (interface_facts.fit) to what
+    the analysis leaves, a tenth under it on each try, since facts escaped inside the request compress a
+    little worse than alone. It is compressed at MERGE_RISK_PRESET, since this request is not kept either."""
     body = {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags})}
-    # A file's bytes in the request: its entry in source.json, escaped again inside the request.
-    cost = [len(json.dumps(json.dumps({name: text}))) for name, text in files]
-    size = len(json.dumps({**body, "files": {"analysis.json": analysis, "source.json": "{}"}})) + sum(cost)
-    kept, budget = len(files), INTERFACE_JSON_BYTES
+    budget = MAX_COMPRESSED_BYTES
     for compressions in range(1, INTERFACE_COMPRESSIONS + 1):
-        while kept and size > budget:
-            kept -= 1
-            size -= cost[kept]
-        request = {**body, "files": {"analysis.json": analysis, "source.json": json.dumps(dict(files[:kept]))}}
+        request = {**body, "files": {"analysis.json": analysis, "facts.json": json.dumps(facts, separators=(",", ":"))}}
         try:
-            data = _encode(request, MAX_FEATURE_JSON_BYTES, "request", MERGE_RISK_PRESET)
-            return data, [name for name, _ in files[kept:]]
+            return _encode(request, MAX_FEATURE_JSON_BYTES, "request", MERGE_RISK_PRESET), facts
         except TooLarge as error:
-            if not kept or error.fits is None or compressions == INTERFACE_COMPRESSIONS:
+            if error.fits is None or compressions == INTERFACE_COMPRESSIONS:
                 raise
-            budget = error.fits * 9 // 10
+            if compressions == 1:
+                rest = json.dumps({**body, "files": {"analysis.json": analysis, "facts.json": ""}}).encode()
+                budget -= len(lzma.compress(rest, preset=MERGE_RISK_PRESET))
+            budget = budget * 9 // 10
+            if budget <= 0 or not (facts["statements"] or facts["manifests"]):
+                raise  # the analysis alone is over, or there is nothing left to drop
+            facts = interface_facts.fit(facts, budget)
 
 
 def repository_tags(env: dict) -> list[str] | None:
@@ -1020,19 +966,21 @@ def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: s
             {
                 "component_id": component.component_id,
                 "file_methods": [{"file_path": group.file_path} for group in component.file_methods],
-                "components": components(sub_analyses[component.component_id])
-                if component.component_id in sub_analyses
-                else [],
+                "components": (
+                    components(sub_analyses[component.component_id]) if component.component_id in sub_analyses else []
+                ),
             }
             for component in scope.components
         ]
 
     analysis = json.dumps({"components": components(root)})
-    files = interface_files(checkout)
-    data, left_out = interface_request(env["REPOSITORY"], sha, tags, analysis, files)
-    if left_out:
+    facts = interface_facts.collect(checkout, MAX_COMPRESSED_BYTES)
+    data, facts = interface_request(env["REPOSITORY"], sha, tags, analysis, facts)
+    if left_out := facts["left_out"]:
         shown = ", ".join(left_out[:5]) + (", ..." if len(left_out) > 5 else "")
-        print(f"Interface: {len(left_out)} of {len(files)} files left out of {sha[:7]}'s request to fit: {shown}")
+        print(
+            f"Interface: {len(left_out)} of {len(facts['paths'])} paths' facts left out of {sha[:7]}'s request: {shown}"
+        )
     try:
         answer = _send(f"{service_url.rstrip('/')}/v1/interface", data, headers, INTERFACE_TIMEOUT)
     except HTTPError as error:

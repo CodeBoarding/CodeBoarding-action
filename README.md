@@ -229,15 +229,18 @@ A fourth request, `POST /v1/interface`, reads what one commit provides to and re
 repositories: the packages it publishes and depends on, and the symbols it imports. The service parses
 and calls no model, so no provider headers are sent. The request carries the analysis's component tree
 (which component holds each file, nothing more), the repository's newest 100 tag names, and
-`source.json` with its own selection of tracked files: manifests and lockfiles (npm, yarn, pnpm,
-pyproject, setup.cfg, requirements, uv, poetry, Maven, Gradle and its version catalogs, .NET project
-and package files), TypeScript configs, workflows, Dockerfiles, CI files and shell scripts first, then
-`.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`, `.kt` and `.cs` code, then
-tests: only kinds of file the service has rules for. Vendored directories, `dist/` and `build/`
-output, minified JS and TypeScript declarations are left out, and code files over 300 KB (manifests up
-to 8 MB). When everything does not fit in the 4.3 MB compressed request, files are dropped from the end
-of that order and the log names how many and which. The answer, `interface.json`, is saved byte for
-byte, so an unchanged repository gives the same file:
+`facts.json`: facts about the repository, never its function bodies. They are every tracked path; the
+full text of its manifests and lockfiles (npm, yarn, pnpm, pyproject, setup.py, setup.cfg, requirements,
+uv, poetry, Maven, Gradle and its version catalogs, .NET project and package files), TypeScript configs,
+workflows, Dockerfiles, CI files and shell scripts; and the import, package and namespace statements of
+`.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`, `.kt` and `.cs` files, each
+with its line, read past comments and strings (minified JS and TypeScript declarations are not read).
+Vendored directories, `dist/` and `build/` output are left out, and so are lockfiles under test, fixture
+and example folders. A repository of 10,000 to 17,000 files measured 0.6 to 0.8 MB compressed. When the
+facts do not fit in the 4.3 MB compressed request, statements are dropped one file at a time (tests first,
+then other code, then manifests, each from the end of path order); the request lists every path dropped,
+so the service can tell a cut interface from a whole one, and the log names how many and which. The
+answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
 
 - In a review, the head's goes in the artifact as `closed/interface.json`. The merge base's is added as
   `closed/interface.base.json` unless the base analysis the review used already holds the merge base's
@@ -250,7 +253,7 @@ byte, so an unchanged repository gives the same file:
   all. Sync sends only the run's OIDC token, never `github_token`, which can write to the repository,
   so the sync job needs `id-token: write`.
 
-**Sync now sends this repository's manifests and code to the service on every push** while
+**Sync now sends this repository's manifests, import statements and file list to the service on every push** while
 `closed_features_source` is on, which is the default. Set it to `false` to keep them on the runner.
 
 It is skipped with one line in the log, and nothing written, without `id-token: write` in sync, with

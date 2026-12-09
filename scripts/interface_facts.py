@@ -1,0 +1,529 @@
+#!/usr/bin/env python3
+"""The facts of a checkout that the interface is read from (`facts.json` v1), collected on the runner.
+
+The service's /v1/interface rules read what a repository publishes and depends on from its manifests,
+lockfiles and install steps, what its code imports from its import-like statements, and which modules a
+package ships from the repository's file list. So this sends exactly that and nothing else: manifests
+whole, every import, package and namespace statement with its file and line, and every tracked path.
+Function bodies never leave the runner, and a large repository fits (10,000 to 17,000 files measured 0.6
+to 0.8 MB of xz) where whole files had to be cut, which lost imports and could shrink a package's module
+list between two commits that never touched it.
+
+    {"version": 1,
+     "paths": ["every kept tracked path, sorted"],
+     "manifests": {"path": "the file's full text"},
+     "statements": {"path": [[line, "statement text"], ...]},
+     "left_out": ["paths whose manifest text or statements were not sent, sorted"]}
+
+- Only what `git ls-files` lists is read. A file that is not UTF-8, a symlink or under a symlinked folder
+  is skipped as if absent, and so is everything under a vendored or build output folder (VENDORED).
+- Manifests are found by name (MANIFESTS). A lockfile under a test, fixture or example folder belongs to
+  no product and is not sent at all; a manifest over MAX_MANIFEST_BYTES is listed in `left_out`.
+- Statements are read from code (CODE): Python's with its own parser, and the others with a scanner that
+  knows each language's comments and strings, so nothing inside either is ever a statement. A statement's
+  line is that of its first character and its text runs to its last, exactly as in the file.
+- The facts, as compact JSON compressed with xz, fit MAX_COMPRESSED_BYTES. When they do not, statements go
+  one file at a time, tests first, then other code and then manifests, each in reverse path order, and
+  every path that went is listed in `left_out`, so the service can tell a cut interface from a whole one.
+
+Run as `interface_facts.py <checkout>` to print a checkout's facts.
+"""
+
+from __future__ import annotations
+
+import ast
+import codecs
+import json
+import lzma
+import re
+import subprocess
+import sys
+import warnings
+from bisect import bisect_right
+from pathlib import Path
+
+# The service's limit on a compressed request (MAX_COMPRESSED_BYTES in remote_features.py). The facts
+# alone fit it; remote_features.py fits them again when the analysis beside them takes the request over.
+MAX_COMPRESSED_BYTES = 4_300_000
+# Lockfiles are often large; one over this is listed in `left_out` instead.
+MAX_MANIFEST_BYTES = 8_000_000
+# The facts are measured at the preset the request is compressed at (MERGE_RISK_PRESET in
+# remote_features.py): fast, and never smaller than what a higher preset gives.
+PRESET = 1
+# Vendored code is never a repository's own interface; build output repeats the code it comes from.
+VENDORED = re.compile(r"(^|/)(node_modules|bower_components|vendor|third_party|\.venv|venv|site-packages|dist|build)/")
+# What the service's package rules read: manifests and lockfiles, TypeScript configs and the files its
+# install-step rule reads, by file name at any depth, and CI workflows by their full path.
+MANIFESTS = re.compile(
+    r"(^|/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|[tj]sconfig[^/]*\.json"
+    r"|pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.(txt|in)|uv\.lock|poetry\.lock"
+    r"|pom\.xml|(build|settings)\.gradle(\.kts)?|gradle/libs\.versions\.toml"
+    r"|[^/]*\.(cs|fs|vb)proj|Directory\.(Build|Packages)\.props|packages\.config|packages\.lock\.json"
+    r"|action\.ya?ml|Dockerfile[^/]*|[^/]*\.dockerfile|[^/]*\.sh|\.gitlab-ci\.yml"
+    r"|azure-pipelines[^/]*\.ya?ml|Jenkinsfile)$"
+    r"|^\.github/workflows/[^/]+\.ya?ml$|^\.circleci/config\.yml$"
+)
+# A lockfile in a test, fixture or example folder pins what a test or a sample installs, not a product.
+LOCKFILES = re.compile(
+    r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|packages\.lock\.json)$"
+)
+EXAMPLES = re.compile(r"(^|/)(test|tests|__tests__|fixtures|fixture|__fixtures__|example|examples)/")
+CODE = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt", ".cs")
+# Minified code and declaration files repeat the code they come from.
+NOT_CODE = (".min.js", ".d.ts", ".d.mts", ".d.cts")
+# Tests provide and require nothing for other repositories, so facts that do not fit lose theirs first.
+TESTS = re.compile(
+    r"(^|/)(test|tests|__tests__|spec|specs|testing|fixtures|fixture|__fixtures__|__mocks__)/"
+    r"|(^|/)(test_[^/]*|[^/]*_test\.py|[^/]*\.(test|spec)\.[^/]*|[^/]*Tests?\.(cs|java|kt))$"
+)
+
+
+def collect(checkout: Path, budget: int = MAX_COMPRESSED_BYTES) -> dict:
+    """The facts of the git checkout at `checkout`, fitted to `budget` bytes of xz."""
+    listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z"], capture_output=True, check=True).stdout
+    names = set()
+    for raw in listed.split(b"\0"):
+        try:
+            names.add(raw.decode("utf-8"))
+        except UnicodeDecodeError:  # a path JSON could not carry as it is
+            continue
+    paths, manifests, statements, left_out = [], {}, {}, []
+    for name in sorted(names):
+        if not name or VENDORED.search(name):
+            continue
+        path = checkout
+        for part in name.split("/"):
+            path = path / part
+            if path.is_symlink():
+                break
+        if path.is_symlink() or not path.is_file():  # a symlink, under one, or deleted from the worktree
+            continue
+        manifest = bool(MANIFESTS.search(name)) and not (LOCKFILES.search(name) and EXAMPLES.search(name))
+        code = name.endswith(CODE) and not name.endswith(NOT_CODE)
+        text = _utf8(path, keep=manifest or code)
+        if text is None:
+            continue
+        paths.append(name)
+        if manifest and path.stat().st_size > MAX_MANIFEST_BYTES:
+            left_out.append(name)
+        elif manifest:
+            manifests[name] = text
+        if code and (found := _statements(name, text)):
+            statements[name] = found
+    return fit(
+        {"version": 1, "paths": paths, "manifests": manifests, "statements": statements, "left_out": left_out}, budget
+    )
+
+
+def _utf8(path: Path, keep: bool) -> str | None:
+    """The file's text when `keep`, else "", or None when it is not UTF-8. It is read a megabyte at a time,
+    so a large binary file is turned away at its first bytes and never held whole."""
+    decoder, parts = codecs.getincrementaldecoder("utf-8")(), []
+    try:
+        with open(path, "rb") as file:
+            while chunk := file.read(1 << 20):
+                part = decoder.decode(chunk)
+                if keep:
+                    parts.append(part)
+            decoder.decode(b"", final=True)
+    except (OSError, UnicodeDecodeError):
+        return None
+    return "".join(parts)
+
+
+def fit(facts: dict, budget: int) -> dict:
+    """`facts`, or when their compact JSON is over `budget` bytes of xz, the fewest drops that bring it under:
+    a file's statements, tests first, then other code, then a manifest's text, each in reverse path order.
+    Every path dropped joins `left_out`. The cut is found by halving, since every drop makes the facts
+    smaller, so a repository of 20,000 files compresses its facts some fifteen times at most."""
+
+    def size(candidate: dict) -> int:
+        return len(lzma.compress(json.dumps(candidate, separators=(",", ":")).encode(), preset=PRESET))
+
+    if size(facts) <= budget:
+        return facts
+    code = sorted(facts["statements"], reverse=True)
+    order = [("statements", path) for path in code if TESTS.search(path)]
+    order += [("statements", path) for path in code if not TESTS.search(path)]
+    order += [("manifests", path) for path in sorted(facts["manifests"], reverse=True)]
+
+    def without(count: int) -> dict:
+        dropped = set(order[:count])
+        kept = {
+            field: {path: value for path, value in facts[field].items() if (field, path) not in dropped}
+            for field in ("manifests", "statements")
+        }
+        left_out = sorted({*facts["left_out"], *(path for _, path in dropped)})
+        return {"version": facts["version"], "paths": facts["paths"], **kept, "left_out": left_out}
+
+    low, high = 0, len(order)  # dropping `low` is over the budget; dropping `high` is the most there is
+    if size(without(high)) > budget:
+        return without(high)
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (low, middle) if size(without(middle)) <= budget else (middle, high)
+    return without(high)
+
+
+# --- Statements ------------------------------------------------------------------------------------
+
+
+def _statements(name: str, text: str) -> list[list]:
+    """The file's statements in source order, each as [line, text]."""
+    text = text.removeprefix("\ufeff")  # a byte order mark is no character of the first line
+    if name.endswith(".py"):
+        return _python(text)
+    newlines = [match.start() for match in re.finditer("\n", text)]
+    if name.endswith((".java", ".kt")):
+        spans = _jvm(text, _tokens(text, "kt" if name.endswith(".kt") else "java"), newlines, name.endswith(".kt"))
+    elif name.endswith(".cs"):
+        spans = _csharp(text, _tokens(text, "cs"))
+    else:
+        spans = _javascript(text, _tokens(text, "js"))
+    return [[bisect_right(newlines, start - 1) + 1, text[start:end]] for start, end in spans]
+
+
+def _python(text: str) -> list[list]:
+    """Every `import` and `from ... import` statement, wherever it is, from Python's own parser. A file that
+    does not parse is read a line at a time: a line that starts with `import`, or with `from` and holds
+    `import` later, is one statement."""
+    try:
+        with warnings.catch_warnings():  # an invalid escape in a string is the file's business
+            warnings.simplefilter("ignore")
+            module = ast.parse(text)
+    except Exception:  # SyntaxError, and RecursionError or MemoryError on a deeply nested file
+        return [
+            [number, line.strip()]
+            for number, line in enumerate(text.split("\n"), 1)
+            if re.match(r"[ \t]*(import\b|from\b.*\bimport\b)", line)
+        ]
+    lines = text.split("\n")
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+
+    def offset(number: int, column: int) -> int:  # the parser counts columns in UTF-8 bytes
+        line = lines[number - 1]
+        return starts[number - 1] + (column if line.isascii() else len(line.encode()[:column].decode()))
+
+    nodes = sorted(
+        (node.lineno, node.col_offset, node.end_lineno, node.end_col_offset)
+        for node in ast.walk(module)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+    )
+    return [
+        [line, text[offset(line, column) : offset(end_line, end_column)]]
+        for line, column, end_line, end_column in nodes
+    ]
+
+
+# The scanner splits code into identifiers, plain string literals, punctuation and the rest, skipping white
+# space and comments. Each run has one quantifier, so no pattern backtracks more than linearly.
+_TOKEN = re.compile(
+    r"(?P<space>\s+)"
+    r"|(?P<comment>//[^\n]*|/\*.*?(?:\*/|\Z))"
+    r"|(?P<str>'[^'\\\n]*(?:\\.[^'\\\n]*)*'|\"[^\"\\\n]*(?:\\.[^\"\\\n]*)*\")"
+    r"|(?P<other>['\"][^\\\n]*(?:\\.[^\\\n]*)*)"  # a quote its line never closes
+    r"|(?P<id>@?(?:[^\W\d]|\$)[\w$]*)"
+    r"|(?P<number>\.?\d[\w.]*)"
+    r"|(?P<punct>.)",
+    re.S,
+)
+# A string's body up to where it ends or an interpolation opens, per kind of string that has them: a
+# JavaScript template, a Kotlin string and raw string, and a C# interpolated and verbatim interpolated one.
+_BODY = {
+    "js`": re.compile(r"[^`\\$]*(?:(?:\\.|\$(?!\{))[^`\\$]*)*", re.S),
+    "kt": re.compile(r"[^\"\\$\n]*(?:(?:\\.|\$(?!\{))[^\"\\$\n]*)*", re.S),
+    "kt3": re.compile(r"[^\"$]*(?:(?:\"(?!\"\")|\$(?!\{))[^\"$]*)*"),
+    "cs$": re.compile(r"[^\"\\{\n]*(?:(?:\\.|\{\{)[^\"\\{\n]*)*", re.S),
+    "cs$@": re.compile(r"[^\"{]*(?:(?:\"\"|\{\{)[^\"{]*)*"),
+}
+# Where each kind ends, and what opens an interpolation in it.
+_CLOSE = {"js`": "`", "kt": '"', "kt3": '"""', "cs$": '"', "cs$@": '"'}
+_OPEN = {"js`": "${", "kt": "${", "kt3": "${", "cs$": "{", "cs$@": "{"}
+_JAVA_BLOCK = re.compile(r'"""[^"\\]*(?:(?:\\.|"(?!""))[^"\\]*)*(?:"""|\Z)', re.S)
+_CS_STRING = re.compile(r'(\$*)(@?)(\$*)("""+|")')
+_CS_VERBATIM = re.compile(r'@"[^"]*(?:""[^"]*)*(?:"|\Z)')
+_REGEX = re.compile(r"/(?![*/])[^/\\\[\n]*(?:(?:\\.|\[[^\]\\\n]*(?:\\.[^\]\\\n]*)*\])[^/\\\[\n]*)*/[A-Za-z]*")
+# After these words a `/` starts a regular expression; after any other word it divides.
+_BEFORE_EXPRESSION = {
+    "return",
+    "typeof",
+    "instanceof",
+    "in",
+    "of",
+    "new",
+    "delete",
+    "void",
+    "throw",
+    "case",
+    "do",
+    "else",
+}
+_BEFORE_EXPRESSION |= {"yield", "await"}
+
+
+def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
+    """The code's tokens as (kind, start, end): `id`, `str` (a string literal with nothing interpolated),
+    `number`, `punct` (one character) or `other` (the rest of a string, a regular expression). The code
+    inside an interpolation (`${...}`, C#'s `{...}`) is scanned as code, so a string inside one ends where it
+    should and does not end the outer one."""
+    tokens: list[tuple[str, int, int]] = []
+    holes: list[list] = []  # per open interpolation: the kind of string it is in and the braces open inside it
+    i, n = 0, len(text)
+    if language == "js" and text.startswith("#!"):
+        i = n if (i := text.find("\n")) < 0 else i
+
+    def string(at: int, kind: str) -> int:  # scan a string's body from `at` to its end or an interpolation
+        end = _BODY[kind].match(text, at).end()
+        if text.startswith(_CLOSE[kind], end):
+            end += len(_CLOSE[kind])
+            if kind == "kt3":  # a raw string's closing quotes are its last three
+                end = re.compile('"*').match(text, end).end()
+        elif text.startswith(_OPEN[kind], end):
+            holes.append([kind, 0])
+            end += len(_OPEN[kind])
+        elif end < n and text[end] == "\n":  # a one-line string its line never closes
+            end += 1
+        tokens.append(("other", at, end))
+        return end
+
+    while i < n:
+        c = text[i]
+        if holes and c in "{}":
+            if c == "{":
+                holes[-1][1] += 1
+            elif holes[-1][1]:
+                holes[-1][1] -= 1
+            else:
+                i = string(i + 1, holes.pop()[0])
+                continue
+            tokens.append(("punct", i, i + 1))
+            i += 1
+        elif language == "js" and c == "`":
+            i = string(i + 1, "js`")
+        elif language == "js" and c == "/" and text[i + 1 : i + 2] not in ("/", "*") and _regex_starts(text, tokens):
+            match = _REGEX.match(text, i)
+            end = match.end() if match else i + 1
+            tokens.append(("other" if match else "punct", i, end))
+            i = end
+        elif language in ("java", "kt") and text.startswith('"""', i):
+            if language == "java":
+                end = _JAVA_BLOCK.match(text, i).end()
+                tokens.append(("other", i, end))
+                i = end
+            else:
+                i = string(i + 3, "kt3")
+        elif language == "kt" and c == '"':
+            i = string(i + 1, "kt")
+        elif language == "kt" and c == "`" and (end := text.find("`", i + 1)) > 0 and "\n" not in text[i:end]:
+            tokens.append(("id", i, end + 1))
+            i = end + 1
+        elif language == "kt" and text.startswith("/*", i):  # Kotlin's block comments nest
+            depth, j = 0, i
+            for mark in re.compile(r"/\*|\*/").finditer(text, i):
+                depth += 1 if mark[0] == "/*" else -1
+                j = mark.end()
+                if not depth:
+                    break
+            i = j if not depth else n
+        elif language == "cs" and c in '$@"' and (opener := _CS_STRING.match(text, i)):
+            dollars, verbatim, quotes = opener[1] + opener[3], opener[2], opener[4]
+            if len(quotes) >= 3:  # a raw string ends at as many quotes as it opened with
+                end = text.find(quotes, opener.end())
+                end = n if end < 0 else end + len(quotes)
+                tokens.append(("other", i, end))
+                i = end
+            elif dollars:
+                i = string(opener.end(), "cs$@" if verbatim else "cs$")
+            elif verbatim:
+                end = _CS_VERBATIM.match(text, i).end()
+                tokens.append(("other", i, end))
+                i = end
+            else:
+                match = _TOKEN.match(text, i)
+                tokens.append((match.lastgroup, i, match.end()))
+                i = match.end()
+        elif language == "cs" and c == "#" and not text[text.rfind("\n", 0, i) + 1 : i].strip():
+            i = n if (i := text.find("\n", i)) < 0 else i  # a preprocessor line
+        else:
+            match = _TOKEN.match(text, i)
+            if match.lastgroup not in ("space", "comment"):
+                tokens.append((match.lastgroup, i, match.end()))
+            i = match.end()
+    return tokens
+
+
+def _regex_starts(text: str, tokens: list) -> bool:
+    """Whether a `/` after these tokens starts a regular expression rather than dividing."""
+    if not tokens:
+        return True
+    kind, start, end = tokens[-1]
+    if kind == "id":
+        return text[start:end] in _BEFORE_EXPRESSION
+    return kind == "punct" and text[start:end] not in ")]}"
+
+
+def _javascript(text: str, tokens: list) -> list[tuple[int, int]]:
+    """`import ... from "m"`, `import "m"`, `export ... from "m"` and `import x = require("m")`, with import
+    attributes and a trailing `;`, and `require("m")` and `import("m")` calls of one string literal."""
+
+    def word(j: int) -> str:
+        return text[tokens[j][1] : tokens[j][2]] if j < len(tokens) else ""
+
+    def kind(j: int) -> str:
+        return tokens[j][0] if j < len(tokens) else ""
+
+    def call(j: int) -> int | None:  # `require("m")` or `import("m")` at j: where it ends
+        return j + 3 if word(j + 1) == "(" and kind(j + 2) == "str" and word(j + 3) == ")" else None
+
+    def tail(j: int) -> int:  # the module's string at j, then any `with { ... }` and `;`
+        if word(j + 1) in ("with", "assert") and word(j + 2) == "{":
+            k = j + 3
+            while k < len(tokens) and word(k) != "}":
+                k += 1
+            j = k if k < len(tokens) else j
+        return j + 1 if word(j + 1) == ";" else j
+
+    def declaration(i: int) -> int | None:  # `import` at i, as a statement: where it ends
+        if word(i + 1) == "(":
+            return call(i)
+        if kind(i + 1) == "str":
+            return tail(i + 1)
+        j = i + 1
+        while j < len(tokens):
+            if word(j) == "from" and kind(j + 1) == "str" and j > i + 1:
+                return tail(j + 1)
+            if word(j) == "=":
+                end = call(j + 1) if word(j + 1) == "require" else None
+                return None if end is None else (end + 1 if word(end + 1) == ";" else end)
+            if (
+                kind(j) != "id"
+                and word(j) not in ("{", "}", ",", "*")
+                and not (kind(j) == "str" and word(j - 1) in "{,")
+            ):
+                return None
+            j += 1
+        return None
+
+    def reexport(i: int) -> int | None:  # `export` at i: where `export ... from "m"` ends
+        j = i + 1 + (word(i + 1) == "type")
+        if word(j) == "*":
+            j += 1 + 2 * (word(j + 1) == "as")
+        elif word(j) == "{":
+            while j < len(tokens) and word(j) != "}":
+                if kind(j) not in ("id", "str") and word(j) not in ("{", ","):
+                    return None
+                j += 1
+            j += 1
+        else:
+            return None
+        return tail(j + 1) if word(j) == "from" and kind(j + 1) == "str" else None
+
+    found, i = [], 0
+    while i < len(tokens):
+        end, keyword = None, word(i)
+        if tokens[i][0] == "id" and (not i or word(i - 1) != "."):
+            if keyword == "import":
+                end = declaration(i)
+            elif keyword == "export":
+                end = reexport(i)
+            elif keyword == "require":
+                end = call(i)
+        if end is None:
+            i += 1
+            continue
+        found.append((tokens[i][1], tokens[end][2]))
+        i = end + 1
+    return found
+
+
+def _jvm(text: str, tokens: list, newlines: list[int], kotlin: bool) -> list[tuple[int, int]]:
+    """Java's and Kotlin's `package` declaration and imports (static, wildcard, Kotlin's `as`), with a
+    trailing `;`. Kotlin's `import` and `package` are words a name may use, so there they open a line."""
+
+    def word(j: int) -> str:
+        return text[tokens[j][1] : tokens[j][2]] if j < len(tokens) else ""
+
+    def kind(j: int) -> str:
+        return tokens[j][0] if j < len(tokens) else ""
+
+    found, i = [], 0
+    while i < len(tokens):
+        keyword, start = word(i), tokens[i][1]
+        if kind(i) != "id" or keyword not in ("package", "import") or (i and word(i - 1) == "."):
+            i += 1
+            continue
+        # The first word on its line, or after a `;`.
+        opens = not i or word(i - 1) == ";" or bisect_right(newlines, tokens[i - 1][1]) < bisect_right(newlines, start)
+        if kotlin and not opens:
+            i += 1
+            continue
+        j = i + 1 + (keyword == "import" and word(i + 1) == "static" and kind(i + 2) == "id")
+        if kind(j) != "id":
+            i += 1
+            continue
+        while word(j + 1) == "." and (kind(j + 2) == "id" or word(j + 2) == "*"):
+            j += 2
+            if word(j) == "*":
+                break
+        if keyword == "import" and word(j + 1) == "as" and kind(j + 2) == "id":
+            j += 2
+        j += word(j + 1) == ";"
+        found.append((start, tokens[j][2]))
+        i = j + 1
+    return found
+
+
+def _csharp(text: str, tokens: list) -> list[tuple[int, int]]:
+    """Every `namespace` declaration (a block-scoped one without its brace) and `using` directive: `using X;`,
+    `global using X;`, `using static X.Y;` and `using A = X.Y;`. A `using (...)` or `using var` statement
+    disposes of something and is no directive."""
+
+    def word(j: int) -> str:
+        return text[tokens[j][1] : tokens[j][2]] if j < len(tokens) else ""
+
+    def kind(j: int) -> str:
+        return tokens[j][0] if j < len(tokens) else ""
+
+    def name(j: int) -> int | None:  # a qualified name from j, generic arguments included: where it ends
+        if kind(j) != "id":
+            return None
+        while word(j + 1) == "." and kind(j + 2) == "id" or word(j + 1) == ":" == word(j + 2) and kind(j + 3) == "id":
+            j += 2 if word(j + 1) == "." else 3
+        if word(j + 1) == "<":
+            depth = 0
+            for k in range(j + 1, len(tokens)):
+                depth += {"<": 1, ">": -1}.get(word(k), 0)
+                if word(k) in (";", "{", "}"):
+                    return None
+                if not depth:
+                    return k
+            return None
+        return j
+
+    found, i = [], 0
+    while i < len(tokens):
+        keyword, end = word(i), None
+        start = tokens[i - 1][1] if keyword == "using" and i and word(i - 1) == "global" else tokens[i][1]
+        if kind(i) != "id" or (i and word(i - 1) == "."):
+            pass
+        elif keyword == "namespace" and (j := name(i + 1)) is not None:
+            end = j + 1 if word(j + 1) == ";" else j if word(j + 1) == "{" else None
+        elif keyword == "using" and kind(i + 1) == "id" and word(i + 2) == "=" and word(i + 1) != "static":
+            k = i + 3
+            while k < len(tokens) and word(k) not in (";", "{", "}"):
+                k += 1
+            end = k if word(k) == ";" else None
+        elif keyword == "using" and (j := name(i + 1 + (word(i + 1) == "static"))) is not None:
+            end = j + 1 if word(j + 1) == ";" else None
+        if end is None:
+            i += 1
+            continue
+        found.append((start, tokens[end][2]))
+        i = end + 1
+    return found
+
+
+if __name__ == "__main__":
+    print(json.dumps(collect(Path(sys.argv[1])), indent=1, sort_keys=True, ensure_ascii=False))
