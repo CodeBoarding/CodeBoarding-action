@@ -149,20 +149,24 @@ MERGE_RISK_UNCHECKED = {
 }
 # The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
 MAX_MARKER_CHARS = 8_000
-# What /v1/interface reads (licensing-aws remote_analysis/interface/): manifests, lockfiles, TypeScript
-# configs and install steps in CI, Dockerfiles and scripts, by name, and then the code it reads imports from.
+# What /v1/interface has rules for (licensing-aws remote_analysis/interface/): manifests and lockfiles,
+# TypeScript configs and the files its install-step rule reads, by name, then the code it reads imports from.
 INTERFACE_MANIFESTS = re.compile(
     r"(^|/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|[tj]sconfig[\w.-]*\.json"
     r"|pyproject\.toml|setup\.(py|cfg)|requirements[\w.-]*\.(txt|in)|uv\.lock|poetry\.lock"
-    r"|pom\.xml|(build|settings)\.gradle(\.kts)?|libs\.versions\.toml"
+    r"|pom\.xml|(build|settings)\.gradle(\.kts)?|gradle/libs\.versions\.toml"
     r"|[^/]+\.(cs|fs|vb)proj|Directory\.(Build|Packages)\.props|packages\.config|packages\.lock\.json"
     r"|action\.ya?ml|Dockerfile[\w.-]*|[\w.-]+\.dockerfile|[\w.-]+\.sh|\.gitlab-ci\.yml"
     r"|azure-pipelines[\w.-]*\.ya?ml|Jenkinsfile)$"
     r"|^\.github/workflows/[^/]+\.ya?ml$|^\.circleci/config\.yml$"
 )
 INTERFACE_CODE = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt", ".cs")
-# Vendored code is never a repository's own interface; the service drops it too.
-INTERFACE_EXCLUDE = re.compile(r"(^|/)(node_modules|bower_components|vendor|third_party|\.venv|venv|site-packages)/")
+# Vendored code is never a repository's own interface, and the service drops it too; build output and
+# declaration files repeat the code they come from.
+INTERFACE_EXCLUDE = re.compile(
+    r"(^|/)(node_modules|bower_components|vendor|third_party|\.venv|venv|site-packages|dist|build)/"
+    r"|\.min\.js$|\.d\.[cm]?ts$"
+)
 # Tests provide and require nothing, but name local modules; a request that cannot hold everything drops them first.
 INTERFACE_TESTS = re.compile(
     r"(^|/)(tests?|__tests__|specs?|testing|fixtures?|__fixtures__|__mocks__)/"
@@ -170,18 +174,17 @@ INTERFACE_TESTS = re.compile(
 )
 # Lockfiles are often larger than a source file may be; this many bytes of one are still worth sending.
 MAX_MANIFEST_BYTES = 8_000_000
-# The files the first request carries, in bytes; one over MAX_COMPRESSED_BYTES is built again with fewer,
-# aimed by the ratio it measured, up to INTERFACE_COMPRESSIONS times in all.
-INTERFACE_SOURCE_BYTES = 32_000_000
+# The JSON the first request may be. One over MAX_COMPRESSED_BYTES is built again with fewer files, a little
+# under what the ratio it measured says fits, up to INTERFACE_COMPRESSIONS times in all.
+INTERFACE_JSON_BYTES = 40_000_000
 INTERFACE_COMPRESSIONS = 3
 # The service parses and calls no model; past this the run goes on without the interface.
 INTERFACE_TIMEOUT = 180
-# The newest tag names sent: a published package records the versions they release.
-MAX_TAGS = 500
+# The newest hundred tag names, one page: the service keeps the versions they release for a package it
+# publishes, and a version a product depends on is a recent one.
 TAGS_QUERY = """
-query($owner:String!,$name:String!,$c:String){ repository(owner:$owner, name:$name){
-  refs(refPrefix:"refs/tags/", first:100, after:$c, orderBy:{field:TAG_COMMIT_DATE, direction:DESC}){
-    pageInfo{ hasNextPage endCursor } nodes{ name } } } }"""
+query($owner:String!,$name:String!){ repository(owner:$owner, name:$name){
+  refs(refPrefix:"refs/tags/", first:100, orderBy:{field:TAG_COMMIT_DATE, direction:DESC}){ nodes{ name } } } }"""
 INTERFACE_NAME = "interface.json"
 INTERFACE_BASE_NAME = "interface.base.json"
 
@@ -589,17 +592,18 @@ def source_allowed(env: dict) -> bool:
     return env.get("CLOSED_FEATURES_SOURCE", "true").strip().lower() != "false"
 
 
-def tracked_text(checkout: Path, wanted, max_bytes: int = MAX_FILE_BYTES):
-    """The checkout's tracked files whose names `wanted` accepts, in path order, as (name, text, size). A
-    file over `max_bytes`, not UTF-8, a symlink or under one is left out."""
+def tracked_text(checkout: Path, limit):
+    """The checkout's tracked files in path order, as (name, text, size), each read only when it is no larger
+    than `limit(name)` bytes (0 for a file not wanted). A file not UTF-8, a symlink or under one is left out."""
     listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z"], capture_output=True, check=True).stdout
     for name in listed.decode("utf-8", "replace").split("\0"):
-        if not name or not wanted(name):
+        most = limit(name) if name else 0
+        if not most:
             continue
         try:
             path = _checkout_file(checkout, name)
             size = path.stat().st_size
-            if size <= max_bytes and path.is_file():
+            if size <= most and path.is_file():
                 yield name, path.read_text(encoding="utf-8"), size
         except (OSError, UnicodeDecodeError):
             continue
@@ -611,10 +615,11 @@ def collect_source(env: dict) -> tuple[str | None, str | None]:
         return None, "turned off by the workflow"
     total = 0
     files: dict[str, str] = {}
-    checkout = Path(env["CHECKOUT_DIR"])
-    for name, text, size in tracked_text(
-        checkout, lambda n: n.endswith(SOURCE_EXTENSIONS) and not SOURCE_EXCLUDE.search(n)
-    ):
+
+    def limit(name: str) -> int:
+        return MAX_FILE_BYTES if name.endswith(SOURCE_EXTENSIONS) and not SOURCE_EXCLUDE.search(name) else 0
+
+    for name, text, size in tracked_text(Path(env["CHECKOUT_DIR"]), limit):
         files[name] = text
         total += size
         if total > MAX_SOURCE_BYTES:
@@ -945,64 +950,62 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
 
 def interface_files(checkout: Path) -> list[tuple[str, str]]:
     """The tracked files the interface reads, in the order a request keeps them: manifests, lockfiles and
-    install steps, then code, then tests, each in path order. Code over MAX_FILE_BYTES is left out."""
+    install steps (up to MAX_MANIFEST_BYTES each), then code, then tests (up to MAX_FILE_BYTES each), each
+    in path order."""
+    ranks: dict[str, int] = {}
 
-    def rank(name: str) -> int | None:
+    def limit(name: str) -> int:
         if INTERFACE_EXCLUDE.search(name):
-            return None
-        if INTERFACE_MANIFESTS.search(name):
             return 0
+        if INTERFACE_MANIFESTS.search(name):
+            ranks[name] = 0
+            return MAX_MANIFEST_BYTES
         if name.endswith(INTERFACE_CODE):
-            return 2 if INTERFACE_TESTS.search(name) else 1
-        return None
+            ranks[name] = 2 if INTERFACE_TESTS.search(name) else 1
+            return MAX_FILE_BYTES
+        return 0
 
-    found = [
-        (rank(name), name, text)
-        for name, text, size in tracked_text(checkout, lambda name: rank(name) is not None, MAX_MANIFEST_BYTES)
-        if rank(name) == 0 or size <= MAX_FILE_BYTES
-    ]
-    return [(name, text) for _, name, text in sorted(found)]
+    found = sorted((ranks[name], name, text) for name, text, _ in tracked_text(checkout, limit))
+    return [(name, text) for _, name, text in found]
 
 
-def interface_request(repo: str, sha: str, tags: list[str], analysis: str, files: list[tuple[str, str]]):
-    """The interface request, xz-compressed, holding as many of `files` as fit in their order, and the names
-    of those left out. TooLarge when not even a request aimed by the measured ratio fits."""
-    sizes = [len(text.encode()) for _, text in files]
-    room = INTERFACE_SOURCE_BYTES
-    for _ in range(INTERFACE_COMPRESSIONS):
-        source, left_out, used = {}, [], 0
-        for (name, text), size in zip(files, sizes):
-            if used + size <= room:
-                source[name] = text
-                used += size
-            else:
-                left_out.append(name)
-        body = {"version": 1, "repo": repo, "sha": sha, "tags": tags}
-        body["files"] = {"analysis.json": analysis, "source.json": json.dumps(source)}
-        data = lzma.compress(json.dumps(body).encode(), preset=9 | lzma.PRESET_EXTREME)
-        if len(data) <= MAX_COMPRESSED_BYTES:
-            return data, left_out
-        room = used * MAX_COMPRESSED_BYTES * 9 // (len(data) * 10)
-    raise TooLarge(f"its request is {len(data) / 1e6:.1f} MB compressed, over the service's limit")
+def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str, files: list[tuple[str, str]]):
+    """The interface request and the names of the files left out of it, from the end of `files`. Its JSON
+    is held to INTERFACE_JSON_BYTES, counted per file rather than serialised again, and compressed at
+    MERGE_RISK_PRESET, since this request is not kept either. Only when that is over the compressed limit
+    is it built again, a little under what the ratio just measured says fits."""
+    body = {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags})}
+    # A file's bytes in the request: its entry in source.json, escaped again inside the request.
+    cost = [len(json.dumps(json.dumps({name: text}))) for name, text in files]
+    size = len(json.dumps({**body, "files": {"analysis.json": analysis, "source.json": "{}"}})) + sum(cost)
+    kept, budget = len(files), INTERFACE_JSON_BYTES
+    for compressions in range(1, INTERFACE_COMPRESSIONS + 1):
+        while kept and size > budget:
+            kept -= 1
+            size -= cost[kept]
+        request = {**body, "files": {"analysis.json": analysis, "source.json": json.dumps(dict(files[:kept]))}}
+        try:
+            data = _encode(request, MAX_FEATURE_JSON_BYTES, "request", MERGE_RISK_PRESET)
+            return data, [name for name, _ in files[kept:]]
+        except TooLarge as error:
+            if not kept or error.fits is None or compressions == INTERFACE_COMPRESSIONS:
+                raise
+            budget = error.fits * 9 // 10
 
 
-def repository_tags(env: dict) -> list[str]:
-    """The repository's newest MAX_TAGS tag names, sorted, so an unchanged repository sends the same list."""
+def repository_tags(env: dict) -> list[str] | None:
+    """The repository's newest hundred tag names, sorted, so an unchanged repository sends the same list.
+    None when GitHub does not give them: the request then says nothing about releases, where an empty
+    list would say there are none."""
     owner, name = env["REPOSITORY"].split("/", 1)
     url = env.get("GITHUB_GRAPHQL_URL") or f"{env.get('GITHUB_API_URL', 'https://api.github.com')}/graphql"
-    names: list[str] = []
-    cursor = None
-    while len(names) < MAX_TAGS:
-        variables = {"owner": owner, "name": name, "c": cursor}
-        answer = _github(
-            url, method="POST", payload={"query": TAGS_QUERY, "variables": variables}, token=env["GITHUB_TOKEN"]
-        )
-        refs = json.loads(answer)["data"]["repository"]["refs"]
-        names += [ref["name"] for ref in refs["nodes"]]
-        if not refs["pageInfo"]["hasNextPage"]:
-            break
-        cursor = refs["pageInfo"]["endCursor"]
-    return sorted(names[:MAX_TAGS])
+    payload = {"query": TAGS_QUERY, "variables": {"owner": owner, "name": name}}
+    try:
+        answer = json.loads(_github(url, method="POST", payload=payload, token=env["GITHUB_TOKEN"]))
+        return sorted(ref["name"] for ref in answer["data"]["repository"]["refs"]["nodes"])
+    except Exception as error:
+        print(f"Interface: sending no tags, reading them failed: {type(error).__name__}: {error}")
+        return None
 
 
 def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: str, analysis_path: Path, tags) -> bytes:
@@ -1014,7 +1017,6 @@ def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: s
         return [
             {
                 "component_id": row["component_id"],
-                "name": row.get("name"),
                 "file_methods": [{"file_path": f["file_path"]} for f in row.get("file_methods") or []],
                 "components": components(row.get("components")),
             }
@@ -1048,7 +1050,16 @@ def _log_interface(what: str, error: Exception) -> None:
 
 @contextmanager
 def _worktree(env: dict, sha: str):
-    """A worktree of the checkout at `sha`, fetched first when the shallow checkout does not hold it."""
+    """A checkout of `sha`: the merge base's that review-generate-baseline.sh left, when it is at that
+    commit and unchanged, or else a worktree of the checkout, fetched first when the shallow checkout does
+    not hold the commit."""
+    left = Path(env.get("RUNNER_TEMP") or tempfile.gettempdir()) / "codeboarding-review" / "base"
+    if left.is_dir():
+        git_left = ["git", "-C", str(left)]
+        head = subprocess.run([*git_left, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if head == sha and not subprocess.run([*git_left, "diff", "--quiet", "HEAD"], capture_output=True).returncode:
+            yield left
+            return
     git = ["git", "-C", env["CHECKOUT_DIR"]]
     if subprocess.run([*git, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode:
         auth = base64.b64encode(f"x-access-token:{env['GITHUB_TOKEN']}".encode()).decode()
@@ -1056,8 +1067,8 @@ def _worktree(env: dict, sha: str):
         # The header goes in the environment, never the command line an error would print.
         config = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader"}
         config["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
-        fetched = subprocess.run([*git, "fetch", "-q", "--depth=1", remote, sha], env={**os.environ, **config})
-        if fetched.returncode:
+        fetch = [*git, "fetch", "-q", "--depth=1", remote, sha]
+        if subprocess.run(fetch, env={**os.environ, **config}, capture_output=True, timeout=300).returncode:
             raise RuntimeError(f"could not fetch {sha[:7]}")
     path = Path(tempfile.mkdtemp(prefix="codeboarding-interface-", dir=env.get("RUNNER_TEMP")))
     subprocess.run([*git, "worktree", "add", "-q", "--detach", str(path), sha], capture_output=True, check=True)
@@ -1171,9 +1182,7 @@ def sync(env: dict | None = None) -> int:
         if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL") or not env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
             raise Skip("the job cannot mint an OIDC token; add `id-token: write` to its permissions")
         checkout, analysis_dir = Path(env["CHECKOUT_DIR"]), Path(env["ANALYSIS_DIR"])
-        sha = subprocess.run(
-            ["git", "-C", str(checkout), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
-        ).stdout.strip()
+        sha = env["ANALYZED_SHA"]
         answer = interface(
             service_url, _bearer(env), env, checkout, sha, analysis_dir / "analysis.json", repository_tags(env)
         )

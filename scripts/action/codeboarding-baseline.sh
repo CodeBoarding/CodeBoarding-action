@@ -160,8 +160,10 @@ CodeBoarding-Config: $CFG_HASH")
         baseline_fail "$branch already exists and is not a CodeBoarding baseline branch, so sync will not write to it. Rename that branch, or set codeboarding_analysis_location: in_place."
       fi
       parent=(-p "$tip")
+      # interface.json is one line, and a name it lists may be "timestamp": compared whole.
       if [ "$tip_source" = "$BASE_SHA" ] &&
-        git diff --quiet -I '"generated_at"' -I '"timestamp"' "$tip" "$new_tree"; then
+        git diff --quiet -I '"generated_at"' -I '"timestamp"' "$tip" "$new_tree" -- . ':!.codeboarding/interface.json' &&
+        git diff --quiet "$tip" "$new_tree" -- .codeboarding/interface.json; then
         emit_result "$files" false
         echo "::notice::$branch already holds this analysis of $SYNCED_BRANCH @${BASE_SHA:0:7}."
         exit 0

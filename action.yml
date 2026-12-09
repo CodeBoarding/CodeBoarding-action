@@ -580,8 +580,9 @@ runs:
     # Before delivery, so the baseline commit carries interface.json, and before the base is published,
     # so reviews forking here find it. Uses production by default; an empty URL disables it. It never
     # fails the run, and sends only the OIDC token: this job's github_token can write to the repository.
+    # in_place commits no interface, so it is read there only for the base GitHub.com publishes.
     - name: Read the interface
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != ''
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != '' && (steps.guard.outputs.analysis_branch != '' || github.server_url == 'https://github.com')
       continue-on-error: true
       shell: bash
       env:
@@ -590,6 +591,7 @@ runs:
         REPOSITORY: ${{ github.repository }}
         CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
         ANALYSIS_DIR: ${{ steps.sync_analyze.outputs.analysis_dir }}
+        ANALYZED_SHA: ${{ steps.sync_analyze.outputs.analyzed_sha }}
         STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
         GITHUB_TOKEN: ${{ inputs.github_token }}
         LICENSE_KEY: ${{ inputs.license_key }}

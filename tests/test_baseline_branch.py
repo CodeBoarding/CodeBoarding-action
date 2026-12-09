@@ -168,6 +168,18 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(values["committed"], "false")
         self.assertEqual(len(self._branch_log()), 1)
 
+    def test_a_changed_interface_on_the_same_commit_is_committed_whatever_names_it_lists(self) -> None:
+        # One line: a line filter on "timestamp" would hide any change to it.
+        interface = self.analysis.parent / "interface.json"
+        interface.write_text('{"extractor": "1", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
+        self._deliver()
+        interface.write_text('{"extractor": "2", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
+
+        _result, values = self._deliver()
+
+        self.assertEqual(values["committed"], "true")
+        self.assertIn('"extractor": "2"', git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"))
+
     def test_a_run_without_an_interface_commits_none(self) -> None:
         self._deliver()
 

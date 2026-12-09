@@ -228,15 +228,16 @@ merge risk returns size and tests only (`unchecked: no_model`).
 A fourth request, `POST /v1/interface`, reads what one commit provides to and requires from other
 repositories: the packages it publishes and depends on, and the symbols it imports. The service parses
 and calls no model, so no provider headers are sent. The request carries the analysis's component tree
-(which component holds each file, nothing more), the repository's newest 500 tag names, and
+(which component holds each file, nothing more), the repository's newest 100 tag names, and
 `source.json` with its own selection of tracked files: manifests and lockfiles (npm, yarn, pnpm,
 pyproject, setup.cfg, requirements, uv, poetry, Maven, Gradle and its version catalogs, .NET project
 and package files), TypeScript configs, workflows, Dockerfiles, CI files and shell scripts first, then
 `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`, `.kt` and `.cs` code, then
-tests. Vendored directories are left out, and code files over 300 KB (manifests up to 8 MB). When
-everything does not fit in the 4.3 MB compressed request, files are dropped from the end of that order
-and the log names how many and which. The answer, `interface.json`, is saved byte for byte, so an
-unchanged repository gives the same file:
+tests: only kinds of file the service has rules for. Vendored directories, `dist/` and `build/`
+output, minified JS and TypeScript declarations are left out, and code files over 300 KB (manifests up
+to 8 MB). When everything does not fit in the 4.3 MB compressed request, files are dropped from the end
+of that order and the log names how many and which. The answer, `interface.json`, is saved byte for
+byte, so an unchanged repository gives the same file:
 
 - In a review, the head's goes in the artifact as `closed/interface.json`. The merge base's is added as
   `closed/interface.base.json` unless the base analysis the review used already holds the merge base's
@@ -244,14 +245,18 @@ unchanged repository gives the same file:
 - In sync, it is read after the analysis and before delivery, and saved beside `analysis.json` in the
   same commit on `codeboarding/baseline` (a rerun that changes nothing commits nothing) and in the base
   analysis published for reviews. With `codeboarding_analysis_location: in_place` it is not committed
-  to the code branch: the commit it names changes on every push, which would make every push a
-  commit. Sync sends only the run's OIDC token, never `github_token`, which can write to the
-  repository, so the sync job needs `id-token: write`.
+  to the code branch, since the commit it names changes on every push and every push would become a
+  commit; on GitHub Enterprise Server, which publishes no base analysis, in_place does not read it at
+  all. Sync sends only the run's OIDC token, never `github_token`, which can write to the repository,
+  so the sync job needs `id-token: write`.
+
+**Sync now sends this repository's manifests and code to the service on every push** while
+`closed_features_source` is on, which is the default. Set it to `false` to keep them on the runner.
 
 It is skipped with one line in the log, and nothing written, without `id-token: write` in sync, with
-`closed_features_source: false`, or when the service refuses the caller (401, 402 or 403, as for a run
-without a license once the interface needs one). Any other failure (an error answer, no answer within 3
-minutes, an answer that is no interface of the commit asked about) is one notice; neither fails the run.
+`closed_features_source: false`, or when the service refuses the caller (401, 402 or 403). Any other
+failure (an error answer, no answer within 3 minutes, an answer that is no interface of the commit
+asked about) is one notice; neither fails the run.
 
 ### Providers
 

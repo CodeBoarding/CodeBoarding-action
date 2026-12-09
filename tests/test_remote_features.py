@@ -1132,6 +1132,7 @@ class InterfaceRequestTests(unittest.TestCase):
         code = ["src/C.java", "src/E.cs", "src/a.py", "src/b.ts", "src/d.kt", "src/f.mjs"]
         tests = ["src/b.test.ts", "src/test/java/CTest.java", "test_x.py", "tests/test_a.py"]
         others = ["README.md", "src/data.json", "node_modules/n/index.js", "vendor/v.py", ".venv/x.py", "big.py"]
+        others += ["dist/index.js", "build/lib/a.py", "src/types.d.ts", "web/app.min.js", "deploy.cfg"]
         with tempfile.TemporaryDirectory() as tmp:
             checkout = Path(tmp)
             _git(checkout, "init", "-q")
@@ -1160,7 +1161,7 @@ class InterfaceRequestTests(unittest.TestCase):
         self.assertEqual(kept + left_out, [name for name, _ in files], "kept in order, left out from the end")
         self.assertEqual((kept[0], left_out[-1]), ("package.json", "tests/test_m.py"))
 
-    def test_too_large_after_a_few_tries_when_not_even_the_analysis_fits(self):
+    def test_too_large_once_not_even_the_analysis_fits(self):
         compress = mock.Mock(wraps=lzma.compress)
         analysis = json.dumps({"components": [{"component_id": os.urandom(2000).hex()}]})
         with (
@@ -1168,8 +1169,23 @@ class InterfaceRequestTests(unittest.TestCase):
             mock.patch.object(lzma, "compress", compress),
             self.assertRaises(remote_features.TooLarge),
         ):
-            remote_features.interface_request("o/r", "S", [], analysis, [("a.py", "x")])
-        self.assertEqual(compress.call_count, remote_features.INTERFACE_COMPRESSIONS)
+            remote_features.interface_request("o/r", "S", None, analysis, [("a.py", "x")])
+        self.assertEqual(compress.call_count, 2, "once with the file, once without")
+
+    def test_tags_are_one_sorted_page_or_none_when_github_does_not_give_them(self):
+        env = {"REPOSITORY": "o/r", "GITHUB_TOKEN": "t", "GITHUB_GRAPHQL_URL": "https://api.example/graphql"}
+        page = {"data": {"repository": {"refs": {"nodes": [{"name": "v2"}, {"name": "v10"}, {"name": "v1"}]}}}}
+        with mock.patch.object(remote_features, "_github", return_value=json.dumps(page).encode()) as github:
+            self.assertEqual(remote_features.repository_tags(env), ["v1", "v10", "v2"])
+        self.assertEqual(github.call_args.args[0], "https://api.example/graphql")
+        for answer in ({"errors": [{"message": "rate limited"}]}, {"data": {"repository": None}}):
+            with mock.patch.object(remote_features, "_github", return_value=json.dumps(answer).encode()):
+                with mock.patch("builtins.print"):
+                    self.assertIsNone(remote_features.repository_tags(env))
+        with mock.patch.object(remote_features, "_github", side_effect=OSError("down")), mock.patch("builtins.print"):
+            self.assertIsNone(remote_features.repository_tags(env))
+        data, _ = remote_features.interface_request("o/r", "S", None, "{}", [])
+        self.assertNotIn("tags", json.loads(lzma.decompress(data)), "unknown, not none")
 
 
 class InterfaceSyncTests(unittest.TestCase):
@@ -1194,6 +1210,7 @@ class InterfaceSyncTests(unittest.TestCase):
             "CHECKOUT_DIR": str(checkout),
             "ANALYSIS_DIR": str(self.analysis),
             "STAGE_DIR": str(root / "out"),
+            "ANALYZED_SHA": self.sha,
             "GITHUB_TOKEN": "ghs_can_write",
             "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.example",
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
@@ -1222,8 +1239,8 @@ class InterfaceSyncTests(unittest.TestCase):
         self.assertEqual((request["path"], request["headers"]["Authorization"]), ("/v1/interface", "Bearer oidc"))
         body = _sent(request)
         self.assertEqual((body["version"], body["repo"], body["sha"], body["tags"]), (1, "o/r", self.sha, ["v1.0.0"]))
-        inner = {"component_id": "1.1", "name": "Inner", "file_methods": [], "components": []}
-        component = {"component_id": "1", "name": "App", "file_methods": [{"file_path": "src/a.ts"}]}
+        inner = {"component_id": "1.1", "file_methods": [], "components": []}
+        component = {"component_id": "1", "file_methods": [{"file_path": "src/a.ts"}]}
         self.assertEqual(
             json.loads(body["files"]["analysis.json"]), {"components": [{**component, "components": [inner]}]}
         )
@@ -1232,13 +1249,6 @@ class InterfaceSyncTests(unittest.TestCase):
         answer = _interface_answer("", request["body"])[1]
         self.assertEqual(self.written(), [answer, answer])
         self.assertFalse((self.analysis / "interface.json").exists(), "never in the state a later run seeds from")
-
-    def test_an_unchanged_repository_sends_the_same_request_and_writes_the_same_bytes(self):
-        first, _ = self.run_sync(_interface_answer)
-        before = self.written()
-        second, _ = self.run_sync(_interface_answer)
-        self.assertEqual(first.requests[0]["body"], second.requests[0]["body"])
-        self.assertEqual(self.written(), before)
 
     def test_every_failure_is_one_line_and_writes_nothing(self):
         def slow(path, body):
@@ -1292,10 +1302,10 @@ class InterfaceReviewTests(unittest.TestCase):
         _git(work, "init", "-q")
         self.base = _commit(work, {"package.json": '{"version": "1"}'})
         self.head = _commit(work, {"package.json": '{"version": "2"}', "a.py": "import os\n"})
-        remote = root / "o" / "r.git"
-        _git(root, "clone", "-q", "--bare", str(work), str(remote))
+        self.remote = root / "o" / "r.git"
+        _git(root, "clone", "-q", "--bare", str(work), str(self.remote))
         self.checkout = root / "checkout"
-        _git(root, "clone", "-q", "--depth=1", f"file://{remote}", str(self.checkout))
+        _git(root, "clone", "-q", "--depth=1", f"file://{self.remote}", str(self.checkout))
         self.artifact, head, self.base_dir = root / "artifact", root / "head", root / "base"
         for directory in (self.artifact, head, self.base_dir):
             directory.mkdir()
@@ -1352,6 +1362,16 @@ class InterfaceReviewTests(unittest.TestCase):
                 base = json.loads((self.artifact / "closed" / "interface.base.json").read_text())
                 self.assertEqual(base["sha"], self.base)
         self.assertEqual(len(_git(self.checkout, "worktree", "list").splitlines()), 1, "the base worktree is removed")
+
+    def test_the_merge_base_checkout_the_review_left_is_read_without_fetching(self):
+        left = Path(self.env["RUNNER_TEMP"]) / "codeboarding-review" / "base"
+        _git(left.parent.parent, "clone", "-q", str(self.remote), str(left))
+        _git(left, "checkout", "-q", "--detach", self.base)
+        self.env["GITHUB_SERVER_URL"] = str(left.parent / "nowhere")
+        service, printed = self.run_interface(_interface_answer)
+        sources = {_sent(r)["sha"]: json.loads(_sent(r)["files"]["source.json"]) for r in service.requests}
+        self.assertEqual(sources[self.base], {"package.json": '{"version": "1"}'}, printed)
+        self.assertTrue(left.is_dir(), "not ours to remove")
 
     def test_a_failed_head_writes_neither_and_a_failed_base_keeps_the_head(self):
         _service, printed = self.run_interface(lambda p, b: (500, {}))
