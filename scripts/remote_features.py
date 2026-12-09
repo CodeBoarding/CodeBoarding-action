@@ -1013,17 +1013,21 @@ def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: s
     are the same for an unchanged repository. Skip when the service refuses the caller."""
 
     # The service reads only which component holds each file, so the rest of the analysis stays here.
-    def components(rows) -> list[dict]:
+    root, sub_analyses = read_analysis(analysis_path)
+
+    def components(scope) -> list[dict]:
         return [
             {
-                "component_id": row["component_id"],
-                "file_methods": [{"file_path": f["file_path"]} for f in row.get("file_methods") or []],
-                "components": components(row.get("components")),
+                "component_id": component.component_id,
+                "file_methods": [{"file_path": group.file_path} for group in component.file_methods],
+                "components": components(sub_analyses[component.component_id])
+                if component.component_id in sub_analyses
+                else [],
             }
-            for row in rows or []
+            for component in scope.components
         ]
 
-    analysis = json.dumps({"components": components(json.loads(analysis_path.read_text()).get("components"))})
+    analysis = json.dumps({"components": components(root)})
     files = interface_files(checkout)
     data, left_out = interface_request(env["REPOSITORY"], sha, tags, analysis, files)
     if left_out:

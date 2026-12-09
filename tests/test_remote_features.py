@@ -1199,10 +1199,9 @@ class InterfaceSyncTests(unittest.TestCase):
         self.sha = _commit(checkout, {"package.json": '{"name": "a"}', "src/a.ts": "import x from 'y'\n"})
         self.analysis = root / "codeboarding-sync" / "analysis"
         self.analysis.mkdir(parents=True)
-        component = {"component_id": "1", "name": "App", "description": "d", "key_entities": [{"x": 1}]}
-        component["file_methods"] = [{"file_path": "src/a.ts", "methods": ["a.f"]}]
-        component["components"] = [{"component_id": "1.1", "name": "Inner"}]
-        (self.analysis / "analysis.json").write_text(json.dumps({"metadata": {"x": 1}, "components": [component]}))
+        (self.analysis / "analysis.json").write_text("{}")
+        top = _analysis([_component("1", "App", {"src/a.ts": ["a.f"]}, "d")])
+        parsed = (top, {"1": _analysis([_component("1.1", "Inner")])})
         self.staged = root / "out" / "base"
         self.staged.mkdir(parents=True)
         self.env = {
@@ -1216,7 +1215,8 @@ class InterfaceSyncTests(unittest.TestCase):
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
             "RUNNER_TEMP": str(root),
         }
-        for name, value in (("_bearer", {"Authorization": "Bearer oidc"}), ("repository_tags", ["v1.0.0"])):
+        stubs = (("_bearer", {"Authorization": "Bearer oidc"}), ("repository_tags", ["v1.0.0"]), ("read_analysis", parsed))
+        for name, value in stubs:
             patch = mock.patch.object(remote_features, name, return_value=value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -1320,9 +1320,10 @@ class InterfaceReviewTests(unittest.TestCase):
             "RUNNER_TEMP": str(root),
         }
         self.metadata = {"head_sha": self.head, "base_sha": "TIP", "merge_base_sha": self.base}
-        patch = mock.patch.object(remote_features, "repository_tags", return_value=[])
-        patch.start()
-        self.addCleanup(patch.stop)
+        for name, value in (("repository_tags", []), ("read_analysis", (_analysis([]), {}))):
+            patch = mock.patch.object(remote_features, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def run_interface(self, respond):
         service = _Server(respond)
