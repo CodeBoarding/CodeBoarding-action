@@ -63,7 +63,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         for name in ("analysis.json", "fingerprint.json", "static_analysis.pkl"):
             (self.analysis / name).write_text(f"{content} {name}\n", encoding="utf-8")
 
-    def _deliver(self, expect_ok: bool = True) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
+    def _deliver(self, expect_ok: bool = True, **extra: str) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
         output = self.root / "github-output"
         output.write_text("", encoding="utf-8")
         result = subprocess.run(
@@ -84,6 +84,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
                 "BASELINE_BRANCH": BRANCH,
                 "ENGINE_VERSION": "0.14.5",
                 "CFG_HASH": "cfg",
+                **extra,
             },
             capture_output=True,
             text=True,
@@ -154,6 +155,34 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
 
         self.assertEqual(values["committed"], "false")
         self.assertEqual(len(self._branch_log()), 1)
+
+    def test_the_interface_this_run_read_is_in_its_baseline_commit_and_a_rerun_adds_nothing(self) -> None:
+        # remote_features.py sync writes it beside the analysis directory, never in it.
+        interface = '{"schema": 1, "extractor": "2026.12.2", "sha": "s",  "entries": []}'
+        (self.analysis.parent / "interface.json").write_text(interface, encoding="utf-8")
+
+        self._deliver()
+        _result, values = self._deliver()
+
+        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"), interface)
+        self.assertEqual(values["committed"], "false")
+        self.assertEqual(len(self._branch_log()), 1)
+
+    def test_a_run_without_an_interface_commits_none(self) -> None:
+        self._deliver()
+
+        files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
+        self.assertNotIn(".codeboarding/interface.json", files)
+
+    def test_in_place_never_commits_the_interface_to_the_code_branch(self) -> None:
+        # Its sha would change on every push, and in_place would commit to the code branch every time.
+        (self.analysis.parent / "interface.json").write_text("{}", encoding="utf-8")
+
+        self._deliver(BASELINE_BRANCH="")
+
+        files = git(self.remote, "ls-tree", "-r", "--name-only", "main").splitlines()
+        self.assertIn(".codeboarding/analysis.json", files)
+        self.assertNotIn(".codeboarding/interface.json", files)
 
     def test_a_push_refused_by_a_branch_rule_says_how_to_fix_it(self) -> None:
         hook = self.remote / "hooks" / "pre-receive"

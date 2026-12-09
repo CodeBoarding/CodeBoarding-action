@@ -215,7 +215,7 @@ hidden line of the review comment, `<!-- codeboarding:merge_risk {json} -->`, wh
 platform's dashboard reads. When the request fails, or the pull request moved on to a newer head
 during the run, neither is written and the run logs one notice.
 
-Only architecture receives optional `source.json`: tracked Python, JavaScript/TypeScript
+Architecture receives optional `source.json`: tracked Python, JavaScript/TypeScript
 and C# files (`.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.cs`, `.csproj`), excluding
 dependency/build directories, docs/public/fixtures, minified JS and TypeScript declarations.
 Symlinks are not read. Individual files are capped at 300 KB and source at 16 MB. If adding
@@ -224,6 +224,34 @@ still runs with the required inputs. `closed_features_source: false` also omits 
 merge risk then sends its file list without patches and leaves out the pull request's description.
 An unsupported provider skips the guide, but architecture can still return measured findings, and
 merge risk returns size and tests only (`unchecked: no_model`).
+
+A fourth request, `POST /v1/interface`, reads what one commit provides to and requires from other
+repositories: the packages it publishes and depends on, and the symbols it imports. The service parses
+and calls no model, so no provider headers are sent. The request carries the analysis's component tree
+(which component holds each file, nothing more), the repository's newest 500 tag names, and
+`source.json` with its own selection of tracked files: manifests and lockfiles (npm, yarn, pnpm,
+pyproject, setup.cfg, requirements, uv, poetry, Maven, Gradle and its version catalogs, .NET project
+and package files), TypeScript configs, workflows, Dockerfiles, CI files and shell scripts first, then
+`.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`, `.kt` and `.cs` code, then
+tests. Vendored directories are left out, and code files over 300 KB (manifests up to 8 MB). When
+everything does not fit in the 4.3 MB compressed request, files are dropped from the end of that order
+and the log names how many and which. The answer, `interface.json`, is saved byte for byte, so an
+unchanged repository gives the same file:
+
+- In a review, the head's goes in the artifact as `closed/interface.json`. The merge base's is added as
+  `closed/interface.base.json` unless the base analysis the review used already holds the merge base's
+  interface from the same extractor version, which it does when sync saved it.
+- In sync, it is read after the analysis and before delivery, and saved beside `analysis.json` in the
+  same commit on `codeboarding/baseline` (a rerun that changes nothing commits nothing) and in the base
+  analysis published for reviews. With `codeboarding_analysis_location: in_place` it is not committed
+  to the code branch: the commit it names changes on every push, which would make every push a
+  commit. Sync sends only the run's OIDC token, never `github_token`, which can write to the
+  repository, so the sync job needs `id-token: write`.
+
+It is skipped with one line in the log, and nothing written, without `id-token: write` in sync, with
+`closed_features_source: false`, or when the service refuses the caller (401, 402 or 403, as for a run
+without a license once the interface needs one). Any other failure (an error answer, no answer within 3
+minutes, an answer that is no interface of the commit asked about) is one notice; neither fails the run.
 
 ### Providers
 
@@ -434,8 +462,8 @@ The update runs after the baseline is saved, stops itself after 10 minutes and n
 | `github_token` | both | `${{ github.token }}` | Token for comments and sync delivery. |
 | `codeboarding_analysis_location` | both | `codeboarding_branch` | Where the synced branch's analysis is stored: `codeboarding_branch` (on `codeboarding/baseline`, for the default branch; the code is never written) or `in_place` (committed as `.codeboarding/` on the synced branch). Sync saves it there and review reads it from there. |
 | `warmstart_retention_days` | review | `5` | Days to keep the reusable analysis. Only the next run reads it; a pull request idle for longer re-derives from the base. |
-| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Shared base URL for `/v1/review-guide`, `/v1/architecture` and `/v1/merge-risk`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, `closed/architecture.json`, `closed/merge_risk.json` and the guide's request (`closed/bundle.json.xz`) in the review artifact. Set to `''` to disable them all. Never fails the run. |
-| `closed_features_source` | review | `true` | Whether architecture checks may read this repository's source. Only the architecture request carries it, capped in size, and the service keeps nothing. The model sees code around a finding, never the tree. With `false`, source-dependent checks and model review do not run, and the result says so; merge risk sends the changed files' paths and line counts without their patches, and not the pull request's description. It does not change what the review guide's request carries. |
+| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Shared base URL for `/v1/review-guide`, `/v1/architecture`, `/v1/merge-risk` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, `closed/architecture.json`, `closed/merge_risk.json`, `closed/interface.json` (and `closed/interface.base.json` when needed) and the guide's request (`closed/bundle.json.xz`) in the review artifact; sync saves `interface.json` beside `analysis.json` on `codeboarding/baseline`. Set to `''` to disable them all. Never fails the run. |
+| `closed_features_source` | both | `true` | Whether architecture checks and the interface may read this repository's source. Only the architecture and interface requests carry it, capped in size, and the service keeps nothing. The model sees code around a finding, never the tree. With `false`, source-dependent checks and model review do not run, and the result says so; merge risk sends the changed files' paths and line counts without their patches, and not the pull request's description; the interface is not read, in review or sync. It does not change what the review guide's request carries. |
 | `problem_history` | sync | `false` | Opt-in. With `'true'`, each sync sends this repository's issues and merged pull requests to `review_guide_url` and commits the returned problem list as `problems.json` on the orphan branch `codeboarding/briefing`. Needs `contents: write`, `issues: read`, `pull-requests: read`, `actions: read` and `id-token: write` on the sync job. See [Problem history](#problem-history). Never fails the run. |
 
 `target_branch` and `sync_strategy` are deprecated, and read as the `codeboarding_analysis_location` they stand for, with a warning: `sync_strategy: push` as `in_place`, `sync_strategy: pull_request` as `codeboarding_branch`. `target_branch` is accepted only when it names the branch the run is on: the push trigger picks the branch. `force_full: true` is ignored with a warning. Anything the new input cannot express fails, linking to [moving an existing setup](#moving-an-existing-setup).

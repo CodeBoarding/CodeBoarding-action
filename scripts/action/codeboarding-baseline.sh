@@ -112,11 +112,15 @@ from_codeboarding_baseline() {
 # whose REMOTE, BASE_SHA and emit_result it uses; always exits.
 save_to_codeboarding_baseline() {
   local branch="$BASELINE_BRANCH" tree="$RUNNER_TEMP/codeboarding-baseline-tree"
-  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files new_tree tip tip_source parent commit push_output now
+  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files interface new_tree tip tip_source parent commit push_output now
   git_dir="$(git rev-parse --absolute-git-dir)"
   rm -rf "$tree" "$index"
   mkdir -p "$tree"
   CHECKOUT_DIR="$tree" "$ACTION_PATH/scripts/action/install-sync.sh" > /dev/null
+  # The analysed commit's interface, when this run read one: remote_features.py sync writes it beside the
+  # analysis directory, not in it, so it is never one a seed carried over from another commit.
+  interface="$(dirname "$ANALYSIS_DIR")/interface.json"
+  [ ! -f "$interface" ] || cp "$interface" "$tree/.codeboarding/interface.json"
   files="$(find "$tree/.codeboarding" -maxdepth 1 -type f | wc -l | tr -d ' ')"
   # Engine output is never edited; which commit it describes, and under which
   # configuration, lives here and in the commit's trailers only.

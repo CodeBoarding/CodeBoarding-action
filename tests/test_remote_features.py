@@ -1,10 +1,12 @@
 """Direct endpoint, source and provider contracts for the optional review requests."""
 
 import importlib.util
+import inspect
 import json
 import lzma
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,7 +56,7 @@ class _Server:
                     {"path": self.path, "method": self.command, "headers": dict(self.headers), "body": body}
                 )
                 status, payload = respond(self.path, body)
-                data = json.dumps(payload).encode()
+                data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -432,6 +434,8 @@ class _ServiceCase(unittest.TestCase):
             ("read_analysis", {"return_value": (_analysis([]), {})}),
             # MergeRiskTests gives the pull request some files.
             ("merge_risk_pull", {"side_effect": remote_features.Skip("no files in this stub")}),
+            # InterfaceReviewTests run it against a checkout with commits.
+            ("run_interface", {}),
         ):
             patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
@@ -998,13 +1002,18 @@ class KeptBundleTests(_ServiceCase):
         self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
 
     def test_never_in_sync_mode(self):
-        # Only the review-mode step runs this script; sync's one remote call is the problem history, which
-        # writes no artifact at all.
+        # Only the review-mode step runs the review features; sync runs this script's sync entry, which asks
+        # for the interface alone, and the problem history, which writes no artifact at all.
         action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
         steps = [step for step in action.split("\n    - name: ") if "scripts/remote_features.py" in step]
-        self.assertEqual(len(steps), 1)
-        self.assertIn("steps.guard.outputs.mode == 'review'", steps[0])
-        self.assertNotIn("'sync'", steps[0])
+        [review] = [step for step in steps if not step.rstrip().endswith('remote_features.py" sync')]
+        [sync] = [step for step in steps if step.rstrip().endswith('remote_features.py" sync')]
+        self.assertIn("steps.guard.outputs.mode == 'review'", review)
+        self.assertNotIn("'sync'", review)
+        self.assertIn("steps.guard.outputs.mode == 'sync'", sync)
+        entry = inspect.getsource(remote_features.sync)
+        for writes in ("keep_bundle", "run_review_guide", "run_architecture", "run_merge_risk"):
+            self.assertNotIn(writes, entry)
         problem_history = (_SCRIPT.parent / "problem_history.py").read_text(encoding="utf-8")
         for writes in ("bundle.json", "keep_bundle", "run_review_guide", "write_bytes"):
             self.assertNotIn(writes, problem_history)
@@ -1062,6 +1071,315 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(
             remote_features.collect_source({"CLOSED_FEATURES_SOURCE": "false"}), (None, "turned off by the workflow")
         )
+
+
+EXTRACTOR = "2026.12.2"
+
+
+def _git(cwd, *args):
+    return subprocess.run(
+        ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _commit(checkout: Path, files: dict) -> str:
+    for name, content in files.items():
+        path = checkout / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    _git(checkout, "add", "-A")
+    _git(checkout, "commit", "-q", "-m", "change")
+    return _git(checkout, "rev-parse", "HEAD")
+
+
+def _sent(request) -> dict:
+    return json.loads(lzma.decompress(request["body"]))
+
+
+def _interface_answer(path, body):
+    """The service's answer for the commit a request names, spaced as json.dumps never would, so a file
+    that holds these bytes holds them as sent."""
+    sha = json.loads(lzma.decompress(body))["sha"]
+    return 200, ('{"schema": 1, "extractor": "%s", "sha": "%s",  "entries": []}' % (EXTRACTOR, sha)).encode()
+
+
+class InterfaceRequestTests(unittest.TestCase):
+    def test_manifests_then_code_then_tests_and_nothing_else(self):
+        manifests = [
+            ".github/workflows/ci.yml",
+            "Directory.Packages.props",
+            "Dockerfile.dev",
+            "Jenkinsfile",
+            "app/build.gradle.kts",
+            "gradle/libs.versions.toml",
+            "package.json",
+            "packages.lock.json",
+            "poetry.lock",
+            "pom.xml",
+            "pyproject.toml",
+            "requirements-dev.txt",
+            "scripts/install.sh",
+            "src/App/App.csproj",
+            "tsconfig.base.json",
+            "uv.lock",
+            "web/package-lock.json",
+            "web/yarn.lock",
+        ]
+        code = ["src/C.java", "src/E.cs", "src/a.py", "src/b.ts", "src/d.kt", "src/f.mjs"]
+        tests = ["src/b.test.ts", "src/test/java/CTest.java", "test_x.py", "tests/test_a.py"]
+        others = ["README.md", "src/data.json", "node_modules/n/index.js", "vendor/v.py", ".venv/x.py", "big.py"]
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp)
+            _git(checkout, "init", "-q")
+            files = {name: "x" for name in manifests + code + tests + others}
+            # A lockfile may be larger than code may.
+            files.update({"big.py": "x" * 300_001, "web/package-lock.json": "x" * 300_001})
+            _commit(checkout, files)
+            (checkout / "binary.py").write_bytes(b"\xff")
+            (checkout / "link.py").symlink_to(checkout / "src" / "a.py")
+            _git(checkout, "add", "-A")
+            (checkout / "untracked.py").write_text("x")
+            found = [name for name, _ in remote_features.interface_files(checkout)]
+        self.assertEqual(found, sorted(manifests) + sorted(code) + sorted(tests))
+
+    def test_a_request_over_the_limit_keeps_the_first_files_and_fits(self):
+        files = [("package.json", "{}")] + [(f"src/m{i:02}.py", os.urandom(3000).hex()) for i in range(20)]
+        files.append(("tests/test_m.py", os.urandom(3000).hex()))
+        with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 40_000):
+            data, left_out = remote_features.interface_request("o/r", "S", ["v1"], '{"components": []}', files)
+        self.assertLessEqual(len(data), 40_000)
+        body = json.loads(lzma.decompress(data))
+        expected = {"version": 1, "repo": "o/r", "sha": "S", "tags": ["v1"]}
+        self.assertEqual({key: body[key] for key in expected}, expected)
+        self.assertEqual(body["files"]["analysis.json"], '{"components": []}')
+        kept = list(json.loads(body["files"]["source.json"]))
+        self.assertEqual(kept + left_out, [name for name, _ in files], "kept in order, left out from the end")
+        self.assertEqual((kept[0], left_out[-1]), ("package.json", "tests/test_m.py"))
+
+    def test_too_large_after_a_few_tries_when_not_even_the_analysis_fits(self):
+        compress = mock.Mock(wraps=lzma.compress)
+        analysis = json.dumps({"components": [{"component_id": os.urandom(2000).hex()}]})
+        with (
+            mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 1000),
+            mock.patch.object(lzma, "compress", compress),
+            self.assertRaises(remote_features.TooLarge),
+        ):
+            remote_features.interface_request("o/r", "S", [], analysis, [("a.py", "x")])
+        self.assertEqual(compress.call_count, remote_features.INTERFACE_COMPRESSIONS)
+
+
+class InterfaceSyncTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        checkout = root / "checkout"
+        checkout.mkdir()
+        _git(checkout, "init", "-q")
+        self.sha = _commit(checkout, {"package.json": '{"name": "a"}', "src/a.ts": "import x from 'y'\n"})
+        self.analysis = root / "codeboarding-sync" / "analysis"
+        self.analysis.mkdir(parents=True)
+        component = {"component_id": "1", "name": "App", "description": "d", "key_entities": [{"x": 1}]}
+        component["file_methods"] = [{"file_path": "src/a.ts", "methods": ["a.f"]}]
+        component["components"] = [{"component_id": "1.1", "name": "Inner"}]
+        (self.analysis / "analysis.json").write_text(json.dumps({"metadata": {"x": 1}, "components": [component]}))
+        self.staged = root / "out" / "base"
+        self.staged.mkdir(parents=True)
+        self.env = {
+            "REPOSITORY": "o/r",
+            "CHECKOUT_DIR": str(checkout),
+            "ANALYSIS_DIR": str(self.analysis),
+            "STAGE_DIR": str(root / "out"),
+            "GITHUB_TOKEN": "ghs_can_write",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.example",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
+            "RUNNER_TEMP": str(root),
+        }
+        for name, value in (("_bearer", {"Authorization": "Bearer oidc"}), ("repository_tags", ["v1.0.0"])):
+            patch = mock.patch.object(remote_features, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_sync(self, respond):
+        service = _Server(respond)
+        self.addCleanup(service.close)
+        self.env["CLOSED_FUNCTIONS_URL"] = service.url
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(remote_features.sync(self.env), 0)
+        return service, [str(call.args[0]) for call in printed.call_args_list if "nterface" in str(call.args[0])]
+
+    def written(self) -> list[bytes]:
+        paths = (self.analysis.parent / "interface.json", self.staged / "interface.json")
+        return [path.read_bytes() for path in paths if path.exists()]
+
+    def test_the_answer_is_written_as_sent_beside_the_analysis_and_into_the_staged_base(self):
+        service, _ = self.run_sync(_interface_answer)
+        [request] = service.requests
+        self.assertEqual((request["path"], request["headers"]["Authorization"]), ("/v1/interface", "Bearer oidc"))
+        body = _sent(request)
+        self.assertEqual((body["version"], body["repo"], body["sha"], body["tags"]), (1, "o/r", self.sha, ["v1.0.0"]))
+        inner = {"component_id": "1.1", "name": "Inner", "file_methods": [], "components": []}
+        component = {"component_id": "1", "name": "App", "file_methods": [{"file_path": "src/a.ts"}]}
+        self.assertEqual(
+            json.loads(body["files"]["analysis.json"]), {"components": [{**component, "components": [inner]}]}
+        )
+        source = {"package.json": '{"name": "a"}', "src/a.ts": "import x from 'y'\n"}
+        self.assertEqual(json.loads(body["files"]["source.json"]), source)
+        answer = _interface_answer("", request["body"])[1]
+        self.assertEqual(self.written(), [answer, answer])
+        self.assertFalse((self.analysis / "interface.json").exists(), "never in the state a later run seeds from")
+
+    def test_an_unchanged_repository_sends_the_same_request_and_writes_the_same_bytes(self):
+        first, _ = self.run_sync(_interface_answer)
+        before = self.written()
+        second, _ = self.run_sync(_interface_answer)
+        self.assertEqual(first.requests[0]["body"], second.requests[0]["body"])
+        self.assertEqual(self.written(), before)
+
+    def test_every_failure_is_one_line_and_writes_nothing(self):
+        def slow(path, body):
+            time.sleep(1)
+            return _interface_answer(path, body)
+
+        failed, skipped = "::notice::interface failed", "Interface skipped"
+        cases = {
+            "server error": (lambda p, b: (500, {"message": "broken"}), failed),
+            "no licence": (lambda p, b: (403, {"error": "auth", "message": "no licence"}), skipped),
+            "quota": (lambda p, b: (402, {"error": "quota"}), skipped),
+            "garbage": (lambda p, b: (200, b"<html>bad gateway</html>"), failed),
+            "no extractor": (lambda p, b: (200, {"sha": self.sha}), failed),
+            "another commit": (lambda p, b: (200, {"extractor": EXTRACTOR, "sha": "other"}), failed),
+            "timeout": (slow, failed),
+        }
+        for case, (respond, line) in cases.items():
+            with self.subTest(case), mock.patch.object(remote_features, "INTERFACE_TIMEOUT", 0.2):
+                _service, printed = self.run_sync(respond)
+                self.assertEqual(self.written(), [])
+                self.assertEqual(len(printed), 1, printed)
+                self.assertTrue(printed[0].startswith(line), printed)
+
+    def test_nothing_is_sent_without_a_url_source_or_an_oidc_token(self):
+        changes = (
+            {"CLOSED_FUNCTIONS_URL": " "},
+            {"CLOSED_FEATURES_SOURCE": "false"},
+            {"ACTIONS_ID_TOKEN_REQUEST_URL": ""},
+        )
+        for change in changes:
+            env = {**self.env, "CLOSED_FUNCTIONS_URL": "http://127.0.0.1:9", **change}
+            with (
+                self.subTest(change),
+                mock.patch.object(remote_features, "_send") as send,
+                mock.patch("builtins.print"),
+            ):
+                self.assertEqual(remote_features.sync(env), 0)
+                send.assert_not_called()
+                self.assertEqual(self.written(), [])
+
+
+class InterfaceReviewTests(unittest.TestCase):
+    """run_interface against a shallow checkout of the head, whose merge base it fetches when it needs it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        work = root / "work"
+        work.mkdir()
+        _git(work, "init", "-q")
+        self.base = _commit(work, {"package.json": '{"version": "1"}'})
+        self.head = _commit(work, {"package.json": '{"version": "2"}', "a.py": "import os\n"})
+        remote = root / "o" / "r.git"
+        _git(root, "clone", "-q", "--bare", str(work), str(remote))
+        self.checkout = root / "checkout"
+        _git(root, "clone", "-q", "--depth=1", f"file://{remote}", str(self.checkout))
+        self.artifact, head, self.base_dir = root / "artifact", root / "head", root / "base"
+        for directory in (self.artifact, head, self.base_dir):
+            directory.mkdir()
+            (directory / "analysis.json").write_text('{"components": []}')
+        self.env = {
+            "REPOSITORY": "o/r",
+            "CHECKOUT_DIR": str(self.checkout),
+            "HEAD_ANALYSIS_PATH": str(head / "analysis.json"),
+            "BASE_ANALYSIS_PATH": str(self.base_dir / "analysis.json"),
+            "GITHUB_TOKEN": "ghs_run",
+            "GITHUB_SERVER_URL": str(root),
+            "RUNNER_TEMP": str(root),
+        }
+        self.metadata = {"head_sha": self.head, "base_sha": "TIP", "merge_base_sha": self.base}
+        patch = mock.patch.object(remote_features, "repository_tags", return_value=[])
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_interface(self, respond):
+        service = _Server(respond)
+        self.addCleanup(service.close)
+        bearer = {"Authorization": "Bearer ghs_run"}
+        with mock.patch("builtins.print") as printed:
+            remote_features.run_interface(service.url, bearer, self.env, self.artifact, self.metadata)
+        return service, [str(call.args[0]) for call in printed.call_args_list]
+
+    def closed(self) -> list[str]:
+        closed = self.artifact / "closed"
+        return sorted(path.name for path in closed.iterdir()) if closed.exists() else []
+
+    def test_the_head_goes_in_the_artifact_and_a_current_baseline_needs_no_base(self):
+        (self.base_dir / "interface.json").write_text(json.dumps({"sha": self.base, "extractor": EXTRACTOR}))
+        service, _ = self.run_interface(_interface_answer)
+        [request] = service.requests
+        self.assertEqual(_sent(request)["sha"], self.head)
+        self.assertEqual(self.closed(), ["interface.json"])
+        answer = _interface_answer("", request["body"])[1]
+        self.assertEqual((self.artifact / "closed" / "interface.json").read_bytes(), answer)
+
+    def test_the_base_is_read_too_unless_the_baseline_has_its_commit_from_this_extractor(self):
+        saved = self.base_dir / "interface.json"
+        older = {"sha": self.base, "extractor": "2025.1.1"}
+        for kept in (None, older, {"sha": "an ancestor", "extractor": EXTRACTOR}, "{"):
+            with self.subTest(kept=kept):
+                shutil.rmtree(self.artifact / "closed", ignore_errors=True)
+                saved.unlink(missing_ok=True)
+                if kept is not None:
+                    saved.write_text(kept if isinstance(kept, str) else json.dumps(kept))
+                service, _ = self.run_interface(_interface_answer)
+                sources = {_sent(r)["sha"]: json.loads(_sent(r)["files"]["source.json"]) for r in service.requests}
+                self.assertEqual(sources[self.base], {"package.json": '{"version": "1"}'}, "read at the merge base")
+                self.assertEqual(sources[self.head], {"a.py": "import os\n", "package.json": '{"version": "2"}'})
+                self.assertEqual(self.closed(), ["interface.base.json", "interface.json"])
+                base = json.loads((self.artifact / "closed" / "interface.base.json").read_text())
+                self.assertEqual(base["sha"], self.base)
+        self.assertEqual(len(_git(self.checkout, "worktree", "list").splitlines()), 1, "the base worktree is removed")
+
+    def test_a_failed_head_writes_neither_and_a_failed_base_keeps_the_head(self):
+        _service, printed = self.run_interface(lambda p, b: (500, {}))
+        self.assertEqual(self.closed(), [])
+        self.assertEqual(len(printed), 1, printed)
+        self.assertTrue(printed[0].startswith("::notice::interface failed"), printed)
+
+        def base_fails(path, body):
+            return (500, {}) if _sent({"body": body})["sha"] == self.base else _interface_answer(path, body)
+
+        _service, printed = self.run_interface(base_fails)
+        self.assertEqual(self.closed(), ["interface.json"])
+        self.assertTrue(printed[-1].startswith("::notice::base interface failed"), printed)
+
+    def test_source_off_sends_nothing(self):
+        self.env["CLOSED_FEATURES_SOURCE"] = "false"
+        service, printed = self.run_interface(_interface_answer)
+        self.assertEqual((service.requests, self.closed()), ([], []))
+        self.assertEqual(printed, ["Interface skipped: source is off for this workflow"])
+
+
+class InterfaceWiringTests(_ServiceCase):
+    def test_the_review_sends_the_interface_its_bearer_and_no_model_key(self):
+        self.env.update(LLM="openai", OPENAI_API_KEY="sk-secret")
+        self.run_service()
+        (call,) = remote_features.run_interface.call_args_list
+        self.assertEqual(call.args[1], {"Authorization": "Bearer ghs_run"})
+        self.assertEqual(call.args[4]["merge_base_sha"], "B")
 
 
 if __name__ == "__main__":
