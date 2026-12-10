@@ -65,18 +65,43 @@ MAX_MANIFEST_BYTES = 8_000_000
 MAX_PROGRAM_BYTES = 1_000_000
 # Vendored code is never a repository's own interface; built packages repeat the code they come from.
 VENDORED = re.compile(r"(^|/)(node_modules|bower_components|vendor|third_party|\.venv|venv|site-packages|dist)/")
-# What the service's package rules read whole: manifests and lockfiles and TypeScript configs, by file name
-# at any depth.
-MANIFESTS = re.compile(
-    r"(^|/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|[tj]sconfig[^/]*\.json"
-    r"|pyproject\.toml|setup\.cfg|requirements[^/]*\.(txt|in)|uv\.lock|poetry\.lock"
-    r"|pom\.xml|(build|settings)\.gradle(\.kts)?|gradle\.properties|gradle/libs\.versions\.toml"
-    r"|[^/]*\.(cs|fs|vb)proj|Directory\.(Build|Packages)\.props|packages\.config|packages\.lock\.json)\Z"
+# Lockfiles, by file name at any depth (`*` stands for any characters but `/`). One in an example folder pins
+# what a sample installs, not a product.
+LOCKFILE_NAMES = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "uv.lock", "poetry.lock", "packages.lock.json")
+# What the service's package rules read whole: manifests and lockfiles and TypeScript configs.
+MANIFEST_NAMES = (
+    "package.json",
+    "tsconfig*.json",
+    "jsconfig*.json",
+    "pyproject.toml",
+    "setup.cfg",
+    "requirements*.txt",
+    "requirements*.in",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "gradle.properties",
+    "gradle/libs.versions.toml",
+    "*.csproj",
+    "*.fsproj",
+    "*.vbproj",
+    "Directory.Build.props",
+    "Directory.Packages.props",
+    "packages.config",
+    *LOCKFILE_NAMES,
 )
-# A lockfile in an example folder pins what a sample installs, not a product.
-LOCKFILES = re.compile(
-    r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|packages\.lock\.json)\Z"
-)
+
+
+def _by_name(names: tuple[str, ...]) -> re.Pattern:
+    """A path whose file name, at any depth, is one of `names`."""
+    alternatives = "|".join(re.escape(name).replace(r"\*", "[^/]*") for name in names)
+    return re.compile(rf"(^|/)({alternatives})\Z")
+
+
+MANIFESTS = _by_name(MANIFEST_NAMES)
+LOCKFILES = _by_name(LOCKFILE_NAMES)
 EXAMPLES = re.compile(r"(^|/)examples?/")
 # Programs that install things, whose install lines the service's install-step rule reads: by file name at
 # any depth, and CI workflows by their full path.
