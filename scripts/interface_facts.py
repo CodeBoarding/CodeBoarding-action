@@ -192,7 +192,7 @@ def fit(facts: dict, budget: int) -> dict:
 
 def _statements(name: str, text: str) -> list[list]:
     """The file's statements in source order, each as [line, text]."""
-    text = text.removeprefix("﻿")  # a byte order mark is no character of the first line
+    text = text.removeprefix("\ufeff")  # a byte order mark is no character of the first line
     lines = _lines(text)
     starts = [start for start, _ in lines]
     if STEP_FILES.search(name):

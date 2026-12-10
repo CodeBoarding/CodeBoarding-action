@@ -91,7 +91,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
@@ -168,8 +168,6 @@ query($owner:String!,$name:String!){ repository(owner:$owner, name:$name){
   refs(refPrefix:"refs/tags/", first:100, orderBy:{field:TAG_COMMIT_DATE, direction:DESC}){ nodes{ name } } } }"""
 INTERFACE_NAME = "interface.json"
 INTERFACE_BASE_NAME = "interface.base.json"
-# Written beside the analysis directory when sync tried to read the interface and could not.
-INTERFACE_FAILED_NAME = "interface.failed"
 
 
 class Skip(Exception):
@@ -1134,9 +1132,9 @@ def sync(env: dict | None = None) -> int:
     """Sync's entry: the interface of the analysed commit, written beside the analysis directory for the
     baseline commit to carry, and into the staged base analysis that reviews forking there fetch. Never in
     the analysis directory itself: a state directory seeds later runs, which describe other commits. Only
-    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. A try that fails
-    writes INTERFACE_FAILED_NAME beside the analysis directory instead, so the baseline keeps its last
-    interface; a workflow that turned the interface off writes neither, so the baseline drops it."""
+    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. A try that fails exits
+    1, which the step's outcome carries to delivery, so the baseline keeps its last interface; a workflow that
+    turned the interface off exits 0 having written nothing, so the baseline drops it."""
     env = dict(os.environ if env is None else env)
     service_url = env.get("CLOSED_FUNCTIONS_URL", "").strip()
     if not service_url:
@@ -1159,9 +1157,7 @@ def sync(env: dict | None = None) -> int:
         print(f"Interface: saved {INTERFACE_NAME} of {sha[:7]}.")
     except Exception as error:
         _log_interface("interface", error)
-        if env.get("ANALYSIS_DIR"):
-            with suppress(OSError):
-                (Path(env["ANALYSIS_DIR"]).parent / INTERFACE_FAILED_NAME).touch()
+        return 1
     return 0
 
 
