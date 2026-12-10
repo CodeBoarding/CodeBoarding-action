@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+import gzip
+import io
 import json
 import os
 import re
 import subprocess
+import sys
+import tarfile
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts" / "action"
 ACTION = (ROOT / "action.yml").read_text(encoding="utf-8")
+SHARE = ROOT / "scripts" / "share_diagnostics.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+import share_diagnostics  # noqa: E402
 
 
 def _steps() -> dict[str, str]:
@@ -126,6 +135,124 @@ class DiagnosticsWiringTests(unittest.TestCase):
         self.assertIn("gh-${{ github.run_id }}-${{ github.run_attempt }}", comment)
         self.assertIn("steps.diagnostics.outputs.name", comment)
         self.assertLess(list(_steps()).index("Upload diagnostics"), list(_steps()).index("Post review failure"))
+
+
+class _Proxy(BaseHTTPRequestHandler):
+    """Answers the OIDC token request and the diagnostics upload, as GitHub and the proxy do."""
+
+    status = 201
+    received: list[tuple[object, bytes]] = []
+
+    def do_GET(self):
+        self._answer(200, b'{"value": "jwt-1"}')
+
+    def do_POST(self):
+        self.received.append((self.headers, self.rfile.read(int(self.headers["Content-Length"]))))
+        self._answer(
+            self.status,
+            b'{"id": "diagnostics/gh-42-2/abc.tar.gz"}' if self.status == 201 else b'{"error": "too large"}',
+        )
+
+    def _answer(self, status: int, body: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_args):
+        pass
+
+
+class ShareDiagnosticsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        self.root = Path(temp_dir.name)
+        self.bundle_dir = self.root / "codeboarding-diagnostics"
+        (self.bundle_dir / "engine-logs").mkdir(parents=True)
+        (self.bundle_dir / "relay.log").write_text("relay: POST /chat/completions -> 400\n", encoding="utf-8")
+        (self.bundle_dir / "failure.json").write_text('{"run_id": "gh-42-2"}', encoding="utf-8")
+        _Proxy.status, _Proxy.received = 201, []
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _Proxy)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.url = f"http://127.0.0.1:{server.server_port}"
+
+    def _run(self, **extra: str) -> subprocess.CompletedProcess:
+        env = {
+            "PATH": os.environ["PATH"],
+            "RUNNER_TEMP": str(self.root),
+            "GITHUB_OUTPUT": str(self.root / "outputs"),
+            "DIAGNOSTICS_DIR": str(self.bundle_dir),
+            "RUN_ID": "gh-42-2",
+            "PROXY_URL": self.url,
+            "ACTIONS_ID_TOKEN_REQUEST_URL": f"{self.url}/token",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
+            **extra,
+        }
+        return subprocess.run([sys.executable, str(SHARE)], env=env, capture_output=True, text=True, check=False)
+
+    def test_the_bundle_is_sent_like_an_llm_call_and_its_id_reported(self) -> None:
+        result = self._run(LICENSE_KEY=" a-license ")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Shared the diagnostics with CodeBoarding as diagnostics/gh-42-2/abc.tar.gz.", result.stdout)
+        self.assertIn("id=diagnostics/gh-42-2/abc.tar.gz\n", (self.root / "outputs").read_text(encoding="utf-8"))
+
+        [(headers, body)] = _Proxy.received
+        self.assertEqual(headers["Authorization"], "Bearer jwt-1~codeboarding-license~a-license")
+        self.assertEqual(headers["Content-Type"], "application/gzip")
+        self.assertEqual(headers["X-CodeBoarding-Run-Id"], "gh-42-2")
+        with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as tar:
+            self.assertEqual(sorted(tar.getnames()), ["failure.json", "relay.log"])
+        self.assertEqual(list(self.root.glob("tmp*")), [], "the license copy is left behind")
+
+    def test_a_refused_upload_never_fails_the_run(self) -> None:
+        _Proxy.status = 413
+        result = self._run()
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("::warning::Could not share the diagnostics with CodeBoarding: HTTP 413", result.stdout)
+        self.assertFalse((self.root / "outputs").exists())
+
+    def test_a_run_on_its_own_provider_key_sends_nothing(self) -> None:
+        result = self._run(PROXY_URL="")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("::notice::", result.stdout)
+        self.assertEqual(_Proxy.received, [])
+
+    def test_an_oversized_bundle_keeps_the_end_of_the_longest_log(self) -> None:
+        # Random bytes do not compress, so 7 MB of them cannot fit in 4 MB without truncation.
+        log = os.urandom(7 * 1024 * 1024) + b"\nthe failure\n"
+        (self.bundle_dir / "engine-logs" / "run.log").write_bytes(log)
+        data = share_diagnostics.bundle(self.bundle_dir)
+        self.assertLessEqual(len(data), share_diagnostics.MAX_BYTES)
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+            kept = tar.extractfile("engine-logs/run.log").read()
+            self.assertEqual(tar.extractfile("relay.log").read(), b"relay: POST /chat/completions -> 400\n")
+        self.assertTrue(kept.startswith(share_diagnostics.TRUNCATED))
+        self.assertTrue(kept.endswith(b"\nthe failure\n"))
+        self.assertTrue(gzip.decompress(data))
+
+
+class ShareDiagnosticsInputTests(unittest.TestCase):
+    def test_sharing_is_opt_in_and_can_never_fail_the_run(self) -> None:
+        section = ACTION[ACTION.index("\ninputs:\n") : ACTION.index("\noutputs:\n")]
+        declaration = section[section.index("  share_diagnostics:\n") :].split("\n  github_token:")[0]
+        self.assertIn("default: 'false'", declaration)
+        share = _steps()["Share diagnostics with CodeBoarding"]
+        self.assertIn("inputs.share_diagnostics == 'true'", share)
+        self.assertIn("continue-on-error: true", share)
+        # Only a run that started the relay has a proxy to send to.
+        self.assertIn("PROXY_URL: ${{ steps.auth.outputs.proxy_url }}", share)
+        self.assertIn('echo "proxy_url=$HOSTED_PROXY_URL"', (SCRIPTS / "configure-auth.sh").read_text(encoding="utf-8"))
+        names = list(_steps())
+        self.assertLess(names.index("Collect diagnostics"), names.index("Share diagnostics with CodeBoarding"))
+        self.assertLess(names.index("Share diagnostics with CodeBoarding"), names.index("Post review failure"))
+        self.assertIn("steps.share_diagnostics.outputs.id", _steps()["Post review failure"])
+        self.assertIn("`share_diagnostics`", (ROOT / "README.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

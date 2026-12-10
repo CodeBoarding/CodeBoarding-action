@@ -286,6 +286,14 @@ output is in it. The failure comment and job summary give the run id (`gh-<run>-
 To have us look into a failure, download the artifact and send it to contact@codeboarding.org.
 On GitHub Enterprise Server the artifact is not uploaded.
 
+Or let the run send it: with `share_diagnostics: 'true'` (off by default), a run on `llm: hosted`
+or `license` that fails also sends that bundle to CodeBoarding, with the run's OIDC token like its
+LLM calls, and the failure comment and job summary say the id it was stored under. What is sent:
+Core's log files, which name files, components, timings and errors but never prompts or
+credentials; the relay log; and `failure.json`. No analysis output, no source files. At most 4 MB
+compressed: the longest log loses its beginning, never its end. Runs on your own provider key
+skip it with a note. Sending never fails the run.
+
 ## Model selection
 
 All model inputs are optional and are passed directly to Core. The action checks one thing: with
@@ -445,6 +453,7 @@ The update runs after the baseline is saved, stops itself after 10 minutes and n
 | `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Shared base URL for `/v1/review-guide`, `/v1/architecture` and `/v1/merge-risk`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, `closed/architecture.json`, `closed/merge_risk.json` and the guide's request (`closed/bundle.json.xz`) in the review artifact. Set to `''` to disable them all. Never fails the run. |
 | `closed_features_source` | review | `true` | Whether architecture checks may read this repository's source. Only the architecture request carries it, capped in size, and the service keeps nothing. The model sees code around a finding, never the tree. With `false`, source-dependent checks and model review do not run, and the result says so; merge risk sends the changed files' paths and line counts without their patches, and not the pull request's description. It does not change what the review guide's request carries. |
 | `problem_history` | sync | `false` | Opt-in. With `'true'`, each sync sends this repository's issues and merged pull requests to `review_guide_url` and commits the returned problem list as `problems.json` on the orphan branch `codeboarding/briefing`. Needs `contents: write`, `issues: read`, `pull-requests: read`, `actions: read` and `id-token: write` on the sync job. See [Problem history](#problem-history). Never fails the run. |
+| `share_diagnostics` | both | `false` | Opt-in. With `'true'`, a failed run on `llm: hosted` or `license` also sends its diagnostics bundle to CodeBoarding. See [Reporting](#reporting). |
 
 `target_branch` and `sync_strategy` are deprecated, and read as the `codeboarding_analysis_location` they stand for, with a warning: `sync_strategy: push` as `in_place`, `sync_strategy: pull_request` as `codeboarding_branch`. `target_branch` is accepted only when it names the branch the run is on: the push trigger picks the branch. `force_full: true` is ignored with a warning. Anything the new input cannot express fails, linking to [moving an existing setup](#moving-an-existing-setup).
 
