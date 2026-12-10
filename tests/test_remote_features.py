@@ -1240,6 +1240,7 @@ class InterfaceSyncTests(unittest.TestCase):
             "server error": (lambda p, b: (500, {"message": "broken"}), failed),
             "no licence": (lambda p, b: (403, {"error": "auth", "message": "no licence"}), skipped),
             "quota": (lambda p, b: (402, {"error": "quota"}), skipped),
+            "no route": (lambda p, b: (404, {"message": "Not Found"}), skipped),
             "garbage": (lambda p, b: (200, b"<html>bad gateway</html>"), failed),
             "no extractor": (lambda p, b: (200, {"sha": self.sha}), failed),
             "another commit": (lambda p, b: (200, {"extractor": EXTRACTOR, "sha": "other"}), failed),
@@ -1317,14 +1318,24 @@ class InterfaceReviewTests(unittest.TestCase):
         closed = self.artifact / "closed"
         return sorted(path.name for path in closed.iterdir()) if closed.exists() else []
 
-    def test_the_head_goes_in_the_artifact_and_a_current_baseline_needs_no_base(self):
-        (self.base_dir / "interface.json").write_text(json.dumps({"sha": self.base, "extractor": EXTRACTOR}))
+    def test_the_head_goes_in_the_artifact_and_a_current_baseline_is_copied_as_the_base(self):
+        saved = '{"sha": "%s",  "extractor": "%s"}' % (self.base, EXTRACTOR)  # spaced as json.dumps never is
+        (self.base_dir / "interface.json").write_text(saved)
         service, _ = self.run_interface(_interface_answer)
         [request] = service.requests
-        self.assertEqual(_sent(request)["sha"], self.head)
-        self.assertEqual(self.closed(), ["interface.json"])
+        self.assertEqual(_sent(request)["sha"], self.head, "the base is not asked for again")
+        self.assertEqual(self.closed(), ["interface.base.json", "interface.json"])
         answer = _interface_answer("", request["body"])[1]
         self.assertEqual((self.artifact / "closed" / "interface.json").read_bytes(), answer)
+        self.assertEqual((self.artifact / "closed" / "interface.base.json").read_text(), saved)
+
+    def test_no_merge_base_in_the_metadata_skips_the_base_and_fetches_nothing(self):
+        self.metadata = {"head_sha": self.head}
+        with mock.patch.object(remote_features, "_worktree") as worktree:
+            service, printed = self.run_interface(_interface_answer)
+        worktree.assert_not_called()
+        self.assertEqual((len(service.requests), self.closed()), (1, ["interface.json"]))
+        self.assertEqual(printed[-1], "Base interface skipped: the review's metadata names no merge base")
 
     def test_the_base_is_read_too_unless_the_baseline_has_its_commit_from_this_extractor(self):
         saved = self.base_dir / "interface.json"

@@ -246,9 +246,10 @@ request lists every path dropped, so the service can tell a cut interface from a
 names how many and which. The
 answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
 
-- In a review, the head's goes in the artifact as `closed/interface.json`. The merge base's is added as
-  `closed/interface.base.json` unless the base analysis the review used already holds the merge base's
-  interface from the same extractor version, which it does when sync saved it.
+- In a review, the head's goes in the artifact as `closed/interface.json` and the merge base's as
+  `closed/interface.base.json`. When the base analysis the review used holds the merge base's interface
+  from the same extractor version, which it does when sync saved it, that file is copied without asking
+  the service again.
 - In sync, it is read after the analysis and before delivery, and saved beside `analysis.json` in the
   same commit on `codeboarding/baseline` (a rerun that changes nothing commits nothing) and in the base
   analysis published for reviews. With `codeboarding_analysis_location: in_place` it is not committed
@@ -261,7 +262,8 @@ answer, `interface.json`, is saved byte for byte, so an unchanged repository giv
 `closed_features_source` is on, which is the default. Set it to `false` to keep them on the runner.
 
 It is skipped with one line in the log, and nothing written, without `id-token: write` in sync, with
-`closed_features_source: false`, or when the service refuses the caller (401, 402 or 403). Any other
+`closed_features_source: false`, when the service refuses the caller (401, 402 or 403), or when it has
+no `/v1/interface` route (404). Any other
 failure (an error answer, no answer within 3 minutes, an answer that is no interface of the commit
 asked about) is one notice; neither fails the run. A sync that reads none keeps the `interface.json`
 already on `codeboarding/baseline`, so one outage does not drop this repository from other pull
@@ -476,7 +478,7 @@ The update runs after the baseline is saved, stops itself after 10 minutes and n
 | `github_token` | both | `${{ github.token }}` | Token for comments and sync delivery. |
 | `codeboarding_analysis_location` | both | `codeboarding_branch` | Where the synced branch's analysis is stored: `codeboarding_branch` (on `codeboarding/baseline`, for the default branch; the code is never written) or `in_place` (committed as `.codeboarding/` on the synced branch). Sync saves it there and review reads it from there. |
 | `warmstart_retention_days` | review | `5` | Days to keep the reusable analysis. Only the next run reads it; a pull request idle for longer re-derives from the base. |
-| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Shared base URL for `/v1/review-guide`, `/v1/architecture`, `/v1/merge-risk` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, `closed/architecture.json`, `closed/merge_risk.json`, `closed/interface.json` (and `closed/interface.base.json` when needed) and the guide's request (`closed/bundle.json.xz`) in the review artifact; sync saves `interface.json` beside `analysis.json` on `codeboarding/baseline`. Set to `''` to disable them all. Never fails the run. |
+| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Shared base URL for `/v1/review-guide`, `/v1/architecture`, `/v1/merge-risk` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, `closed/architecture.json`, `closed/merge_risk.json`, `closed/interface.json` and `closed/interface.base.json` and the guide's request (`closed/bundle.json.xz`) in the review artifact; sync saves `interface.json` beside `analysis.json` on `codeboarding/baseline`. Set to `''` to disable them all. Never fails the run. |
 | `closed_features_source` | both | `true` | Whether architecture checks and the interface may read this repository's source. Only the architecture and interface requests carry it, capped in size, and the service keeps nothing. The model sees code around a finding, never the tree. With `false`, source-dependent checks and model review do not run, and the result says so; merge risk sends the changed files' paths and line counts without their patches, and not the pull request's description; the interface is not read, in review or sync. It does not change what the review guide's request carries. |
 | `problem_history` | sync | `false` | Opt-in. With `'true'`, each sync sends this repository's issues and merged pull requests to `review_guide_url` and commits the returned problem list as `problems.json` on the orphan branch `codeboarding/briefing`. Needs `contents: write`, `issues: read`, `pull-requests: read`, `actions: read` and `id-token: write` on the sync job. See [Problem history](#problem-history). Never fails the run. |
 

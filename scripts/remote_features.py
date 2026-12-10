@@ -14,12 +14,13 @@ service answers with size and tests alone and says its checklist did not run.
 
 The interface (what a commit provides to and requires from other repositories) is stored as
 closed/interface.json, the service's answer byte for byte, and the merge base's as
-closed/interface.base.json when the base analysis carries none of that commit from the same extractor.
+closed/interface.base.json, copied from the base analysis when that carries the commit's from the same
+extractor.
 Its request sends the component tree (which component holds each file), the repository's newest tag
 names and facts.json: the manifests, the import, package and namespace statements and the tracked paths
 the service reads, collected by interface_facts.py, never a function body. Sync saves the analysed
 commit's beside the analysis directory, for the baseline commit to carry. Without source, or when the
-service refuses the caller, it is skipped.
+service refuses the caller or has no such route, it is skipped.
 
 What a request sends
 --------------------
@@ -958,7 +959,7 @@ def repository_tags(env: dict) -> list[str] | None:
 
 def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: str, analysis_path: Path, tags) -> bytes:
     """The interface.json of the commit checked out at `checkout`, as the bytes the service answered, which
-    are the same for an unchanged repository. Skip when the service refuses the caller."""
+    are the same for an unchanged repository. Skip when the service refuses the caller or has no such route."""
 
     # The service reads only which component holds each file, so the rest of the analysis stays here.
     root, sub_analyses = read_analysis(analysis_path)
@@ -986,6 +987,8 @@ def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: s
     try:
         answer = _send(f"{service_url.rstrip('/')}/v1/interface", data, headers, INTERFACE_TIMEOUT)
     except HTTPError as error:
+        if error.code == 404:
+            raise Skip("the service at review_guide_url has no /v1/interface route (404)") from error
         reason = f"the service answered {error.code}: {_error_message(error) or error.reason}"
         raise (Skip if error.code in (401, 402, 403) else RuntimeError)(reason) from error
     document = json.loads(answer)
@@ -1034,8 +1037,9 @@ def _worktree(env: dict, sha: str):
 
 def run_interface(service_url: str, headers: dict, env: dict, artifact: Path, metadata: dict) -> None:
     """The interface at the head, saved as closed/interface.json, and at the merge base as
-    closed/interface.base.json unless the base analysis already carries that commit's interface from the
-    same extractor (sync saves it there). A failure is one line in the log and writes neither."""
+    closed/interface.base.json: a copy of the one the base analysis carries when it is that commit's from the
+    same extractor (sync saves it there), else read from the service. A failure is one line in the log and
+    writes neither."""
     what = "interface"
     try:
         if not source_allowed(env):
@@ -1049,19 +1053,22 @@ def run_interface(service_url: str, headers: dict, env: dict, artifact: Path, me
         print(f"Interface: saved closed/{INTERFACE_NAME}.")
         what = "base interface"
         base_sha = metadata.get("merge_base_sha") or metadata.get("base_sha")
+        if not base_sha:
+            raise Skip("the review's metadata names no merge base")
+        extractor = json.loads(head)["extractor"]
         try:
-            saved = json.loads((base_analysis.parent / INTERFACE_NAME).read_bytes())
+            base = (base_analysis.parent / INTERFACE_NAME).read_bytes()
+            saved = json.loads(base)
         except (OSError, ValueError):
             saved = None
-        extractor = json.loads(head)["extractor"]
         if isinstance(saved, dict) and saved.get("sha") == base_sha and saved.get("extractor") == extractor:
-            return
-        with _worktree(env, base_sha) as checkout:
-            base = interface(service_url, headers, env, checkout, base_sha, base_analysis, tags)
+            source = "copied from the baseline"
+        else:
+            with _worktree(env, base_sha) as checkout:
+                base = interface(service_url, headers, env, checkout, base_sha, base_analysis, tags)
+            source = f"the baseline had none of {base_sha[:7]} from {extractor}"
         (artifact / "closed" / INTERFACE_BASE_NAME).write_bytes(base)
-        print(
-            f"Interface: saved closed/{INTERFACE_BASE_NAME}: the baseline had none of {base_sha[:7]} from {extractor}."
-        )
+        print(f"Interface: saved closed/{INTERFACE_BASE_NAME}: {source}.")
     except Exception as error:
         _log_interface(what, error)
 
