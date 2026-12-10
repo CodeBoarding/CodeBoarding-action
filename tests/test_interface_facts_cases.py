@@ -1,5 +1,5 @@
 """Whole-output cases for interface_facts.collect: each `interface_facts_cases/<setup>/repo/` is copied to a temp
-dir and tracked in a fresh git repository, then an untracked file, an untracked folder and an ignored file are
+dir with an ignored file and tracked in a fresh git repository, then an untracked file and an untracked folder are
 added. `collect` must give exactly `interface_facts_cases/<setup>/facts.json`. See interface_facts_cases/README.md.
 """
 
@@ -26,11 +26,12 @@ SETUPS = sorted(p.name for p in CASES.iterdir() if (p / "repo").is_dir())
 def _case_checkout(setup: str, root: Path) -> Path:
     """`<setup>/repo` (symlinks kept) tracked at `root`, plus files that are in the worktree but not tracked."""
     shutil.copytree(CASES / setup / "repo", root, symlinks=True)
+    # Before `git add -A`, so only the case's .gitignore (every one has *.log) keeps it out of the index.
+    (root / "debug.log").write_text("ignored by .gitignore\n")
     _checkout({}, root)
     (root / "untracked_extra.py").write_text("import untracked_dep\n")
     (root / "untracked_dir").mkdir()
     (root / "untracked_dir" / "package.json").write_text('{"name": "untracked"}\n')
-    (root / "debug.log").write_text("ignored by .gitignore\n")  # every case's .gitignore has *.log
     return root
 
 
