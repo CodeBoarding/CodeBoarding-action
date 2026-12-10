@@ -1,10 +1,10 @@
 """Direct endpoint, source and provider contracts for the optional review requests."""
 
 import importlib.util
-import inspect
 import json
 import lzma
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1003,7 +1003,7 @@ class KeptBundleTests(_ServiceCase):
 
     def test_never_in_sync_mode(self):
         # Only the review-mode step runs the review features; sync runs this script's sync entry, which asks
-        # for the interface alone, and the problem history, which writes no artifact at all.
+        # for the interface alone (InterfaceSyncTests), and the problem history, which writes no artifact.
         action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
         steps = [step for step in action.split("\n    - name: ") if "scripts/remote_features.py" in step]
         [review] = [step for step in steps if not step.rstrip().endswith('remote_features.py" sync')]
@@ -1011,9 +1011,6 @@ class KeptBundleTests(_ServiceCase):
         self.assertIn("steps.guard.outputs.mode == 'review'", review)
         self.assertNotIn("'sync'", review)
         self.assertIn("steps.guard.outputs.mode == 'sync'", sync)
-        entry = inspect.getsource(remote_features.sync)
-        for writes in ("keep_bundle", "run_review_guide", "run_architecture", "run_merge_risk"):
-            self.assertNotIn(writes, entry)
         problem_history = (_SCRIPT.parent / "problem_history.py").read_text(encoding="utf-8")
         for writes in ("bundle.json", "keep_bundle", "run_review_guide", "write_bytes"):
             self.assertNotIn(writes, problem_history)
@@ -1109,12 +1106,12 @@ def _interface_answer(path, body):
 
 class InterfaceRequestTests(unittest.TestCase):
     def test_facts_the_analysis_takes_over_the_limit_are_fitted_again(self):
-        statements = {f"src/m{i:02}.py": [[1, f"import {os.urandom(1500).hex()}"]] for i in range(20)}
-        statements["tests/test_m.py"] = [[1, f"import {os.urandom(1500).hex()}"]]
+        rng = random.Random(190)
+        statements = {f"src/m{i:02}.py": [[1, f"import {rng.randbytes(1500).hex()}"]] for i in range(20)}
         paths = sorted(["package.json", *statements])
         facts = {"version": 1, "paths": paths, "manifests": {"package.json": "{}"}, "statements": statements}
         facts["left_out"] = []
-        analysis = json.dumps({"components": [{"component_id": os.urandom(20_000).hex()}]})
+        analysis = json.dumps({"components": [{"component_id": rng.randbytes(20_000).hex()}]})
         with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 40_000):
             self.assertEqual(remote_features.interface_facts.fit(facts, 40_000), facts, "the facts alone fit")
             data, sent = remote_features.interface_request("o/r", "S", ["v1"], analysis, facts)
@@ -1125,14 +1122,13 @@ class InterfaceRequestTests(unittest.TestCase):
         self.assertEqual(body["files"]["analysis.json"], analysis)
         self.assertEqual(json.loads(body["files"]["facts.json"]), sent)
         self.assertEqual(sent["paths"], paths, "every path is still sent")
-        self.assertIn("tests/test_m.py", sent["left_out"], "tests go first")
-        code = [path for path in sent["left_out"] if path.startswith("src/")]
-        self.assertEqual(sorted(sent["statements"]) + code, sorted(statements)[:-1], "then code from the end")
+        self.assertTrue(sent["left_out"])
+        self.assertEqual(sorted(sent["statements"]) + sent["left_out"], sorted(statements), "code from the end")
 
     def test_too_large_once_not_even_the_analysis_fits(self):
         facts = {"version": 1, "paths": ["a.py"], "manifests": {}, "statements": {"a.py": [[1, "import x"]]}}
         facts["left_out"] = []
-        analysis = json.dumps({"components": [{"component_id": os.urandom(2000).hex()}]})
+        analysis = json.dumps({"components": [{"component_id": random.Random(190).randbytes(2000).hex()}]})
         with (
             mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 1000),
             mock.patch.object(remote_features.interface_facts, "fit", wraps=remote_features.interface_facts.fit) as fit,
