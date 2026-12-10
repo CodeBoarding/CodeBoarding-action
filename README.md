@@ -230,17 +230,20 @@ repositories: the packages it publishes and depends on, and the symbols it impor
 and calls no model, so no provider headers are sent. The request carries the analysis's component tree
 (which component holds each file, nothing more), the repository's newest 100 tag names, and
 `facts.json`: facts about the repository, never its function bodies. They are every tracked path; the
-full text of its manifests and lockfiles (npm, yarn, pnpm, pyproject, setup.py, setup.cfg, requirements,
-uv, poetry, Maven, Gradle with its properties and version catalogs, .NET project and package files), TypeScript configs,
-workflows, Dockerfiles, CI files and shell scripts; and the import, package and namespace statements of
-`.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`, `.kt` and `.cs` files, each
-with its line, read past comments and strings (minified JS and TypeScript declarations are not read).
-Vendored directories, `dist/` and `build/` output are left out, and so are lockfiles of tests (in a test,
-fixture or benchmark folder, or a .NET `*.Tests` or `*.IntegrationTests` project) and examples. A
-repository of 10,000 to 17,000 files measured 0.6 to 0.8 MB compressed. When the
-facts do not fit in the 4.3 MB compressed request, statements are dropped one file at a time (tests first,
-then other code, then manifests, each from the end of path order); the request lists every path dropped,
-so the service can tell a cut interface from a whole one, and the log names how many and which. The
+full text of its manifests and lockfiles (npm, yarn, pnpm, pyproject, setup.cfg, requirements, uv,
+poetry, Maven, Gradle with its properties and version catalogs, .NET project and package files) and
+TypeScript configs; the install lines (`pip`, `uv`, `npm`, `yarn`, `pnpm`, `dotnet` and the like, with
+their `\` continuations) of workflows, Dockerfiles, CI files and shell scripts; and the import, package
+and namespace statements of `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`,
+`.kt` and `.cs` files, each with its line, read past comments and strings (minified JS and TypeScript
+declarations are not read). Vendored directories and `dist/` are left out. A test path (in a test,
+fixture or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name)
+sends its path and nothing else, and an example folder's lockfiles are not sent. A file whose statements
+cannot be read is listed as left out rather than failing the request. A repository of 10,000 to 17,000
+files measured 0.6 to 0.8 MB compressed. When the facts do not fit in the 4.3 MB compressed request,
+statements are dropped one file at a time and then manifests, each from the end of path order; the
+request lists every path dropped, so the service can tell a cut interface from a whole one, and the log
+names how many and which. The
 answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
 
 - In a review, the head's goes in the artifact as `closed/interface.json`. The merge base's is added as

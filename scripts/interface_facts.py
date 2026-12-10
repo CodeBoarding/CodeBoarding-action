@@ -4,10 +4,9 @@
 The service's /v1/interface rules read what a repository publishes and depends on from its manifests,
 lockfiles and install steps, what its code imports from its import-like statements, and which modules a
 package ships from the repository's file list. So this sends exactly that and nothing else: manifests
-whole, every import, package and namespace statement with its file and line, and every tracked path.
-Function bodies never leave the runner, and a large repository fits (10,000 to 17,000 files measured 0.6
-to 0.8 MB of xz) where whole files had to be cut, which lost imports and could shrink a package's module
-list between two commits that never touched it.
+whole, every import, package and namespace statement and every install line with its file and line, and
+every tracked path. Function bodies never leave the runner, and a large repository fits: 10,000 to 17,000
+files measured 0.6 to 0.8 MB of xz.
 
     {"version": 1,
      "paths": ["every kept tracked path, sorted"],
@@ -16,15 +15,19 @@ list between two commits that never touched it.
      "left_out": ["paths whose manifest text or statements were not sent, sorted"]}
 
 - Only what `git ls-files` lists is read. A file that is not UTF-8, a symlink or under a symlinked folder
-  is skipped as if absent, and so is everything under a vendored or build output folder (VENDORED).
-- Manifests are found by name (MANIFESTS). A lockfile that is a test path (TESTS) or in an example folder
-  belongs to no product and is not sent at all; a manifest over MAX_MANIFEST_BYTES is listed in `left_out`.
+  is skipped as if absent, and so is a path that is not normalised and everything under a vendored folder
+  (VENDORED).
+- A test path (TESTS) sends its path and nothing else.
+- Manifests are found by name (MANIFESTS). A lockfile in an example folder belongs to no product and is not
+  sent at all; a manifest over MAX_MANIFEST_BYTES is listed in `left_out`.
 - Statements are read from code (CODE): Python's with its own parser, and the others with a scanner that
-  knows each language's comments and strings, so nothing inside either is ever a statement. A statement's
-  line is that of its first character and its text runs to its last, exactly as in the file.
+  knows each language's comments and strings, so nothing inside either is ever a statement. Step files
+  (STEP_FILES) send their install lines. A statement's line is that of its first character and its text
+  runs to its last, exactly as in the file. A line ends at `\r\n`, `\n` or a lone `\r`, as Python's parser
+  counts them. A file whose statements cannot be read is listed in `left_out`.
 - The facts, as compact JSON compressed with xz, fit MAX_COMPRESSED_BYTES. When they do not, statements go
-  one file at a time, tests first, then other code and then manifests, each in reverse path order, and
-  every path that went is listed in `left_out`, so the service can tell a cut interface from a whole one.
+  one file at a time and then manifests, each in reverse path order, and every path that went is listed in
+  `left_out`, so the service can tell a cut interface from a whole one.
 
 Run as `interface_facts.py <checkout>` to print a checkout's facts.
 """
@@ -42,45 +45,52 @@ import warnings
 from bisect import bisect_right
 from pathlib import Path
 
-# The service's limit on a compressed request (MAX_COMPRESSED_BYTES in remote_features.py). The facts
+# The service's limit on a compressed request, the one remote_features.py holds every request to. The facts
 # alone fit it; remote_features.py fits them again when the analysis beside them takes the request over.
 MAX_COMPRESSED_BYTES = 4_300_000
-# Lockfiles are often large; one over this is listed in `left_out` instead.
+# Lockfiles are often large; one over this is listed in `left_out` instead, and never read whole.
 MAX_MANIFEST_BYTES = 8_000_000
-# The facts are measured at the preset the request is compressed at (MERGE_RISK_PRESET in
-# remote_features.py): fast, and never smaller than what a higher preset gives.
+# The xz preset the facts are measured at and the interface request is compressed at: fast, and never
+# smaller than what a higher preset gives.
 PRESET = 1
-# Vendored code is never a repository's own interface; build output repeats the code it comes from.
-VENDORED = re.compile(r"(^|/)(node_modules|bower_components|vendor|third_party|\.venv|venv|site-packages|dist|build)/")
-# What the service's package rules read: manifests and lockfiles, TypeScript configs and the files its
-# install-step rule reads, by file name at any depth, and CI workflows by their full path.
+# Vendored code is never a repository's own interface; built packages repeat the code they come from.
+VENDORED = re.compile(r"(^|/)(node_modules|bower_components|vendor|third_party|\.venv|venv|site-packages|dist)/")
+# What the service's package rules read whole: manifests and lockfiles and TypeScript configs, by file name
+# at any depth.
 MANIFESTS = re.compile(
     r"(^|/)(package(-lock)?\.json|yarn\.lock|pnpm-lock\.yaml|[tj]sconfig[^/]*\.json"
-    r"|pyproject\.toml|setup\.(py|cfg)|requirements[^/]*\.(txt|in)|uv\.lock|poetry\.lock"
+    r"|pyproject\.toml|setup\.cfg|requirements[^/]*\.(txt|in)|uv\.lock|poetry\.lock"
     r"|pom\.xml|(build|settings)\.gradle(\.kts)?|gradle\.properties|gradle/libs\.versions\.toml"
-    r"|[^/]*\.(cs|fs|vb)proj|Directory\.(Build|Packages)\.props|packages\.config|packages\.lock\.json"
-    r"|action\.ya?ml|Dockerfile[^/]*|[^/]*\.dockerfile|[^/]*\.sh|\.gitlab-ci\.yml"
-    r"|azure-pipelines[^/]*\.ya?ml|Jenkinsfile)$"
-    r"|^\.github/workflows/[^/]+\.ya?ml$|^\.circleci/config\.yml$"
+    r"|[^/]*\.(cs|fs|vb)proj|Directory\.(Build|Packages)\.props|packages\.config|packages\.lock\.json)\Z"
 )
-# A lockfile that is a test path or in an example folder pins what a test or a sample installs, not a product.
+# A lockfile in an example folder pins what a sample installs, not a product.
 LOCKFILES = re.compile(
-    r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|packages\.lock\.json)$"
+    r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|packages\.lock\.json)\Z"
 )
 EXAMPLES = re.compile(r"(^|/)examples?/")
+# Programs that install things, whose install lines the service's install-step rule reads: by file name at
+# any depth, and CI workflows by their full path.
+STEP_FILES = re.compile(
+    r"(^|/)(action\.ya?ml|Dockerfile[^/]*|[^/]*\.dockerfile|[^/]*\.sh|\.gitlab-ci\.yml"
+    r"|azure-pipelines[^/]*\.ya?ml|Jenkinsfile)\Z"
+    r"|^\.github/workflows/[^/]+\.ya?ml\Z|^\.circleci/config\.yml\Z"
+)
+# A step file's line that names one of these as a whole word is an install line.
+INSTALLERS = re.compile(r"\b(pip|pip3|uv|pipx|npm|yarn|pnpm|dotnet)\b")
 CODE = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt", ".cs")
 # Minified code and declaration files repeat the code they come from.
 NOT_CODE = (".min.js", ".d.ts", ".d.mts", ".d.cts")
 # A test path, the one rule every stage asks: a test, fixture or benchmark folder (a .NET Foo.Tests/ or
-# Foo.IntegrationTests/ project too), or a test's file name in any language (conftest.py, test_*, *.test.*,
-# *_test.go, FooTest.kt). Tests provide and require nothing for other repositories, so facts that do not fit
-# lose theirs first.
+# Foo.IntegrationTests/ project too), or a test's file name in any language (conftest.py, test_*.py,
+# *.test.ts, *_test.go, FooTest.kt). Tests provide and require nothing for other repositories.
 TESTS = re.compile(
-    r"(^|/)(test|tests|__tests__|spec|specs|fixture|fixtures|__fixtures__|__mocks__|e2e|bench|androidTest"
+    r"(^|/)(test|tests|__tests__|fixture|fixtures|__fixtures__|__mocks__|e2e|bench|androidTest"
     r"|[^/]*\.[^/.]*Tests?)/"
-    r"|(^|/)(conftest\.py|test_[^/]*|[^/]*\.(test|spec)\.[^/]*|[^/]*_test\.(py|go|dart|cc|cpp|cxx)"
-    r"|[^/]*_unittest\.(cc|cpp|cxx)|[^/]*[^\W_]Tests?\.(java|kt|cs|php))$"
+    r"|(^|/)(conftest\.py|test_[^/]*\.py|[^/]*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)"
+    r"|[^/]*_test\.(py|go|dart|cc|cpp|cxx)|[^/]*_unittest\.(cc|cpp|cxx)|[^/]*[^\W_]Tests?\.(java|kt|cs|php))\Z"
 )
+# Where a line ends, in every language: Python's parser counts lines this way too.
+_LINE_END = re.compile(r"\r\n|\r|\n")
 
 
 def collect(checkout: Path, budget: int = MAX_COMPRESSED_BYTES) -> dict:
@@ -94,7 +104,7 @@ def collect(checkout: Path, budget: int = MAX_COMPRESSED_BYTES) -> dict:
             continue
     paths, manifests, statements, left_out = [], {}, {}, []
     for name in sorted(names):
-        if not name or VENDORED.search(name):
+        if not name or "\\" in name or {"", ".", ".."} & set(name.split("/")) or VENDORED.search(name):
             continue
         path = checkout
         for part in name.split("/"):
@@ -103,28 +113,35 @@ def collect(checkout: Path, budget: int = MAX_COMPRESSED_BYTES) -> dict:
                 break
         if path.is_symlink() or not path.is_file():  # a symlink, under one, or deleted from the worktree
             continue
-        manifest = bool(MANIFESTS.search(name)) and not (
-            LOCKFILES.search(name) and (TESTS.search(name) or EXAMPLES.search(name))
-        )
-        code = name.endswith(CODE) and not name.endswith(NOT_CODE)
-        text = _utf8(path, keep=manifest or code)
+        test = bool(TESTS.search(name))
+        manifest = not test and bool(MANIFESTS.search(name)) and not (LOCKFILES.search(name) and EXAMPLES.search(name))
+        too_large = manifest and path.stat().st_size > MAX_MANIFEST_BYTES
+        program = not test and (bool(STEP_FILES.search(name)) or name.endswith(CODE) and not name.endswith(NOT_CODE))
+        text = _utf8(path, keep=manifest and not too_large or program)
         if text is None:
             continue
         paths.append(name)
-        if manifest and path.stat().st_size > MAX_MANIFEST_BYTES:
+        if too_large:
             left_out.append(name)
         elif manifest:
             manifests[name] = text
-        if code and (found := _statements(name, text)):
-            statements[name] = found
+        if program:
+            try:
+                found = _statements(name, text)
+            except Exception:  # RecursionError on a deeply nested file, say: one file never fails the facts
+                left_out.append(name)
+                continue
+            if found:
+                statements[name] = found
     return fit(
         {"version": 1, "paths": paths, "manifests": manifests, "statements": statements, "left_out": left_out}, budget
     )
 
 
 def _utf8(path: Path, keep: bool) -> str | None:
-    """The file's text when `keep`, else "", or None when it is not UTF-8. It is read a megabyte at a time,
-    so a large binary file is turned away at its first bytes and never held whole."""
+    """The file's text, or "" when not `keep`; None when it is not UTF-8. It is read a megabyte at a time, so
+    a file that is not kept is never held whole, and a binary one is turned away at its first megabyte that
+    does not decode."""
     decoder, parts = codecs.getincrementaldecoder("utf-8")(), []
     try:
         with open(path, "rb") as file:
@@ -140,18 +157,16 @@ def _utf8(path: Path, keep: bool) -> str | None:
 
 def fit(facts: dict, budget: int) -> dict:
     """`facts`, or when their compact JSON is over `budget` bytes of xz, the fewest drops that bring it under:
-    a file's statements, tests first, then other code, then a manifest's text, each in reverse path order.
-    Every path dropped joins `left_out`. The cut is found by halving, since every drop makes the facts
-    smaller, so a repository of 20,000 files compresses its facts some fifteen times at most."""
+    a file's statements, then a manifest's text, each in reverse path order. Every path dropped joins
+    `left_out`. The cut is found by halving, since every drop makes the facts smaller, so a repository of
+    20,000 files compresses its facts some fifteen times at most."""
 
     def size(candidate: dict) -> int:
         return len(lzma.compress(json.dumps(candidate, separators=(",", ":")).encode(), preset=PRESET))
 
     if size(facts) <= budget:
         return facts
-    code = sorted(facts["statements"], reverse=True)
-    order = [("statements", path) for path in code if TESTS.search(path)]
-    order += [("statements", path) for path in code if not TESTS.search(path)]
+    order = [("statements", path) for path in sorted(facts["statements"], reverse=True)]
     order += [("manifests", path) for path in sorted(facts["manifests"], reverse=True)]
 
     def without(count: int) -> dict:
@@ -177,20 +192,45 @@ def fit(facts: dict, budget: int) -> dict:
 
 def _statements(name: str, text: str) -> list[list]:
     """The file's statements in source order, each as [line, text]."""
-    text = text.removeprefix("\ufeff")  # a byte order mark is no character of the first line
-    if name.endswith(".py"):
-        return _python(text)
-    newlines = [match.start() for match in re.finditer("\n", text)]
-    if name.endswith((".java", ".kt")):
-        spans = _jvm(text, _tokens(text, "kt" if name.endswith(".kt") else "java"), newlines, name.endswith(".kt"))
+    text = text.removeprefix("﻿")  # a byte order mark is no character of the first line
+    lines = _lines(text)
+    starts = [start for start, _ in lines]
+    if STEP_FILES.search(name):
+        spans = _steps(text, lines)
+    elif name.endswith(".py"):
+        spans = _python(text, lines)
+    elif name.endswith((".java", ".kt")):
+        spans = _jvm(text, _tokens(text, "kt" if name.endswith(".kt") else "java"), starts, name.endswith(".kt"))
     elif name.endswith(".cs"):
         spans = _csharp(text, _tokens(text, "cs"))
     else:
         spans = _javascript(text, _tokens(text, "js"))
-    return [[bisect_right(newlines, start - 1) + 1, text[start:end]] for start, end in spans]
+    return [[bisect_right(starts, start), text[start:end]] for start, end in spans]
 
 
-def _python(text: str) -> list[list]:
+def _lines(text: str) -> list[tuple[int, int]]:
+    """Each line as (start, end), its line end left out."""
+    lines, start = [], 0
+    for end in _LINE_END.finditer(text):
+        lines.append((start, end.start()))
+        start = end.end()
+    return [*lines, (start, len(text))]
+
+
+def _steps(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Every line that names an installer, with the lines it continues onto with a trailing `\\`."""
+    found, k = [], 0
+    while k < len(lines):
+        first = k
+        if INSTALLERS.search(text, *lines[k]):
+            while text[slice(*lines[k])].endswith("\\") and k + 1 < len(lines):
+                k += 1
+            found.append((lines[first][0], lines[k][1]))
+        k += 1
+    return found
+
+
+def _python(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, int]]:
     """Every `import` and `from ... import` statement, wherever it is, from Python's own parser. A file that
     does not parse is read a line at a time: a line that starts with `import`, or with `from` and holds
     `import` later, is one statement."""
@@ -199,38 +239,32 @@ def _python(text: str) -> list[list]:
             warnings.simplefilter("ignore")
             module = ast.parse(text)
     except Exception:  # SyntaxError, and RecursionError or MemoryError on a deeply nested file
-        return [
-            [number, line.strip()]
-            for number, line in enumerate(text.split("\n"), 1)
-            if re.match(r"[ \t]*(import\b|from\b.*\bimport\b)", line)
-        ]
-    lines = text.split("\n")
-    starts = [0]
-    for line in lines:
-        starts.append(starts[-1] + len(line) + 1)
+        found = []
+        for start, end in lines:
+            if match := re.match(r"[ \t]*((import\b|from\b.*\bimport\b).*?)[ \t]*\Z", text[start:end]):
+                found.append((start + match.start(1), start + match.end(1)))
+        return found
 
     def offset(number: int, column: int) -> int:  # the parser counts columns in UTF-8 bytes
-        line = lines[number - 1]
-        return starts[number - 1] + (column if line.isascii() else len(line.encode()[:column].decode()))
+        start, end = lines[number - 1]
+        line = text[start:end]
+        return start + (column if line.isascii() else len(line.encode()[:column].decode()))
 
     nodes = sorted(
         (node.lineno, node.col_offset, node.end_lineno, node.end_col_offset)
         for node in ast.walk(module)
         if isinstance(node, (ast.Import, ast.ImportFrom))
     )
-    return [
-        [line, text[offset(line, column) : offset(end_line, end_column)]]
-        for line, column, end_line, end_column in nodes
-    ]
+    return [(offset(line, column), offset(end_line, end_column)) for line, column, end_line, end_column in nodes]
 
 
 # The scanner splits code into identifiers, plain string literals, punctuation and the rest, skipping white
 # space and comments. Each run has one quantifier, so no pattern backtracks more than linearly.
 _TOKEN = re.compile(
     r"(?P<space>\s+)"
-    r"|(?P<comment>//[^\n]*|/\*.*?(?:\*/|\Z))"
-    r"|(?P<str>'[^'\\\n]*(?:\\.[^'\\\n]*)*'|\"[^\"\\\n]*(?:\\.[^\"\\\n]*)*\")"
-    r"|(?P<other>['\"][^\\\n]*(?:\\.[^\\\n]*)*)"  # a quote its line never closes
+    r"|(?P<comment>//[^\r\n]*|/\*.*?(?:\*/|\Z))"
+    r"|(?P<str>'[^'\\\r\n]*(?:\\(?:\r\n|.)[^'\\\r\n]*)*'|\"[^\"\\\r\n]*(?:\\(?:\r\n|.)[^\"\\\r\n]*)*\")"
+    r"|(?P<other>['\"][^\\\r\n]*(?:\\(?:\r\n|.)[^\\\r\n]*)*)"  # a quote its line never closes
     r"|(?P<id>@?(?:[^\W\d]|\$)[\w$]*)"
     r"|(?P<number>\.?\d[\w.]*)"
     r"|(?P<punct>.)",
@@ -240,9 +274,9 @@ _TOKEN = re.compile(
 # JavaScript template, a Kotlin string and raw string, and a C# interpolated and verbatim interpolated one.
 _BODY = {
     "js`": re.compile(r"[^`\\$]*(?:(?:\\.|\$(?!\{))[^`\\$]*)*", re.S),
-    "kt": re.compile(r"[^\"\\$\n]*(?:(?:\\.|\$(?!\{))[^\"\\$\n]*)*", re.S),
+    "kt": re.compile(r"[^\"\\$\r\n]*(?:(?:\\.|\$(?!\{))[^\"\\$\r\n]*)*", re.S),
     "kt3": re.compile(r"[^\"$]*(?:(?:\"(?!\"\")|\$(?!\{))[^\"$]*)*"),
-    "cs$": re.compile(r"[^\"\\{\n]*(?:(?:\\.|\{\{)[^\"\\{\n]*)*", re.S),
+    "cs$": re.compile(r"[^\"\\{\r\n]*(?:(?:\\.|\{\{)[^\"\\{\r\n]*)*", re.S),
     "cs$@": re.compile(r"[^\"{]*(?:(?:\"\"|\{\{)[^\"{]*)*"),
 }
 # Where each kind ends, and what opens an interpolation in it.
@@ -251,7 +285,7 @@ _OPEN = {"js`": "${", "kt": "${", "kt3": "${", "cs$": "{", "cs$@": "{"}
 _JAVA_BLOCK = re.compile(r'"""[^"\\]*(?:(?:\\.|"(?!""))[^"\\]*)*(?:"""|\Z)', re.S)
 _CS_STRING = re.compile(r'(\$*)(@?)(\$*)("""+|")')
 _CS_VERBATIM = re.compile(r'@"[^"]*(?:""[^"]*)*(?:"|\Z)')
-_REGEX = re.compile(r"/(?![*/])[^/\\\[\n]*(?:(?:\\.|\[[^\]\\\n]*(?:\\.[^\]\\\n]*)*\])[^/\\\[\n]*)*/[A-Za-z]*")
+_REGEX = re.compile(r"/(?![*/])[^/\\\[\r\n]*(?:(?:\\.|\[[^\]\\\r\n]*(?:\\.[^\]\\\r\n]*)*\])[^/\\\[\r\n]*)*/[A-Za-z]*")
 # After these words a `/` starts a regular expression; after any other word it divides.
 _BEFORE_EXPRESSION = {
     "return",
@@ -266,8 +300,9 @@ _BEFORE_EXPRESSION = {
     "case",
     "do",
     "else",
+    "yield",
+    "await",
 }
-_BEFORE_EXPRESSION |= {"yield", "await"}
 
 
 def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
@@ -279,7 +314,7 @@ def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
     holes: list[list] = []  # per open interpolation: the kind of string it is in and the braces open inside it
     i, n = 0, len(text)
     if language == "js" and text.startswith("#!"):
-        i = n if (i := text.find("\n")) < 0 else i
+        i = n if (eol := _LINE_END.search(text)) is None else eol.start()
 
     def string(at: int, kind: str) -> int:  # scan a string's body from `at` to its end or an interpolation
         end = _BODY[kind].match(text, at).end()
@@ -290,8 +325,8 @@ def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
         elif text.startswith(_OPEN[kind], end):
             holes.append([kind, 0])
             end += len(_OPEN[kind])
-        elif end < n and text[end] == "\n":  # a one-line string its line never closes
-            end += 1
+        elif eol := _LINE_END.match(text, end):  # a one-line string its line never closes
+            end = eol.end()
         tokens.append(("other", at, end))
         return end
 
@@ -323,7 +358,9 @@ def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
                 i = string(i + 3, "kt3")
         elif language == "kt" and c == '"':
             i = string(i + 1, "kt")
-        elif language == "kt" and c == "`" and (end := text.find("`", i + 1)) > 0 and "\n" not in text[i:end]:
+        elif (
+            language == "kt" and c == "`" and (end := text.find("`", i + 1)) > 0 and not _LINE_END.search(text, i, end)
+        ):
             tokens.append(("id", i, end + 1))
             i = end + 1
         elif language == "kt" and text.startswith("/*", i):  # Kotlin's block comments nest
@@ -351,8 +388,12 @@ def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
                 match = _TOKEN.match(text, i)
                 tokens.append((match.lastgroup, i, match.end()))
                 i = match.end()
-        elif language == "cs" and c == "#" and not text[text.rfind("\n", 0, i) + 1 : i].strip():
-            i = n if (i := text.find("\n", i)) < 0 else i  # a preprocessor line
+        elif (
+            language == "cs"
+            and c == "#"
+            and not text[max(text.rfind("\n", 0, i), text.rfind("\r", 0, i)) + 1 : i].strip()
+        ):
+            i = n if (eol := _LINE_END.search(text, i)) is None else eol.start()  # a preprocessor line
         else:
             match = _TOKEN.match(text, i)
             if match.lastgroup not in ("space", "comment"):
@@ -445,7 +486,7 @@ def _javascript(text: str, tokens: list) -> list[tuple[int, int]]:
     return found
 
 
-def _jvm(text: str, tokens: list, newlines: list[int], kotlin: bool) -> list[tuple[int, int]]:
+def _jvm(text: str, tokens: list, starts: list[int], kotlin: bool) -> list[tuple[int, int]]:
     """Java's and Kotlin's `package` declaration and imports (static, wildcard, Kotlin's `as`), with a
     trailing `;`. Kotlin's `import` and `package` are words a name may use, so there they open a line."""
 
@@ -462,7 +503,7 @@ def _jvm(text: str, tokens: list, newlines: list[int], kotlin: bool) -> list[tup
             i += 1
             continue
         # The first word on its line, or after a `;`.
-        opens = not i or word(i - 1) == ";" or bisect_right(newlines, tokens[i - 1][1]) < bisect_right(newlines, start)
+        opens = not i or word(i - 1) == ";" or bisect_right(starts, tokens[i - 1][1]) < bisect_right(starts, start)
         if kotlin and not opens:
             i += 1
             continue

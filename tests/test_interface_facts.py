@@ -3,7 +3,7 @@ the fit to the compressed limit and the same bytes for the same checkout."""
 
 import json
 import lzma
-import os
+import random
 import subprocess
 import sys
 import tempfile
@@ -39,11 +39,7 @@ class CollectTests(unittest.TestCase):
 
     def test_tracked_paths_manifests_and_what_is_left_out(self):
         manifests = [
-            ".circleci/config.yml",
-            ".github/workflows/ci.yml",
             "Directory.Packages.props",
-            "Dockerfile.dev",
-            "Jenkinsfile",
             "app/build.gradle.kts",
             "app/gradle.properties",
             "app/gradle/libs.versions.toml",
@@ -53,7 +49,6 @@ class CollectTests(unittest.TestCase):
             "pom.xml",
             "pyproject.toml",
             "requirements-dev.txt",
-            "scripts/install.sh",
             "src/App/App.csproj",
             "tsconfig.base.json",
             "uv.lock",
@@ -61,13 +56,19 @@ class CollectTests(unittest.TestCase):
             "web/yarn.lock",
         ]
         others = ["README.md", "src/data.json", "deploy.cfg", "src/types.d.ts", "web/app.min.js", "docs/x.py"]
-        # A lockfile pinning a test's or an example's dependencies is no product's: it is a path and nothing else.
-        others += ["tests/fixtures/app/package-lock.json", "examples/demo/uv.lock", "examples/demo/pyproject.toml"]
-        others += ["src/Orders.Tests/packages.lock.json", "web/e2e/yarn.lock", "pkg/bench/poetry.lock"]
-        vendored = ["node_modules/n/index.js", "vendor/v.py", ".venv/x.py", "dist/index.js", "a/build/lib/a.py"]
+        # setup.py is a program: its path marks a Python project, and nothing is read from it.
+        others += ["setup.py", "a/build/lib/a.py", "src/com/acme/build/B.java", "examples/demo/pyproject.toml"]
+        # Step files send their install lines, which these have none of.
+        others += [".circleci/config.yml", ".github/workflows/ci.yml", "Dockerfile.dev", "Jenkinsfile", "run.sh"]
+        others.append("deep/.github/workflows/not-ci.yml")  # workflows count only where GitHub reads them
+        # A test path sends only its path, whatever the file; an example's lockfile is no product's.
+        others += ["tests/package.json", "tests/fixtures/app/package-lock.json", "src/Orders.Tests/packages.lock.json"]
+        others += ["web/e2e/yarn.lock", "pkg/bench/poetry.lock", "examples/demo/uv.lock"]
+        vendored = ["node_modules/n/index.js", "vendor/v.py", ".venv/x.py", "dist/index.js", "a/dist/b.js"]
         vendored += ["third_party/t/package.json", "pkg/site-packages/s.py", "bower_components/b.js", "venv/v.py"]
         files = {name: "{}" for name in manifests + others + vendored}
-        files["deep/.github/workflows/not-ci.yml"] = "x"  # workflows count only where GitHub reads them
+        files["tests/test_a.py"] = "import x\n"
+        files["back\\slash.py"] = "import y\n"  # no path the facts carry has a backslash
         files["binary.py"] = b"\xff\xfe"
         root = _checkout(files, self.root)
         (root / "link.py").symlink_to(root / "README.md")
@@ -75,18 +76,31 @@ class CollectTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(root), "add", "link.py", "linked"], check=True)
         (root / "untracked.py").write_text("import x\n")
         facts = interface_facts.collect(root)
-        self.assertEqual(facts["paths"], sorted(manifests + others + ["deep/.github/workflows/not-ci.yml"]))
+        self.assertEqual(facts["paths"], sorted(manifests + others + ["tests/test_a.py"]))
         self.assertEqual(sorted(facts["manifests"]), sorted(manifests + ["examples/demo/pyproject.toml"]))
         self.assertEqual((facts["version"], facts["left_out"], facts["statements"]), (1, [], {}))
 
-    def test_a_manifest_over_the_limit_is_a_path_left_out(self):
+    def test_a_manifest_over_the_limit_is_a_path_left_out_and_never_read_whole(self):
         root = _checkout({"package-lock.json": "x" * 20, "package.json": "{}"}, self.root)
-        with mock.patch.object(interface_facts, "MAX_MANIFEST_BYTES", 10):
+        with (
+            mock.patch.object(interface_facts, "MAX_MANIFEST_BYTES", 10),
+            mock.patch.object(interface_facts, "_utf8", wraps=interface_facts._utf8) as read,
+        ):
             facts = interface_facts.collect(root)
         self.assertEqual(
             (facts["paths"], facts["left_out"]), (["package-lock.json", "package.json"], ["package-lock.json"])
         )
         self.assertEqual(facts["manifests"], {"package.json": "{}"})
+        self.assertEqual(
+            {call.args[0].name: call.kwargs["keep"] for call in read.call_args_list}["package-lock.json"], False
+        )
+
+    def test_a_file_whose_statements_cannot_be_read_is_left_out_and_the_rest_is_sent(self):
+        root = _checkout({"A.java": "import a.B;\n", "b.py": "import c\n"}, self.root)
+        with mock.patch.object(interface_facts, "_jvm", side_effect=IndexError("a scanner bug")):
+            facts = interface_facts.collect(root)
+        self.assertEqual((facts["paths"], facts["left_out"]), (["A.java", "b.py"], ["A.java"]))
+        self.assertEqual(facts["statements"], {"b.py": [[1, "import c"]]})
 
     def test_manifest_and_statement_text_keep_their_line_ends_and_byte_order_mark(self):
         root = _checkout(
@@ -103,6 +117,30 @@ class CollectTests(unittest.TestCase):
             facts["statements"],
             {"a.ts": [[1, 'import {\r\n  x,\r\n} from "y";']], "b.py": [[1, "from y import (\r\n    x,\r\n)"]]},
         )
+
+    def test_a_line_ends_at_crlf_lf_or_a_lone_cr_in_every_language(self):
+        # \r\r\n is what an autocrlf round trip can leave: a lone \r, then \r\n, so two line ends.
+        cases = {
+            "m.py": ("import a\r# x\r\r\nfrom c import (d,\r  e)\nimport f", [1, 4, 6]),
+            "broken.py": ("def (\rimport a\r\r\nimport b", [2, 4]),
+            "m.ts": ('// import x from "no"\rimport a from "b"\r\r\nrequire("c")', [2, 4]),
+            "M.java": ("package a;\r// import no.X;\r\r\nimport b.C;", [1, 4]),
+            "M.kt": ("package a\rval s = 1\r\r\nimport b.C", [1, 4]),
+            "M.cs": ("#if X\rusing A;\r\r\n#endif\nnamespace B;", [2, 5]),
+            "run.sh": ("set -e\rpip install \\\r  a\r\r\nnpm ci", [2, 5]),
+        }
+        texts = {
+            "m.py": ["import a", "from c import (d,\r  e)", "import f"],
+            "broken.py": ["import a", "import b"],
+            "m.ts": ['import a from "b"', 'require("c")'],
+            "M.java": ["package a;", "import b.C;"],
+            "M.kt": ["package a", "import b.C"],
+            "M.cs": ["using A;", "namespace B;"],
+            "run.sh": ["pip install \\\r  a", "npm ci"],
+        }
+        for name, (text, lines) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_statements(name, text), [list(pair) for pair in zip(lines, texts[name])])
 
     def test_the_same_checkout_gives_the_same_bytes_and_no_statement_no_key(self):
         root = _checkout({"b.ts": "import x from 'y'\n", "a.py": "x = 1\n", "c.min.js": "require('z')"}, self.root)
@@ -228,6 +266,28 @@ class StatementTests(unittest.TestCase):
             ],
         )
 
+    def test_step_files_send_their_install_lines_with_continuations(self):
+        dockerfile = (
+            "FROM python:3.12\n"
+            "RUN apt-get update && \\\n"
+            "    pip install -r requirements.txt \\\n"
+            "      --no-cache-dir \\\n"
+            "    && rm -rf /root/.cache\n"
+            "RUN pipeline run && uvicorn app:main\n"
+            "  RUN npm ci   \n"
+            "RUN dotnet restore \\"
+        )
+        self.assertEqual(
+            _statements("docker/Dockerfile.prod", dockerfile),
+            [
+                [3, "    pip install -r requirements.txt \\\n      --no-cache-dir \\\n    && rm -rf /root/.cache"],
+                [7, "  RUN npm ci   "],
+                [8, "RUN dotnet restore \\"],
+            ],
+        )
+        workflow = "steps:\n  - run: |\n      uv sync\n      pnpm i\n  - uses: actions/checkout@v4\n"
+        self.assertEqual(_statements(".github/workflows/ci.yml", workflow), [[3, "      uv sync"], [4, "      pnpm i"]])
+
 
 class TestPathTests(unittest.TestCase):
     def test_one_rule_for_folders_and_file_names_case_sensitively(self):
@@ -235,8 +295,6 @@ class TestPathTests(unittest.TestCase):
             "test/a.py",
             "a/tests/b.ts",
             "src/__tests__/x.js",
-            "spec/a_spec.rb",
-            "specs/a.ts",
             "a/fixture/b.json",
             "fixtures/x.cs",
             "src/__fixtures__/a.ts",
@@ -248,9 +306,10 @@ class TestPathTests(unittest.TestCase):
             "src/Orders.Test/A.cs",
             "src/Orders.IntegrationTests/A.cs",
             "conftest.py",
-            "a/test_util.go",
+            "a/test_util.py",
             "src/a.test.tsx",
             "src/a.spec.js",
+            "src/a.test.mts",
             "pkg/a_test.py",
             "pkg/a_test.go",
             "lib/w_test.dart",
@@ -282,22 +341,34 @@ class TestPathTests(unittest.TestCase):
             "src/_Test.java",
             "a/testdata/x.json",
             "examples/a.py",
+            # Real packages ship code in spec/ folders, and these are no test in any language.
+            "spec/a_spec.rb",
+            "specs/a.ts",
+            "a/test_util.go",
+            "src/test_data.json",
+            "src/a.spec.rb",
+            "src/a.test.json",
+            # A name ends at the end of the path, not before a line end in it.
+            "src/OrderTest.java\n",
+            "tests\n/a.py",
         ]
         self.assertEqual([p for p in tests if not interface_facts.TESTS.search(p)], [])
         self.assertEqual([p for p in code if interface_facts.TESTS.search(p)], [])
 
 
 class FitTests(unittest.TestCase):
-    def test_tests_go_first_then_code_then_manifests_each_from_the_end_and_no_more_than_needed(self):
+    def test_statements_go_first_then_manifests_each_from_the_end_and_no_more_than_needed(self):
+        rng = random.Random(190)
+
         def noise() -> str:
-            return os.urandom(1500).hex()
+            return rng.randbytes(1500).hex()
 
         statements = {f"src/m{i}.py": [[1, f"import {noise()}"]] for i in range(4)}
-        statements |= {"tests/test_a.py": [[1, f"import {noise()}"]], "src/a.test.ts": [[1, f"import '{noise()}'"]]}
+        statements |= {"Dockerfile": [[1, f"RUN pip install {noise()}"]], "src/a.ts": [[1, f"import '{noise()}'"]]}
         manifests = {"a/package.json": noise(), "b/package.json": noise()}
         paths = sorted([*statements, *manifests, "README.md"])
         facts = {"version": 1, "paths": paths, "manifests": manifests, "statements": statements, "left_out": []}
-        order = ["tests/test_a.py", "src/a.test.ts", "src/m3.py", "src/m2.py", "src/m1.py", "src/m0.py"]
+        order = ["src/m3.py", "src/m2.py", "src/m1.py", "src/m0.py", "src/a.ts", "Dockerfile"]
         order += ["b/package.json", "a/package.json"]
 
         def without(count: int) -> dict:
