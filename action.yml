@@ -447,6 +447,7 @@ runs:
         java-version: '21'
 
     - name: Install CodeBoarding
+      id: install
       if: steps.guard.outputs.skip != 'true'
       shell: bash
       run: |
@@ -495,6 +496,7 @@ runs:
         exit "$status"
 
     - name: Configure analysis authentication
+      id: auth
       if: steps.guard.outputs.skip != 'true'
       shell: bash
       env:
@@ -1016,10 +1018,11 @@ runs:
         if-no-files-found: error
         retention-days: 14
 
-    # The head and preview steps remove the credentials themselves; this covers a run that
-    # failed before them, and a setup PR's run, which keeps them for its previews.
+    # The analysis steps remove the credentials themselves; this covers a run that failed
+    # before them, and a setup PR's run, which keeps them for its previews. It also stops the
+    # relay, whose log the diagnostics below need complete.
     - name: Remove analysis credentials
-      if: always() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
+      if: always() && steps.guard.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/action/clear-auth.sh"'
 
@@ -1035,6 +1038,48 @@ runs:
       env:
         BODY: ${{ steps.review_body.outputs.path }}
       run: cat "$BODY" >> "$GITHUB_STEP_SUMMARY"
+
+    # A failed run explains itself: the relay's log goes into the job log, and Core's logs,
+    # the relay's log and a summary go into an artifact the customer can hand to CodeBoarding,
+    # who cannot read the logs of a private repository's run.
+    - name: Collect diagnostics
+      id: diagnostics
+      if: failure() && steps.guard.outputs.skip != 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ACTION_REF: ${{ github.action_ref }}
+        MODE: ${{ steps.guard.outputs.mode }}
+        LLM_TIER: ${{ steps.llm.outputs.tier }}
+        STEPS: ${{ toJSON(steps) }}
+        FAILURE_REASON: ${{ steps.guard.outputs.failure_reason || steps.analysis_check.outputs.failure_reason || steps.depth.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
+      run: '"$GITHUB_ACTION_PATH/scripts/action/collect-diagnostics.sh"'
+
+    - name: Upload diagnostics
+      id: upload_diagnostics
+      if: steps.diagnostics.outputs.dir != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.diagnostics.outputs.name }}
+        path: ${{ steps.diagnostics.outputs.dir }}
+        if-no-files-found: ignore
+        retention-days: 14
+
+    - name: Point the job summary at the diagnostics
+      if: steps.upload_diagnostics.outcome == 'success'
+      continue-on-error: true
+      shell: bash
+      env:
+        RUN_ID: ${{ steps.diagnostics.outputs.run_id }}
+        NAME: ${{ steps.diagnostics.outputs.name }}
+      run: |
+        {
+          echo "### CodeBoarding run \`$RUN_ID\` failed"
+          echo
+          echo "Its logs are attached to this run as the \`$NAME\` artifact. To have CodeBoarding look into it, download it from this page and send it to contact@codeboarding.org with the run id."
+        } >> "$GITHUB_STEP_SUMMARY"
 
     # Skipped when the run stopped on a credential problem: that path already replaced
     # this same sticky comment with the input and secret to fix, and "see the workflow
@@ -1053,4 +1098,5 @@ runs:
 
           ${{ steps.depth.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
 
-          See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+          See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}). Run `gh-${{ github.run_id }}-${{ github.run_attempt }}`.
+          ${{ steps.upload_diagnostics.outcome == 'success' && format('Its logs are attached to the run as the `{0}` artifact: to have CodeBoarding look into it, download it and send it to contact@codeboarding.org.', steps.diagnostics.outputs.name) || '' }}
