@@ -71,12 +71,13 @@ EXAMPLES = re.compile(r"(^|/)examples?/")
 CODE = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt", ".cs")
 # Minified code and declaration files repeat the code they come from.
 NOT_CODE = (".min.js", ".d.ts", ".d.mts", ".d.cts")
-# A test path, the one rule every stage asks: a test, fixture or benchmark folder (a .NET Foo.Tests/ project
-# too), or a test's file name in any language (conftest.py, test_*, *.test.*, *_test.go, FooTest.kt). Tests
-# provide and require nothing for other repositories, so facts that do not fit lose theirs first.
+# A test path, the one rule every stage asks: a test, fixture or benchmark folder (a .NET Foo.Tests/ or
+# Foo.IntegrationTests/ project too), or a test's file name in any language (conftest.py, test_*, *.test.*,
+# *_test.go, FooTest.kt). Tests provide and require nothing for other repositories, so facts that do not fit
+# lose theirs first.
 TESTS = re.compile(
     r"(^|/)(test|tests|__tests__|spec|specs|fixture|fixtures|__fixtures__|__mocks__|e2e|bench|androidTest"
-    r"|[^/]*\.Tests?)/"
+    r"|[^/]*\.[^/.]*Tests?)/"
     r"|(^|/)(conftest\.py|test_[^/]*|[^/]*\.(test|spec)\.[^/]*|[^/]*_test\.(py|go|dart|cc|cpp|cxx)"
     r"|[^/]*_unittest\.(cc|cpp|cxx)|[^/]*[^\W_]Tests?\.(java|kt|cs|php))$"
 )
