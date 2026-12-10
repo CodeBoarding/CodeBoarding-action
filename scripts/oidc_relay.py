@@ -15,8 +15,11 @@ only uses the upstream URL supplied by the action, and never logs credentials.
 Every answer that is not a 2xx, and every request the relay itself could not
 forward, is logged as one line on stderr (relay.log on the runner): enough to
 tell the proxy's front door, the proxy and the relay apart, and to find the
-request in the proxy's logs. Request bodies and request headers other than the
-run id and scope are never logged.
+request in the proxy's logs. Of the request, only its method, path, size, run id
+and scope are logged. Of the answer, its status, its id headers and, from its
+body, only the error's message, code and type, or the first 200 bytes of a body
+that is not JSON: an OpenRouter moderation refusal quotes the flagged input
+in the error's metadata, which is never logged.
 """
 
 from __future__ import annotations
@@ -25,7 +28,9 @@ import argparse
 import json
 import os
 import sys
+import threading
 import time
+from http.client import HTTPException
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -62,6 +67,32 @@ _LOGGED_RESPONSE_HEADERS = (
     "via",
 )
 
+# Handler threads share stderr: each line goes out in one write, under this lock.
+_LOG_LOCK = threading.Lock()
+
+
+def _log(line: str) -> None:
+    with _LOG_LOCK:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+
+
+def _logged_body(body: bytes) -> object:
+    """What of an error answer's body may be logged (see the module docstring)."""
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return body[:200].decode("utf-8", "replace")
+    if not isinstance(payload, dict):
+        return f"JSON {type(payload).__name__}"
+    # OpenRouter and the proxy answer {"error": {...}}; AWS's front door {"Message": ...}.
+    fields = payload["error"] if isinstance(payload.get("error"), dict) else payload
+    return {
+        key: value[:300] if isinstance(value, str) else value
+        for key, value in fields.items()
+        if key in ("error", "message", "Message", "code", "type") and isinstance(value, (str, int))
+    }
+
 
 @dataclass(frozen=True)
 class RelayConfig:
@@ -80,12 +111,12 @@ def _with_audience(url: str) -> str:
 
 
 def _mint_oidc_token(config: RelayConfig) -> str:
-    request = Request(
-        _with_audience(config.id_token_request_url),
-        headers={"Authorization": f"Bearer {config.id_token_request_token}"},
-        method="GET",
-    )
     try:
+        request = Request(
+            _with_audience(config.id_token_request_url),
+            headers={"Authorization": f"Bearer {config.id_token_request_token}"},
+            method="GET",
+        )
         with urlopen(request, timeout=15) as response:  # nosec B310 - GitHub runner URL
             payload = json.loads(response.read())
     except (HTTPError, URLError, OSError, ValueError) as exc:
@@ -124,7 +155,7 @@ class _RelayHandler(BaseHTTPRequestHandler):
     def log_error(self, format: str, *args: object) -> None:
         # Requests rejected before _handle runs (malformed, oversized headers, timeouts).
         # http.server passes the request line at most here, never headers.
-        print(f"relay: {format % args}", file=sys.stderr, flush=True)
+        _log(f"relay: {format % args}")
 
     def _log_failure(
         self, status: int, started: float, request_bytes: int, headers: Mapping[str, str], body: bytes, error: str = ""
@@ -136,11 +167,11 @@ class _RelayHandler(BaseHTTPRequestHandler):
             f" run_id={self.headers.get('x-codeboarding-run-id', '-')}"
             f" scope={self.headers.get('x-codeboarding-scope', '-')}"
             f" headers={json.dumps(logged)}"
-            f" body_bytes={len(body)} body={json.dumps(body[:300].decode('utf-8', 'replace'))}"
+            f" body_bytes={len(body)} body={json.dumps(_logged_body(body))}"
         )
         if error:
             line += f" error={json.dumps(error)}"
-        print(line, file=sys.stderr, flush=True)
+        _log(line)
 
     @property
     def config(self) -> RelayConfig:
@@ -186,15 +217,21 @@ class _RelayHandler(BaseHTTPRequestHandler):
             except HTTPError as response:
                 with response:
                     status, answer, body = response.code, response.headers, response.read()
-        except (RuntimeError, URLError, OSError) as exc:
+        except (RuntimeError, URLError, OSError, HTTPException) as exc:
             error = f"{exc}; caused by: {exc.__cause__}" if exc.__cause__ else str(exc)
+            status, answer = 502, {"Content-Type": "application/json"}
             body = json.dumps({"error": {"message": "CodeBoarding OIDC relay request failed."}}).encode()
-            self._log_failure(502, started, len(data), {}, body, error)
-            self._send(502, {"Content-Type": "application/json"}, body)
+            try:
+                self._log_failure(status, started, len(data), {}, body, error)
+            finally:
+                self._send(status, answer, body)
             return
-        if not 200 <= status < 300:
-            self._log_failure(status, started, len(data), answer, body)
-        self._send(status, dict(answer.items()), body)
+        # Logging never stands between the engine and its answer.
+        try:
+            if not 200 <= status < 300:
+                self._log_failure(status, started, len(data), answer, body)
+        finally:
+            self._send(status, dict(answer.items()), body)
 
     do_GET = _handle
     do_POST = _handle
@@ -222,7 +259,10 @@ def main(argv: list[str] | None = None) -> int:
     request_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
     request_token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
     if not request_url or not request_token:
-        print("A GitHub OIDC request URL/token is unavailable.", file=sys.stderr)
+        print(
+            "GitHub gave this job no OIDC token request URL/token: the job needs `permissions: id-token: write`.",
+            file=sys.stderr,
+        )
         return 2
 
     server = RelayServer(RelayConfig(args.upstream_base_url, request_url, request_token, args.license_file))

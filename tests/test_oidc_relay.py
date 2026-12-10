@@ -12,6 +12,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -198,6 +199,102 @@ class TestOidcRelay(unittest.TestCase):
         line = self.log.getvalue()
         self.assertIn("relay: code 400, message Bad request", line)
         self.assertNotIn("secret-value", line)
+
+    def _refused(self, upstream_handler) -> HTTPError:
+        request = Request(self._relay(upstream_handler) + "/chat/completions", data=b"{}", method="POST")
+        with self.assertRaises(HTTPError) as answer:
+            urlopen(request, timeout=10)
+        answer.exception.close()
+        return answer.exception
+
+    def test_a_moderation_refusal_logs_its_message_never_the_flagged_input(self):
+        class OpenRouter(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                payload = json.dumps(
+                    {
+                        "error": {
+                            "code": 403,
+                            "message": "model requires moderation; your input was flagged for harassment",
+                            "metadata": {"reasons": ["harassment"], "flagged_input": "def customer_secret_code():"},
+                        },
+                        "user_id": "user_abc",
+                    }
+                ).encode()
+                self.send_response(403)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        self.assertEqual(self._refused(OpenRouter).code, 403)
+        line = self.log.getvalue()
+        self.assertIn(
+            'body={"code": 403, "message": "model requires moderation; your input was flagged for harassment"}', line
+        )
+        for leaked in ("customer_secret_code", "flagged_input", "metadata", "user_abc"):
+            self.assertNotIn(leaked, line)
+
+    def test_a_body_that_is_not_json_is_logged_as_a_short_excerpt(self):
+        self.assertEqual(oidc_relay._logged_body(b"<html>" + b"x" * 500), "<html>" + "x" * 194)
+        self.assertEqual(oidc_relay._logged_body(b'{"Message": "Forbidden"}'), {"Message": "Forbidden"})
+        self.assertEqual(oidc_relay._logged_body(b'["the prompt"]'), "JSON list")
+
+    def test_an_answer_cut_short_is_a_logged_502(self):
+        class CutShort(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Length", "100")
+                self.end_headers()
+                self.wfile.write(b'{"partial"')
+                self.close_connection = True
+
+            def log_message(self, *_args):
+                pass
+
+        self.assertEqual(self._refused(CutShort).code, 502)
+        line = self.log.getvalue()
+        self.assertIn("POST /chat/completions -> 502", line)
+        self.assertIn("IncompleteRead", line)
+        self.assertNotIn("Traceback", line)
+
+    def test_a_failure_to_log_never_withholds_the_answer(self):
+        class Refusing(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(429)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *_args):
+                pass
+
+        # The error still surfaces, after the answer, as socketserver's traceback; silenced here.
+        with (
+            mock.patch.object(oidc_relay, "_log", side_effect=OSError("stderr is gone")),
+            mock.patch.object(oidc_relay.RelayServer, "handle_error"),
+        ):
+            self.assertEqual(self._refused(Refusing).code, 429)
+
+    def test_concurrent_lines_stay_whole(self):
+        writes = []
+
+        class Recorder(io.StringIO):
+            def write(self, text):
+                writes.append(text)
+                return super().write(text)
+
+        with contextlib.redirect_stderr(Recorder()):
+            threads = [threading.Thread(target=oidc_relay._log, args=(f"relay: line {n}",)) for n in range(20)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertCountEqual(writes, [f"relay: line {n}\n" for n in range(20)])
 
     def test_audience_replaces_an_existing_value(self):
         self.assertEqual(
