@@ -582,6 +582,7 @@ runs:
     # fails the run, and sends only the OIDC token: this job's github_token can write to the repository.
     # in_place commits no interface, so it is read there only for the base GitHub.com publishes.
     - name: Read the interface
+      id: interface
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != '' && (steps.guard.outputs.analysis_branch != '' || github.server_url == 'https://github.com')
       continue-on-error: true
       shell: bash
@@ -614,6 +615,8 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github_token }}
         GITHUB_SERVER_URL: ${{ github.server_url }}
         REPOSITORY: ${{ github.repository }}
+        # failure when the interface step tried and got none: the baseline then keeps its last interface.
+        INTERFACE_OUTCOME: ${{ steps.interface.outcome }}
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
 
     # Named for the commit pull requests branch from, so a review that forks there

@@ -1191,23 +1191,21 @@ class InterfaceSyncTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def run_sync(self, respond):
+    def run_sync(self, respond, status: int):
+        """`status` is the exit code: 1 when it tried and got none, which tells delivery to keep the last one."""
         service = _Server(respond)
         self.addCleanup(service.close)
         self.env["CLOSED_FUNCTIONS_URL"] = service.url
         with mock.patch("builtins.print") as printed:
-            self.assertEqual(remote_features.sync(self.env), 0)
+            self.assertEqual(remote_features.sync(self.env), status)
         return service, [str(call.args[0]) for call in printed.call_args_list if "nterface" in str(call.args[0])]
 
     def written(self) -> list[bytes]:
         paths = (self.analysis.parent / "interface.json", self.staged / "interface.json")
         return [path.read_bytes() for path in paths if path.exists()]
 
-    def failed(self) -> bool:
-        return (self.analysis.parent / "interface.failed").exists()
-
     def test_the_answer_is_written_as_sent_beside_the_analysis_and_into_the_staged_base(self):
-        service, _ = self.run_sync(_interface_answer)
+        service, _ = self.run_sync(_interface_answer, 0)
         [request] = service.requests
         self.assertEqual((request["path"], request["headers"]["Authorization"]), ("/v1/interface", "Bearer oidc"))
         body = _sent(request)
@@ -1228,9 +1226,8 @@ class InterfaceSyncTests(unittest.TestCase):
         answer = _interface_answer("", request["body"])[1]
         self.assertEqual(self.written(), [answer, answer])
         self.assertFalse((self.analysis / "interface.json").exists(), "never in the state a later run seeds from")
-        self.assertFalse(self.failed())
 
-    def test_every_failure_is_one_line_and_marks_the_try_failed(self):
+    def test_every_failure_is_one_line_and_exits_1(self):
         def slow(path, body):
             time.sleep(1)
             return _interface_answer(path, body)
@@ -1248,31 +1245,29 @@ class InterfaceSyncTests(unittest.TestCase):
         }
         for case, (respond, line) in cases.items():
             with self.subTest(case), mock.patch.object(remote_features, "INTERFACE_TIMEOUT", 0.2):
-                (self.analysis.parent / "interface.failed").unlink(missing_ok=True)
-                _service, printed = self.run_sync(respond)
+                _service, printed = self.run_sync(respond, 1)
                 self.assertEqual(self.written(), [])
-                self.assertTrue(self.failed(), "the baseline keeps its last interface")
                 self.assertEqual(len(printed), 1, printed)
                 self.assertTrue(printed[0].startswith(line), printed)
 
     def test_nothing_is_sent_without_a_url_source_or_an_oidc_token(self):
-        # Turning it off is no failure, so the baseline drops its interface; a job without the token failed.
+        # Turning it off is no failure (exit 0), so the baseline drops its interface; a job without the token
+        # failed (exit 1), so the baseline keeps it.
         changes = (
-            ({"CLOSED_FUNCTIONS_URL": " "}, False),
-            ({"CLOSED_FEATURES_SOURCE": "false"}, False),
-            ({"ACTIONS_ID_TOKEN_REQUEST_URL": ""}, True),
+            ({"CLOSED_FUNCTIONS_URL": " "}, 0),
+            ({"CLOSED_FEATURES_SOURCE": "false"}, 0),
+            ({"ACTIONS_ID_TOKEN_REQUEST_URL": ""}, 1),
         )
-        for change, failed in changes:
+        for change, status in changes:
             env = {**self.env, "CLOSED_FUNCTIONS_URL": "http://127.0.0.1:9", **change}
-            (self.analysis.parent / "interface.failed").unlink(missing_ok=True)
             with (
                 self.subTest(change),
                 mock.patch.object(remote_features, "_send") as send,
                 mock.patch("builtins.print"),
             ):
-                self.assertEqual(remote_features.sync(env), 0)
+                self.assertEqual(remote_features.sync(env), status)
                 send.assert_not_called()
-                self.assertEqual((self.written(), self.failed()), ([], failed))
+                self.assertEqual(self.written(), [])
 
 
 class InterfaceReviewTests(unittest.TestCase):

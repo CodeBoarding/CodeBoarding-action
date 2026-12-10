@@ -265,11 +265,11 @@ It is skipped with one line in the log, and nothing written, without `id-token: 
 `closed_features_source: false`, when the service refuses the caller (401, 402 or 403), or when it has
 no `/v1/interface` route (404). Any other
 failure (an error answer, no answer within 3 minutes, an answer that is no interface of the commit
-asked about) is one notice; neither fails the run. A sync that tried to read it and got none keeps the
-`interface.json` already on `codeboarding/baseline`, so one outage does not drop this repository from
-other pull requests' impact checks. It names the commit it describes, so a reader can tell when it is
-older. A sync that did not try, because `closed_features_source` is `false` or `review_guide_url` is
-empty, removes it.
+asked about) is one notice; neither fails the run. A sync that tried to read it and got none (its step
+then shows as failed, and the run goes on) keeps the `interface.json` already on `codeboarding/baseline`,
+so one outage does not drop this repository from other pull requests' impact checks. It names the
+commit it describes, so a reader can tell when it is older. A sync that did not try, because
+`closed_features_source` is `false` or `review_guide_url` is empty, removes it.
 
 ### Providers
 
