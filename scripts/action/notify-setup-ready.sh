@@ -48,9 +48,9 @@ else
   headline="$greeting CodeBoarding map of $branch is ready."
   cta="**[Open it in CodeBoarding]($(link "$PR_NUMBER"))**"
 fi
-body="$(printf '%s\n\n%s\n\n%s\n\n%s' \
-  "$headline" \
-  "$cta" \
-  "This is a preview. Merge this PR to keep the map up to date and review every pull request." \
-  "$marker")"
+# The run carries on after the setup PR merges, so by now it may have been.
+footer="This is a preview. Merge this PR to keep the map up to date and review every pull request."
+merged="$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER" --jq '.merged_at // ""' 2>/dev/null || true)"
+[ -z "$merged" ] || footer="This PR is merged, so the map now stays up to date and every pull request is reviewed."
+body="$(printf '%s\n\n%s\n\n%s\n\n%s' "$headline" "$cta" "$footer" "$marker")"
 gh api -X POST "repos/$REPOSITORY/issues/$PR_NUMBER/comments" -f body="$body" >/dev/null

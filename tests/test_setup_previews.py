@@ -72,24 +72,37 @@ class ResolvePreviewTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         (self.root / "bin").mkdir()
-        (self.root / "pulls.json").write_text(json.dumps(PULLS))
         self.calls = self.root / "calls"
+        self.setup = {"state": "open", "merged_at": None}
+        # Earlier runs on the setup branch and the artifacts each uploaded, by run id.
+        self.runs: dict[str, list[dict]] = {}
+        self.runs_fail = False
         gh = self.root / "bin" / "gh"
-        # pulls/418 is the setup PR; its body carries the list. compare returns a merge base per head.
+        # Answers like the API, applying --jq with the real jq. pulls/418 is the setup PR,
+        # whose body carries the list; compare returns a merge base per head.
         gh.write_text(
             "#!/usr/bin/env python3\n"
-            "import json, sys\n"
+            "import json, subprocess, sys\n"
             f"open({str(self.calls)!r}, 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
-            f"pulls = json.load(open({str(self.root / 'pulls.json')!r}))\n"
+            f"state = json.load(open({str(self.root / 'state.json')!r}))\n"
             "path = sys.argv[2]\n"
             "if path.endswith('/pulls/418'):\n"
-            f"    print(open({str(self.root / 'body')!r}).read())\n"
+            "    answer = state['setup']\n"
             "elif '/compare/' in path:\n"
-            "    print('mb-' + path.rsplit('...', 1)[1])\n"
+            "    answer = {'merge_base_commit': {'sha': 'mb-' + path.rsplit('...', 1)[1]}}\n"
+            "elif '/actions/runs?branch=codeboarding/setup-action&' in path and not state['runs_fail']:\n"
+            "    answer = {'workflow_runs': [{'id': int(run)} for run in state['runs']]}\n"
+            "elif path.endswith('/artifacts?per_page=100'):\n"
+            "    answer = {'artifacts': state['runs'][path.split('/')[-2].split('?')[0]]}\n"
+            "elif path.rsplit('/', 1)[1] in state['pulls']:\n"
+            "    answer = state['pulls'][path.rsplit('/', 1)[1]]\n"
             "else:\n"
-            "    n = path.rsplit('/', 1)[1]\n"
-            "    if n not in pulls: sys.exit(1)\n"
-            "    print(json.dumps(pulls[n]))\n",
+            "    sys.exit(1)\n"
+            "text = json.dumps(answer)\n"
+            "if '--jq' in sys.argv:\n"
+            "    expr = sys.argv[sys.argv.index('--jq') + 1]\n"
+            "    text = subprocess.run(['jq', '-r', expr], input=text, capture_output=True, text=True).stdout\n"
+            "print(text)\n",
             encoding="utf-8",
         )
         gh.chmod(0o755)
@@ -98,10 +111,11 @@ class ResolvePreviewTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def _run(self, body: str, **extra: str) -> dict[str, str]:
-        (self.root / "body").write_text(body)
+        state = {"setup": {**self.setup, "body": body}, "pulls": PULLS, "runs": self.runs, "runs_fail": self.runs_fail}
+        (self.root / "state.json").write_text(json.dumps(state))
         output = self.root / "output"
         output.write_text("")
-        subprocess.run(
+        self.stdout = subprocess.run(
             [str(RESOLVE)],
             env={
                 "PATH": f"{self.root / 'bin'}:{os.environ['PATH']}",
@@ -116,7 +130,7 @@ class ResolvePreviewTests(unittest.TestCase):
             check=True,
             capture_output=True,
             text=True,
-        )
+        ).stdout
         return dict(line.split("=", 1) for line in output.read_text().splitlines() if line)
 
     def _entry(self, n: int) -> dict:
@@ -137,6 +151,32 @@ class ResolvePreviewTests(unittest.TestCase):
 
     def test_no_list_means_no_previews(self) -> None:
         self.assertEqual(self._run("Adds CodeBoarding."), {"count": "0", "prs": ""})
+
+    def test_a_setup_pr_merged_while_its_run_went_on_still_previews_open_pull_requests(self) -> None:
+        # Merging no longer cancels the setup PR's run, so its description is read after the merge.
+        self.setup = {"state": "closed", "merged_at": "2026-12-10T10:01:00Z"}
+        out = self._run("<!-- codeboarding:preview 412,350,409 -->")
+        self.assertEqual(out, {"count": "2", "prs": "412,409"})
+
+    def test_a_preview_an_earlier_setup_run_uploaded_at_the_same_head_is_not_built_again(self) -> None:
+        # A settings change force-pushes the setup PR; the next run must not rebuild identical previews.
+        self.runs = {
+            "900": [
+                {"name": "codeboarding-preview-900-1-pr412-h412", "expired": False},
+                {"name": "codeboarding-preview-900-1-pr409-old409", "expired": False},
+                {"name": "codeboarding-preview-900-1-pr401-h401", "expired": True},
+                {"name": "codeboarding-review-900-1", "expired": False},
+            ],
+            "901": [],
+        }
+        out = self._run("<!-- codeboarding:preview 412,409,401 -->")
+        self.assertEqual(out, {"count": "2", "prs": "409,401"}, "a moved head or an expired preview is built again")
+        self.assertIn("Not previewing #412: an earlier run of this setup PR previewed it at h412 already.", self.stdout)
+
+    def test_previews_are_built_when_earlier_runs_cannot_be_listed(self) -> None:
+        self.runs = {"900": [{"name": "codeboarding-preview-900-1-pr412-h412", "expired": False}]}
+        self.runs_fail = True
+        self.assertEqual(self._run("<!-- codeboarding:preview 412 -->"), {"count": "1", "prs": "412"})
 
     def test_other_pull_requests_read_nothing(self) -> None:
         self.assertEqual(self._run("<!-- codeboarding:preview 412 -->", HEAD_REF="feat/x"), {"count": "0", "prs": ""})

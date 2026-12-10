@@ -22,12 +22,13 @@ class SetupReadyNoticeTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def _run(self, existing: str = "", **extra: str) -> list[str]:
+    def _run(self, existing: str = "", merged_at: str = "", **extra: str) -> list[str]:
         gh = self.bin_dir / "gh"
         gh.write_text(
             "#!/usr/bin/env bash\n"
             f'printf "%s\\n----\\n" "$*" >> "{self.calls}"\n'
-            f'case "$*" in *"/comments?per_page"*) printf "%s" "{existing}" ;; esac\n',
+            f'case "$*" in *"/comments?per_page"*) printf "%s" "{existing}" ;;\n'
+            f'  *"/pulls/418 "*) printf "%s" "{merged_at}" ;; esac\n',
             encoding="utf-8",
         )
         gh.chmod(0o755)
@@ -52,6 +53,14 @@ class SetupReadyNoticeTests(unittest.TestCase):
         self.assertIn("https://app.codeboarding.org/owner/repo/pull/418?", post)
         self.assertNotIn("run=", post)
         self.assertIn(MARKER, post)
+
+    def test_a_setup_pr_merged_while_its_run_went_on_is_not_asked_to_merge(self) -> None:
+        (post,) = self._run()
+        self.assertIn("Merge this PR to keep the map up to date", post)
+        self.calls.unlink()
+        (post,) = self._run(merged_at="2026-12-10T10:01:00Z")
+        self.assertNotIn("Merge this PR", post)
+        self.assertIn("This PR is merged, so the map now stays up to date", post)
 
     def test_it_is_posted_once_per_pull_request(self) -> None:
         self.assertEqual(self._run(existing="991"), [])

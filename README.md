@@ -127,6 +127,10 @@ A pull request whose changed files are all outside what the engine analyses (doc
 
 Every review comment ends with a machine-readable HTML comment, `<!-- codeboarding: platform_url=… changed=… analysed_files_changed=… head=… -->`, for readers that should not parse the prose or the diagram. The progress comment carries the platform link from the start, so a pull request can be opened there while the run is still going.
 
+### Setup PR previews
+
+The pull request the CodeBoarding app opens to add this workflow (branch `codeboarding/setup-action`) also reviews up to three of your open pull requests, the ones its description lists, once its own map is posted. Nothing is posted on those pull requests; the app shows them. A run that is not cancelled finishes them even if the setup PR is merged or closed meanwhile. A later run of the setup PR, after a settings change for example, skips any pull request an earlier one already previewed at the same head commit.
+
 ## Authentication and providers
 
 The `llm` input is required and says where analysis credentials come from. There are
@@ -293,6 +297,18 @@ Core's log files, which name files, components, timings and errors but never pro
 credentials; the relay log; and `failure.json`. No analysis output, no source files. At most 4 MB
 compressed: the longest log loses its beginning, never its end. Runs on your own provider key
 skip it with a note. Sending never fails the run.
+
+### Usage telemetry
+
+Like the CodeBoarding engine, the action reports each run to CodeBoarding's PostHog project:
+`action_run_started` once the event is accepted, and `action_run_finished` at the end, also when
+the run fails or is cancelled. They carry the run id (`gh-<run>-<attempt>`), the repository and its
+owner, the event and its action, the mode, the pull request number, whether it is a setup PR, how
+many previews it resolved, the conclusion and the id of the step that failed, the action and engine
+versions and the duration. No secrets, titles, file names or analysis. `DO_NOT_TRACK=1` or
+`CODEBOARDING_TELEMETRY=false` in the job's `env` turns this and the engine's telemetry off. A send
+that fails is a notice and never fails the run. Runs that ignore their event (a comment that is not
+`/codeboarding`, for example) send nothing.
 
 ## Model selection
 
