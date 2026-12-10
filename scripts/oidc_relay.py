@@ -11,6 +11,14 @@ real proxy.
 
 It is intentionally not a general-purpose proxy: it only binds to 127.0.0.1,
 only uses the upstream URL supplied by the action, and never logs credentials.
+
+Each answer that is not a 2xx, and each request it could not forward (a 502),
+is logged as one line on stderr, which clear-auth.sh prints into the job log.
+Of the request it logs the method, path, size, run id and scope; of the answer
+its status, the headers in _LOGGED_RESPONSE_HEADERS and, from its body, only
+the error's message, code and type. Never request headers or bodies, and never
+an error's metadata, where OpenRouter quotes the input a moderation check
+flagged.
 """
 
 from __future__ import annotations
@@ -19,7 +27,10 @@ import argparse
 import json
 import os
 import sys
+import threading
+import time
 from dataclasses import dataclass
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Mapping
@@ -40,6 +51,35 @@ _HOP_BY_HOP = {
     "transfer-encoding",
     "upgrade",
 }
+
+# Ids to find a request in AWS and OpenRouter, AWS's error type, and what the body is.
+_LOGGED_RESPONSE_HEADERS = ("x-amzn-requestid", "x-amzn-errortype", "x-generation-id", "content-type")
+
+# Handler threads share stderr, and a text stream is not thread-safe.
+_LOG_LOCK = threading.Lock()
+
+
+def _log(line: str) -> None:
+    with _LOG_LOCK:
+        sys.stderr.write(line + "\n")
+        sys.stderr.flush()
+
+
+def _logged_body(body: bytes) -> object:
+    """The error's message, code and type from a JSON body, or the start of any other body."""
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        return body[:200].decode("utf-8", "replace")
+    if not isinstance(payload, dict):
+        return f"JSON {type(payload).__name__}"
+    # OpenRouter and the proxy answer {"error": {...}}; AWS's front door {"Message": ...}.
+    fields = payload["error"] if isinstance(payload.get("error"), dict) else payload
+    return {
+        key: value[:300] if isinstance(value, str) else value
+        for key, value in fields.items()
+        if key in ("error", "message", "Message", "code", "type") and isinstance(value, (str, int))
+    }
 
 
 @dataclass(frozen=True)
@@ -121,8 +161,24 @@ class _RelayHandler(BaseHTTPRequestHandler):
         if body:
             self.wfile.write(body)
 
+    def _log_failure(
+        self, status: int, started: float, request: bytes, answer: Mapping[str, str], body: bytes, error: str
+    ) -> None:
+        headers = {key.lower(): value for key, value in answer.items() if key.lower() in _LOGGED_RESPONSE_HEADERS}
+        line = (
+            f"relay: {self.command} {self.path} -> {status} in {int((time.monotonic() - started) * 1000)} ms"
+            f" request_bytes={len(request)}"
+            f" run_id={self.headers.get('x-codeboarding-run-id', '-')}"
+            f" scope={self.headers.get('x-codeboarding-scope', '-')}"
+            f" headers={json.dumps(headers)} body_bytes={len(body)} body={json.dumps(_logged_body(body))}"
+        )
+        _log(line + (f" error={json.dumps(error)}" if error else ""))
+
     def _handle(self) -> None:
+        started = time.monotonic()
+        data, error = b"", ""
         try:
+            data = self._request_body()
             headers = {
                 key: value
                 for key, value in self.headers.items()
@@ -131,19 +187,27 @@ class _RelayHandler(BaseHTTPRequestHandler):
             headers["Authorization"] = _authorization(self.config)
             request = Request(
                 _upstream_url(self.config.upstream_base_url, self.path),
-                data=self._request_body(),
+                data=data,
                 headers=headers,
                 method=self.command,
             )
             try:
                 with urlopen(request, timeout=310) as response:  # nosec B310 - configured proxy URL
-                    self._send(response.status, dict(response.headers.items()), response.read())
+                    status, answer, body = response.status, dict(response.headers.items()), response.read()
             except HTTPError as response:
-                self._send(response.code, dict(response.headers.items()), response.read())
-        except (RuntimeError, URLError, OSError) as exc:
+                with response:
+                    status, answer, body = response.code, dict(response.headers.items()), response.read()
+        except (RuntimeError, URLError, OSError, HTTPException) as exc:
+            # The cause says why: a refused OIDC token, a refused connection, an answer cut short.
+            error = f"{exc}; caused by: {exc.__cause__}" if exc.__cause__ else str(exc)
+            status, answer = 502, {"Content-Type": "application/json"}
             body = json.dumps({"error": {"message": "CodeBoarding OIDC relay request failed."}}).encode()
-            self._send(502, {"Content-Type": "application/json"}, body)
-            print(f"OIDC relay request failed: {exc}", file=sys.stderr)
+        # The engine gets its answer even when the log line cannot be written.
+        try:
+            if not 200 <= status < 300:
+                self._log_failure(status, started, data, answer, body, error)
+        finally:
+            self._send(status, answer, body)
 
     do_GET = _handle
     do_POST = _handle

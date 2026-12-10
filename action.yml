@@ -447,6 +447,7 @@ runs:
         java-version: '21'
 
     - name: Install CodeBoarding
+      id: install
       if: steps.guard.outputs.skip != 'true'
       shell: bash
       run: |
@@ -495,6 +496,7 @@ runs:
         exit "$status"
 
     - name: Configure analysis authentication
+      id: auth
       if: steps.guard.outputs.skip != 'true'
       shell: bash
       env:
@@ -1016,12 +1018,47 @@ runs:
         if-no-files-found: error
         retention-days: 14
 
-    # The head and preview steps remove the credentials themselves; this covers a run that
-    # failed before them, and a setup PR's run, which keeps them for its previews.
+    # The analysis steps remove the credentials themselves; this covers a run that failed or
+    # was cancelled before them, and a setup PR's run, which keeps them for its previews.
+    # Either way it prints the relay's log into the job log.
     - name: Remove analysis credentials
-      if: always() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
+      if: always() && steps.guard.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/action/clear-auth.sh"'
+
+    # One event through Core's own telemetry, with what only the action knows, for a run that
+    # fails or is cancelled after the engine is installed (before that there is no client to
+    # send it). Core cannot report a step outside it, or a run cancelled or timed out under it.
+    # DO_NOT_TRACK=1 or CODEBOARDING_TELEMETRY=false turns it off, as for Core's own events.
+    # The `if:` needs a status function: without one GitHub adds success(), false by now.
+    # In a composite action failure() is this action's result and cancelled() the job's.
+    - name: Report the failed run to CodeBoarding
+      if: (failure() || cancelled()) && steps.guard.outputs.skip != 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        CODEBOARDING_SOURCE: github_action
+        ACTION_REF: ${{ github.action_ref }}
+        JOB_STATUS: ${{ job.status }}
+        MODE: ${{ steps.guard.outputs.mode }}
+        LLM_TIER: ${{ steps.llm.outputs.tier }}
+        FAILURE_REASON: ${{ steps.depth.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
+        # The steps that can fail the run, by id. Not toJSON(steps): this step's log prints its env.
+        FAILED_STEPS: >-
+          ${{ steps.install.outcome == 'failure' && 'install' || '' }}
+          ${{ steps.depth.outcome == 'failure' && 'depth' || '' }}
+          ${{ steps.auth.outcome == 'failure' && 'auth' || '' }}
+          ${{ steps.state.outcome == 'failure' && 'state' || '' }}
+          ${{ steps.sync_analyze.outcome == 'failure' && 'sync_analyze' || '' }}
+          ${{ steps.sync_commit.outcome == 'failure' && 'sync_commit' || '' }}
+          ${{ steps.review_baseline.outcome == 'failure' && 'review_baseline' || '' }}
+          ${{ steps.review_analyze.outcome == 'failure' && 'review_analyze' || '' }}
+          ${{ steps.review_render.outcome == 'failure' && 'review_render' || '' }}
+          ${{ steps.review_artifact.outcome == 'failure' && 'review_artifact' || '' }}
+          ${{ steps.upload_review_artifact_dotcom.outcome == 'failure' && 'upload_review_artifact_dotcom' || '' }}
+          ${{ steps.review_body.outcome == 'failure' && 'review_body' || '' }}
+          ${{ steps.review_comment.outcome == 'failure' && 'review_comment' || '' }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/report_run_failure.py"
 
     # The same body, on the run page. Job summaries and logs are explicitly excluded from
     # the artifact storage allowance, and the cap is 1MiB per step against a diagram
@@ -1053,4 +1090,4 @@ runs:
 
           ${{ steps.depth.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
 
-          See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+          See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}). Run `gh-${{ github.run_id }}-${{ github.run_attempt }}`.
