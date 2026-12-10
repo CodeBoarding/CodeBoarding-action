@@ -12,7 +12,9 @@
     "zone.js": "^0.14.0",
     "acme-helpers": "^1.0.0",
     "acme-star": "*",
-    "acme-latest": "latest"
+    "acme-latest": "latest",
+    "acme-partial-minor": "1.2",
+    "acme-partial-eq": "=2"
   },
   "devDependencies": {
     "vitest": "^1.6.0"

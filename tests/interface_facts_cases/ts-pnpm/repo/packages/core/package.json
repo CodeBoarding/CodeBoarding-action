@@ -10,6 +10,7 @@
     }
   },
   "dependencies": {
-    "lodash-es": "^4.17.0"
+    "lodash-es": "^4.17.0",
+    "acme-partial-x": "1.x"
   }
 }

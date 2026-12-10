@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <!-- An outside parent with the same artifactId: ../pom.xml is io.acme:orders-parent, other coordinates, so nothing is inherited from it. -->
+  <parent>
+    <groupId>com.example.platform</groupId>
+    <artifactId>orders-parent</artifactId>
+    <version>1.0.0</version>
+  </parent>
+  <groupId>io.acme</groupId>
+  <artifactId>orders-plugin</artifactId>
+  <version>0.1.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-simple</artifactId>
+      <version>${slf4j.version}</version>
+    </dependency>
+  </dependencies>
+</project>

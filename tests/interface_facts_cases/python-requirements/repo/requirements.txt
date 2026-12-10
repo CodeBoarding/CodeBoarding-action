@@ -14,3 +14,8 @@ cryptography==42.0.5 \
     --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ../acme-shared
 -e git+https://github.com/acme/acme-notify.git@v1.1.0
+acme-tarball @ https://files.example.com/acme-tarball-1.0.tar.gz
+https://files.example.com/acme-zip.zip#egg=acme-zip
+https://files.example.com/anonymous-1.0.tar.gz
+acme-dotgit @ https://git.example.com/acme/acme-dotgit.git@v2.0.0
+git@github.com:acme/acme-ssh.git#egg=acme-ssh
