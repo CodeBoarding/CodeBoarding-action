@@ -206,6 +206,11 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             out_dir.mkdir()
             stale_artifact = out_dir / "fingerprint.json"
             stale_artifact.write_text("stale", encoding="utf-8")
+            (out_dir / "cache").mkdir()
+            # The log of the incremental attempt this full run replaces.
+            incremental_log = out_dir / "logs" / "20261210_120000.log"
+            incremental_log.parent.mkdir()
+            incremental_log.write_text("requires full analysis", encoding="utf-8")
 
             def fake_run(_args, output_dir):
                 self.assertIn("--depth-cap", _args)
@@ -229,6 +234,8 @@ class AnalyzeRepositoryTests(unittest.TestCase):
 
             self.assertIn(f"analysis_path={out_dir / 'analysis.json'}", stdout.getvalue())
             self.assertFalse(stale_artifact.exists())
+            self.assertFalse((out_dir / "cache").exists())
+            self.assertEqual(incremental_log.read_text(encoding="utf-8"), "requires full analysis")
 
     def test_old_depth_input_is_rejected(self) -> None:
         with patch("sys.stderr", io.StringIO()), patch.object(ar, "_run_command") as command:

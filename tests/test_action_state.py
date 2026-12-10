@@ -326,6 +326,9 @@ class ReviewChainTests(unittest.TestCase):
         for kind in ("base", "warmstart"):
             analysis = json.loads((self.stage_dir / kind / "analysis.json").read_text())
             self.assertEqual(analysis["metadata"]["depth_cap"], 4)
+        # The diagnostics collect Core's logs from these, never from the checkouts.
+        states = (self.runner_temp / "codeboarding-states").read_text().split()
+        self.assertEqual({Path(state).name for state in states}, {"base-state", "head-state"})
 
     def test_compatible_committed_baseline_runs_incrementally(self) -> None:
         sha = self._commit_base(cap=4)

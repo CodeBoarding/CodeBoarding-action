@@ -63,6 +63,21 @@ class CollectDiagnosticsTests(unittest.TestCase):
         self._write("codeboarding-review/head-state/logs/20261210.log", "engine log line\n")
         self._write("codeboarding-review/head-state/analysis.json", "{}")
         self._write("codeboarding-sync/analysis/logs/20261210.log.1", "rotated\n")
+        # The customer's own checkouts, beside the state directories, can hold logs/ too.
+        self._write("codeboarding-review/base/src/logs/settings.py", "customer code\n")
+        self._write("codeboarding-preview/tree-1/app/logs/handler.py", "customer code\n")
+        self._write(
+            "codeboarding-states",
+            "".join(
+                f"{self.runner_temp / state}\n"
+                for state in (
+                    "codeboarding-review/base-state",
+                    "codeboarding-review/head-state",
+                    "codeboarding-sync/analysis",
+                    "codeboarding-review/head-state",
+                )
+            ),
+        )
         steps = {
             "review_analyze": {"outcome": "failure", "outputs": {"failure_reason": "x"}},
             "llm": {"outcome": "success"},
@@ -74,6 +89,7 @@ class CollectDiagnosticsTests(unittest.TestCase):
             MODE="review",
             FAILURE_REASON="Core failed.",
             LLM_TIER="hosted",
+            JOB_STATUS="success",
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -90,7 +106,10 @@ class CollectDiagnosticsTests(unittest.TestCase):
         )
         failure = json.loads((bundle / "failure.json").read_text(encoding="utf-8"))
         self.assertEqual(failure["run_id"], "gh-42-2")
+        # A failure inside this composite action is not the job's status yet.
+        self.assertEqual(failure["status"], "failure")
         self.assertEqual(failure["failed_steps"], ["review_analyze"])
+        self.assertEqual(failure["cancelled_steps"], [])
         self.assertEqual(failure["failure_reason"], "Core failed.")
         self.assertEqual(failure["llm_tier"], "hosted")
         self.assertTrue(failure["action_version"])
@@ -108,6 +127,16 @@ class CollectDiagnosticsTests(unittest.TestCase):
         self.assertNotIn("relay log", result.stdout)
         self.assertTrue((self.runner_temp / "codeboarding-diagnostics" / "failure.json").is_file())
 
+    def test_a_cancelled_run_says_so(self) -> None:
+        # timeout-minutes cancels the job; the step running then ends cancelled.
+        steps = {"review_analyze": {"outcome": "cancelled"}, "llm": {"outcome": "success"}}
+        result = self._run("collect-diagnostics.sh", STEPS=json.dumps(steps), JOB_STATUS="cancelled")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        failure = json.loads((self.runner_temp / "codeboarding-diagnostics" / "failure.json").read_text())
+        self.assertEqual(failure["status"], "cancelled")
+        self.assertEqual(failure["failed_steps"], [])
+        self.assertEqual(failure["cancelled_steps"], ["review_analyze"])
+
 
 class DiagnosticsWiringTests(unittest.TestCase):
     def test_diagnostics_are_collected_after_the_relay_stops_in_both_modes(self) -> None:
@@ -115,11 +144,27 @@ class DiagnosticsWiringTests(unittest.TestCase):
         names = list(steps)
         self.assertNotIn("mode ==", steps["Remove analysis credentials"].split("\n")[1])
         self.assertLess(names.index("Remove analysis credentials"), names.index("Collect diagnostics"))
-        self.assertIn("failure()", steps["Collect diagnostics"])
         self.assertLess(names.index("Collect diagnostics"), names.index("Upload diagnostics"))
         upload = steps["Upload diagnostics"]
         self.assertIn("continue-on-error: true", upload)
         self.assertIn("path: ${{ steps.diagnostics.outputs.dir }}", upload)
+
+    def test_the_diagnostics_chain_runs_on_failure_and_on_cancellation(self) -> None:
+        # Diagnostics exist only once a step has failed or the job was cancelled (timeout-minutes).
+        # An `if:` without a status function gets an implicit success(), false by then, and a
+        # failure()-only one skips a timed-out run.
+        steps = _steps()
+        names = list(steps)
+        chain = [
+            name
+            for name in names[names.index("Collect diagnostics") :]
+            if name == "Collect diagnostics" or re.search(r"\n      if: .*steps\.\w*diagnostics\.", steps[name])
+        ]
+        self.assertIn("Upload diagnostics", chain)
+        self.assertIn("Point the job summary at the diagnostics", chain)
+        for name in chain:
+            with self.subTest(step=name):
+                self.assertIn("\n      if: (failure() || cancelled()) && ", steps[name])
 
     def test_the_failure_comment_names_the_run_and_the_artifact(self) -> None:
         comment = _steps()["Post review failure"]

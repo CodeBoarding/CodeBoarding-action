@@ -278,11 +278,12 @@ When your CodeBoarding quota is exhausted, the failure reason links to
 weekly reset. If CodeBoarding's hosted provider runs out of quota, the failure reason identifies
 a CodeBoarding service issue. Own-provider quota failures retain their provider billing guidance.
 
-When a run fails for any other reason, the job log shows the hosted-credential relay's log (one
-line per request the proxy refused, with its request ids; never credentials or request bodies),
+When a run fails for any other reason, or is cancelled (`timeout-minutes` included), the job log
+shows the hosted-credential relay's log (one line per request the proxy refused, with its request
+ids and the error's message and code; never credentials, request bodies or the rest of an answer),
 and the run gets a `codeboarding-diagnostics-<run>-<attempt>-<job>` artifact, kept 14 days: Core's log
-files, that relay log and a `failure.json` naming the failed steps and versions. No analysis
-output is in it. The failure comment and job summary give the run id (`gh-<run>-<attempt>`).
+files (an incremental attempt's too, when Core fell back to a full analysis), that relay log and a
+`failure.json` naming the failed or cancelled steps and versions. No analysis output is in it. The failure comment and job summary give the run id (`gh-<run>-<attempt>`).
 To have us look into a failure, download the artifact and send it to contact@codeboarding.org.
 On GitHub Enterprise Server the artifact is not uploaded.
 

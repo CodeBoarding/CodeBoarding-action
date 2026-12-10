@@ -29,6 +29,9 @@ run_core() {
 }
 
 mkdir -p "$state"
+# collect-diagnostics.sh takes Core's logs from exactly these directories, never by a path
+# search: the customer's checkouts sit beside them and may hold logs/ directories of their own.
+[ -z "${RUNNER_TEMP:-}" ] || echo "$state" >> "$RUNNER_TEMP/codeboarding-states"
 if compatible_state "$state"; then
   run_core incremental
   if [ "$ANALYSIS_MODE" != incremental ] || { [ "$REQUIRES_FULL" != true ] && [ ! -f "$ANALYSIS_PATH" ]; }; then

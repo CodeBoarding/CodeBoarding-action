@@ -1041,10 +1041,14 @@ runs:
 
     # A failed run explains itself: the relay's log goes into the job log, and Core's logs,
     # the relay's log and a summary go into an artifact the customer can hand to CodeBoarding,
-    # who cannot read the logs of a private repository's run.
+    # who cannot read the logs of a private repository's run. Every step from here on runs
+    # after a failure or a cancellation (timeout-minutes cancels the job), so each `if:` names
+    # both: without a status function GitHub adds an implicit success(), which is false by
+    # now, and the step is skipped. In a composite action failure() is this action's own
+    # result and cancelled() the job's; "Remove analysis credentials" above runs either way.
     - name: Collect diagnostics
       id: diagnostics
-      if: failure() && steps.guard.outputs.skip != 'true'
+      if: (failure() || cancelled()) && steps.guard.outputs.skip != 'true'
       continue-on-error: true
       shell: bash
       env:
@@ -1052,13 +1056,14 @@ runs:
         ACTION_REF: ${{ github.action_ref }}
         MODE: ${{ steps.guard.outputs.mode }}
         LLM_TIER: ${{ steps.llm.outputs.tier }}
+        JOB_STATUS: ${{ job.status }}
         STEPS: ${{ toJSON(steps) }}
         FAILURE_REASON: ${{ steps.guard.outputs.failure_reason || steps.analysis_check.outputs.failure_reason || steps.depth.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
       run: '"$GITHUB_ACTION_PATH/scripts/action/collect-diagnostics.sh"'
 
     - name: Upload diagnostics
       id: upload_diagnostics
-      if: steps.diagnostics.outputs.dir != '' && github.server_url == 'https://github.com'
+      if: (failure() || cancelled()) && steps.diagnostics.outputs.dir != '' && github.server_url == 'https://github.com'
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
@@ -1068,15 +1073,16 @@ runs:
         retention-days: 14
 
     - name: Point the job summary at the diagnostics
-      if: steps.upload_diagnostics.outcome == 'success'
+      if: (failure() || cancelled()) && steps.upload_diagnostics.outcome == 'success'
       continue-on-error: true
       shell: bash
       env:
         RUN_ID: ${{ steps.diagnostics.outputs.run_id }}
+        ENDED: ${{ job.status == 'cancelled' && 'was cancelled' || 'failed' }}
         NAME: ${{ steps.diagnostics.outputs.name }}
       run: |
         {
-          echo "### CodeBoarding run \`$RUN_ID\` failed"
+          echo "### CodeBoarding run \`$RUN_ID\` $ENDED"
           echo
           echo "Its logs are attached to this run as the \`$NAME\` artifact. To have CodeBoarding look into it, download it from this page and send it to contact@codeboarding.org with the run id."
         } >> "$GITHUB_STEP_SUMMARY"

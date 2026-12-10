@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Gathers what CodeBoarding needs to explain a failed run into one directory for the
+# Gathers what CodeBoarding needs to explain a failed or cancelled run into one directory for the
 # diagnostics artifact: Core's log files, the credential relay's log and failure.json.
 # Logs only: no analysis output (it can be large and is the customer's), and nothing
 # from the credentials directory, which clear-auth.sh has removed by now anyway.
@@ -24,15 +24,21 @@ if [ -f "$dir/relay.log" ]; then
   echo "::endgroup::"
 fi
 
-# Core writes <output-dir>/logs/<timestamp>.log; analyze.sh's output directories live under these.
-(cd "$RUNNER_TEMP" && find codeboarding-review codeboarding-sync codeboarding-preview -type f -path '*/logs/*' 2>/dev/null || true) |
-  while IFS= read -r log; do
-    mkdir -p "$dir/engine-logs/$(dirname "$log")"
-    cp "$RUNNER_TEMP/$log" "$dir/engine-logs/$log"
+# Core writes <output-dir>/logs/<timestamp>.log, and analyze.sh records each output directory
+# it gives Core. Only those logs/ directories: a search under RUNNER_TEMP would also reach the
+# customer's checkouts (codeboarding-review/base, codeboarding-preview/tree-<n>).
+states="$RUNNER_TEMP/codeboarding-states"
+[ ! -f "$states" ] || sort -u "$states" | while IFS= read -r state; do
+  [ -d "$state/logs" ] || continue
+  find "$state/logs" -type f | while IFS= read -r log; do
+    relative="${log#"$RUNNER_TEMP"/}"
+    mkdir -p "$dir/engine-logs/$(dirname "$relative")"
+    cp "$log" "$dir/engine-logs/$relative"
   done
+done
 
 python3 -c 'import importlib.metadata, json, os, sys
-# STEPS is the whole steps context; only which steps failed leaves this process.
+# STEPS is the whole steps context; only which steps failed or were cancelled leaves this process.
 steps = json.loads(os.environ.get("STEPS") or "{}")
 try:
     engine = importlib.metadata.version("codeboarding")
@@ -44,12 +50,14 @@ except (OSError, ValueError, KeyError):
     action = ""
 json.dump({
     "run_id": sys.argv[2],
-    "status": "failure",
+    # The action runs this after a failure or a cancellation, timeout-minutes included.
+    "status": "cancelled" if os.environ.get("JOB_STATUS") == "cancelled" else "failure",
     "repository": os.environ.get("GITHUB_REPOSITORY", ""),
     "event": os.environ.get("GITHUB_EVENT_NAME", ""),
     "mode": os.environ.get("MODE", ""),
     "llm_tier": os.environ.get("LLM_TIER", ""),
     "failed_steps": sorted(name for name, step in steps.items() if step.get("outcome") == "failure"),
+    "cancelled_steps": sorted(name for name, step in steps.items() if step.get("outcome") == "cancelled"),
     "failure_reason": os.environ.get("FAILURE_REASON", ""),
     "action_ref": os.environ.get("ACTION_REF", ""),
     "action_version": action,

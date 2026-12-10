@@ -151,8 +151,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.depth_cap:
         raise SystemExit("--depth-cap is required for mode=full")
-    shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True)
+    # A fresh directory, except for Core's logs/: when an incremental attempt fell back to
+    # this full run, its log is the one that says why, and a failed run's diagnostics take it.
+    for entry in output_dir.iterdir():
+        if entry.name == "logs":
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
     command = [
         PROG,
         "full",
