@@ -17,8 +17,8 @@ list between two commits that never touched it.
 
 - Only what `git ls-files` lists is read. A file that is not UTF-8, a symlink or under a symlinked folder
   is skipped as if absent, and so is everything under a vendored or build output folder (VENDORED).
-- Manifests are found by name (MANIFESTS). A lockfile under a test, fixture or example folder belongs to
-  no product and is not sent at all; a manifest over MAX_MANIFEST_BYTES is listed in `left_out`.
+- Manifests are found by name (MANIFESTS). A lockfile that is a test path (TESTS) or in an example folder
+  belongs to no product and is not sent at all; a manifest over MAX_MANIFEST_BYTES is listed in `left_out`.
 - Statements are read from code (CODE): Python's with its own parser, and the others with a scanner that
   knows each language's comments and strings, so nothing inside either is ever a statement. A statement's
   line is that of its first character and its text runs to its last, exactly as in the file.
@@ -63,18 +63,22 @@ MANIFESTS = re.compile(
     r"|azure-pipelines[^/]*\.ya?ml|Jenkinsfile)$"
     r"|^\.github/workflows/[^/]+\.ya?ml$|^\.circleci/config\.yml$"
 )
-# A lockfile in a test, fixture or example folder pins what a test or a sample installs, not a product.
+# A lockfile that is a test path or in an example folder pins what a test or a sample installs, not a product.
 LOCKFILES = re.compile(
     r"(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|uv\.lock|poetry\.lock|packages\.lock\.json)$"
 )
-EXAMPLES = re.compile(r"(^|/)(test|tests|__tests__|fixtures|fixture|__fixtures__|example|examples)/")
+EXAMPLES = re.compile(r"(^|/)examples?/")
 CODE = (".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".java", ".kt", ".cs")
 # Minified code and declaration files repeat the code they come from.
 NOT_CODE = (".min.js", ".d.ts", ".d.mts", ".d.cts")
-# Tests provide and require nothing for other repositories, so facts that do not fit lose theirs first.
+# A test path, the one rule every stage asks: a test, fixture or benchmark folder (a .NET Foo.Tests/ project
+# too), or a test's file name in any language (conftest.py, test_*, *.test.*, *_test.go, FooTest.kt). Tests
+# provide and require nothing for other repositories, so facts that do not fit lose theirs first.
 TESTS = re.compile(
-    r"(^|/)(test|tests|__tests__|spec|specs|testing|fixtures|fixture|__fixtures__|__mocks__)/"
-    r"|(^|/)(test_[^/]*|[^/]*_test\.py|[^/]*\.(test|spec)\.[^/]*|[^/]*Tests?\.(cs|java|kt))$"
+    r"(^|/)(test|tests|__tests__|spec|specs|fixture|fixtures|__fixtures__|__mocks__|e2e|bench|androidTest"
+    r"|[^/]*\.Tests?)/"
+    r"|(^|/)(conftest\.py|test_[^/]*|[^/]*\.(test|spec)\.[^/]*|[^/]*_test\.(py|go|dart|cc|cpp|cxx)"
+    r"|[^/]*_unittest\.(cc|cpp|cxx)|[^/]*[^\W_]Tests?\.(java|kt|cs|php))$"
 )
 
 
@@ -98,7 +102,9 @@ def collect(checkout: Path, budget: int = MAX_COMPRESSED_BYTES) -> dict:
                 break
         if path.is_symlink() or not path.is_file():  # a symlink, under one, or deleted from the worktree
             continue
-        manifest = bool(MANIFESTS.search(name)) and not (LOCKFILES.search(name) and EXAMPLES.search(name))
+        manifest = bool(MANIFESTS.search(name)) and not (
+            LOCKFILES.search(name) and (TESTS.search(name) or EXAMPLES.search(name))
+        )
         code = name.endswith(CODE) and not name.endswith(NOT_CODE)
         text = _utf8(path, keep=manifest or code)
         if text is None:

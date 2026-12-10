@@ -63,6 +63,7 @@ class CollectTests(unittest.TestCase):
         others = ["README.md", "src/data.json", "deploy.cfg", "src/types.d.ts", "web/app.min.js", "docs/x.py"]
         # A lockfile pinning a test's or an example's dependencies is no product's: it is a path and nothing else.
         others += ["tests/fixtures/app/package-lock.json", "examples/demo/uv.lock", "examples/demo/pyproject.toml"]
+        others += ["src/Orders.Tests/packages.lock.json", "web/e2e/yarn.lock", "pkg/bench/poetry.lock"]
         vendored = ["node_modules/n/index.js", "vendor/v.py", ".venv/x.py", "dist/index.js", "a/build/lib/a.py"]
         vendored += ["third_party/t/package.json", "pkg/site-packages/s.py", "bower_components/b.js", "venv/v.py"]
         files = {name: "{}" for name in manifests + others + vendored}
@@ -86,6 +87,22 @@ class CollectTests(unittest.TestCase):
             (facts["paths"], facts["left_out"]), (["package-lock.json", "package.json"], ["package-lock.json"])
         )
         self.assertEqual(facts["manifests"], {"package.json": "{}"})
+
+    def test_manifest_and_statement_text_keep_their_line_ends_and_byte_order_mark(self):
+        root = _checkout(
+            {
+                "package.json": b'\xef\xbb\xbf{\r\n  "name": "a"\r\n}\r\n',
+                "a.ts": b'\xef\xbb\xbfimport {\r\n  x,\r\n} from "y";\r\n',
+                "b.py": b"from y import (\r\n    x,\r\n)\r\n",
+            },
+            self.root,
+        )
+        facts = interface_facts.collect(root)
+        self.assertEqual(facts["manifests"], {"package.json": '\ufeff{\r\n  "name": "a"\r\n}\r\n'})
+        self.assertEqual(
+            facts["statements"],
+            {"a.ts": [[1, 'import {\r\n  x,\r\n} from "y";']], "b.py": [[1, "from y import (\r\n    x,\r\n)"]]},
+        )
 
     def test_the_same_checkout_gives_the_same_bytes_and_no_statement_no_key(self):
         root = _checkout({"b.ts": "import x from 'y'\n", "a.py": "x = 1\n", "c.min.js": "require('z')"}, self.root)
@@ -210,6 +227,62 @@ class StatementTests(unittest.TestCase):
                 [7, "namespace Inner;"],
             ],
         )
+
+
+class TestPathTests(unittest.TestCase):
+    def test_one_rule_for_folders_and_file_names_case_sensitively(self):
+        tests = [
+            "test/a.py",
+            "a/tests/b.ts",
+            "src/__tests__/x.js",
+            "spec/a_spec.rb",
+            "specs/a.ts",
+            "a/fixture/b.json",
+            "fixtures/x.cs",
+            "src/__fixtures__/a.ts",
+            "__mocks__/fs.js",
+            "e2e/login.ts",
+            "bench/b.go",
+            "app/src/androidTest/java/A.kt",
+            "src/Orders.Tests/Fixtures.cs",
+            "src/Orders.Test/A.cs",
+            "conftest.py",
+            "a/test_util.go",
+            "src/a.test.tsx",
+            "src/a.spec.js",
+            "pkg/a_test.py",
+            "pkg/a_test.go",
+            "lib/w_test.dart",
+            "n/t_test.cc",
+            "n/t_test.cpp",
+            "n/t_test.cxx",
+            "n/t_unittest.cc",
+            "n/t_unittest.cpp",
+            "n/t_unittest.cxx",
+            "src/OrderTest.java",
+            "src/OrderTests.kt",
+            "src/Order2Test.cs",
+            "src/AuthTest.php",
+        ]
+        code = [
+            "src/testing/helpers.py",
+            "src/Test.java",
+            "src/Tests.cs",
+            "src/Contest/Entry.cs",
+            "src/Contest.java",
+            "src/Auth.IntegrationTests/Fixtures.cs",
+            "Tests/a.py",
+            "TEST/a.py",
+            "src/attest.py",
+            "src/a.test",
+            "src/OrderTest.py",
+            "src/order_test.rb",
+            "src/_Test.java",
+            "a/testdata/x.json",
+            "examples/a.py",
+        ]
+        self.assertEqual([p for p in tests if not interface_facts.TESTS.search(p)], [])
+        self.assertEqual([p for p in code if interface_facts.TESTS.search(p)], [])
 
 
 class FitTests(unittest.TestCase):

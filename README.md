@@ -235,8 +235,8 @@ uv, poetry, Maven, Gradle with its properties and version catalogs, .NET project
 workflows, Dockerfiles, CI files and shell scripts; and the import, package and namespace statements of
 `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`, `.kt` and `.cs` files, each
 with its line, read past comments and strings (minified JS and TypeScript declarations are not read).
-Vendored directories, `dist/` and `build/` output are left out, and so are lockfiles under test, fixture
-and example folders. A repository of 10,000 to 17,000 files measured 0.6 to 0.8 MB compressed. When the
+Vendored directories, `dist/` and `build/` output are left out, and so are lockfiles of tests (in a test,
+fixture or benchmark folder, or a .NET `*.Tests` project) and examples. A repository of 10,000 to 17,000 files measured 0.6 to 0.8 MB compressed. When the
 facts do not fit in the 4.3 MB compressed request, statements are dropped one file at a time (tests first,
 then other code, then manifests, each from the end of path order); the request lists every path dropped,
 so the service can tell a cut interface from a whole one, and the log names how many and which. The
