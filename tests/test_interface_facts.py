@@ -2,6 +2,7 @@
 the fit to the compressed limit and the same bytes for the same checkout."""
 
 import json
+import os
 import random
 import subprocess
 import sys
@@ -15,14 +16,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import interface_facts  # noqa: E402
 
 
+# The fixture's git reads no configuration of the machine it runs on (a global excludes file, autocrlf).
+_GIT_ENV = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
 def _checkout(files: dict, root: Path) -> Path:
-    """A git checkout at `root` whose index holds `files` (text, or bytes as they are)."""
-    subprocess.run(["git", "init", "-q", str(root)], check=True)
+    """A git checkout at `root` whose index holds `files` (text, or bytes as they are) and whatever else is
+    already at `root` and not ignored."""
+    subprocess.run(["git", "init", "-q", str(root)], check=True, env=_GIT_ENV)
     for name, content in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content if isinstance(content, bytes) else content.encode())
-    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True, env=_GIT_ENV)
     return root
 
 
@@ -72,7 +78,7 @@ class CollectTests(unittest.TestCase):
         root = _checkout(files, self.root)
         (root / "link.py").symlink_to(root / "README.md")
         (root / "linked").symlink_to(root / "src", target_is_directory=True)
-        subprocess.run(["git", "-C", str(root), "add", "link.py", "linked"], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "link.py", "linked"], check=True, env=_GIT_ENV)
         (root / "untracked.py").write_text("import x\n")
         facts = interface_facts.collect(root)
         self.assertEqual(facts["paths"], sorted(manifests + others + ["tests/test_a.py"]))
