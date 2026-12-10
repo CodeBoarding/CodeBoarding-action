@@ -10,3 +10,7 @@ numpy
 -e git+https://github.com/acme/tools.git@v0.3.0#egg=acme-tools
 Jinja2~=3.1  # templating
 acme-sha @ git+https://github.com/acme/sha.git@4f1c2d3
+cryptography==42.0.5 \
+    --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+../acme-shared
+-e git+https://github.com/acme/acme-notify.git@v1.1.0

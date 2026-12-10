@@ -9,8 +9,15 @@
   <artifactId>orders-client</artifactId>
   <properties>
     <jackson.version>2.17.1</jackson.version>
+    <cyc.a>${cyc.b}</cyc.a>
+    <cyc.b>${cyc.a}</cyc.b>
   </properties>
   <dependencies>
+    <dependency>
+      <groupId>io.acme</groupId>
+      <artifactId>orders-cycle</artifactId>
+      <version>${cyc.a}</version>
+    </dependency>
     <dependency>
       <groupId>io.acme</groupId>
       <artifactId>orders-tools</artifactId>

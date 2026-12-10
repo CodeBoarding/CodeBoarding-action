@@ -3,12 +3,9 @@
  "manifests": {
   "Directory.Build.props": "﻿<Project>\n  <PropertyGroup>\n    <Authors>Acme</Authors>\n    <Nullable>enable</Nullable>\n  </PropertyGroup>\n</Project>\n",
   "Directory.Packages.props": "<Project>\n  <PropertyGroup>\n    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>\n  </PropertyGroup>\n  <ItemGroup>\n    <PackageVersion Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />\n    <PackageVersion Include=\"Serilog\" Version=\"[3.1,4.0)\" />\n    <PackageVersion Include=\"Acme.Orders.Client\" Version=\"1.4.0\" />\n    <PackageVersion Include=\"Polly\" Version=\"8.*\" />\n    <PackageVersion Include=\"Acme.Tax\" Version=\"$(AcmeTaxVersion)\" />\n    <PackageVersion Include=\"xunit\" Version=\"2.8.0\" />\n  </ItemGroup>\n</Project>\n",
-  "azure-pipelines.yml": "steps:\n  - script: dotnet tool install --global dotnet-ef --version 8.0.4\n  - script: dotnet add package Polly -v 8.4.0\n  - script: dotnet build\n",
-  "src/Acme.Billing.IntegrationTests/Acme.Billing.IntegrationTests.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n    <PackageId>Acme.Billing.IntegrationTests</PackageId>\n  </PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"Testcontainers\" Version=\"3.9.0\" />\n  </ItemGroup>\n</Project>\n",
   "src/Acme.Billing.Worker/Acme.Billing.Worker.csproj": "<Project Sdk=\"Microsoft.NET.Sdk.Worker\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n    <IsPackable>false</IsPackable>\n  </PropertyGroup>\n  <ItemGroup>\n    <ProjectReference Include=\"../Acme.Billing/Acme.Billing.csproj\" />\n    <PackageReference Include=\"Serilog\" />\n  </ItemGroup>\n</Project>\n",
   "src/Acme.Billing/Acme.Billing.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n    <PackageId>Acme.Billing</PackageId>\n    <Version>3.2.0</Version>\n    <IsPackable>true</IsPackable>\n  </PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"Newtonsoft.Json\" />\n    <PackageReference Include=\"Serilog\" />\n    <PackageReference Include=\"Acme.Orders.Client\" />\n    <PackageReference Include=\"Polly\" />\n    <PackageReference Include=\"Acme.Tax\" />\n  </ItemGroup>\n</Project>\n",
-  "src/Acme.Billing/packages.lock.json": "{\n  \"version\": 2,\n  \"dependencies\": {\n    \"net8.0\": {\n      \"Acme.Orders.Client\": { \"type\": \"Direct\", \"requested\": \"[1.4.0, )\", \"resolved\": \"1.4.0\" },\n      \"Newtonsoft.Json\": { \"type\": \"Direct\", \"requested\": \"[13.0.3, )\", \"resolved\": \"13.0.3\" },\n      \"Polly\": { \"type\": \"Direct\", \"requested\": \"[8.*, )\", \"resolved\": \"8.4.0\" },\n      \"Serilog\": { \"type\": \"Direct\", \"requested\": \"[3.1, 4.0)\", \"resolved\": \"3.1.1\" }\n    }\n  }\n}\n",
-  "tests/Acme.Billing.Tests/Acme.Billing.Tests.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <TargetFramework>net8.0</TargetFramework>\n    <IsTestProject>true</IsTestProject>\n  </PropertyGroup>\n  <ItemGroup>\n    <PackageReference Include=\"xunit\" />\n  </ItemGroup>\n</Project>\n"
+  "src/Acme.Billing/packages.lock.json": "{\n  \"version\": 2,\n  \"dependencies\": {\n    \"net8.0\": {\n      \"Acme.Orders.Client\": { \"type\": \"Direct\", \"requested\": \"[1.4.0, )\", \"resolved\": \"1.4.0\" },\n      \"Newtonsoft.Json\": { \"type\": \"Direct\", \"requested\": \"[13.0.3, )\", \"resolved\": \"13.0.3\" },\n      \"Polly\": { \"type\": \"Direct\", \"requested\": \"[8.*, )\", \"resolved\": \"8.4.0\" },\n      \"Serilog\": { \"type\": \"Direct\", \"requested\": \"[3.1, 4.0)\", \"resolved\": \"3.1.1\" }\n    }\n  }\n}\n"
  },
  "paths": [
   ".gitignore",
@@ -30,14 +27,18 @@
   "tests/fixture/packages.lock.json"
  ],
  "statements": {
-  "src/Acme.Billing.IntegrationTests/BillingFlow.cs": [
+  "azure-pipelines.yml": [
    [
-    1,
-    "using DotNet.Testcontainers.Builders;"
+    2,
+    "  - script: dotnet tool install --global dotnet-ef --version 8.0.4"
    ],
    [
     3,
-    "namespace Acme.Billing.IntegrationTests;"
+    "  - script: dotnet add package Polly -v 8.4.0"
+   ],
+   [
+    4,
+    "  - script: dotnet build"
    ]
   ],
   "src/Acme.Billing.Worker/Worker.cs": [
@@ -106,28 +107,6 @@
    [
     3,
     "using Acme.Tax.Rates;"
-   ]
-  ],
-  "tests/Acme.Billing.Tests/InvoiceTests.cs": [
-   [
-    1,
-    "using Xunit;"
-   ],
-   [
-    2,
-    "using Acme.Billing;"
-   ],
-   [
-    3,
-    "using static Acme.Orders.Client.OrderMath;"
-   ],
-   [
-    4,
-    "using Client = Acme.Orders.Client.OrderClient;"
-   ],
-   [
-    6,
-    "namespace Acme.Billing.Tests;"
    ]
   ]
  },

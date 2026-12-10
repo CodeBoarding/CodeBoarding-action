@@ -1,9 +1,7 @@
 {
  "left_out": [],
  "manifests": {
-  ".circleci/config.yml": "version: 2.1\njobs:\n  build:\n    docker:\n      - image: cimg/openjdk:21.0\n    steps:\n      - checkout\n      - run: mvn -B verify\n",
-  "Jenkinsfile": "pipeline { agent any; stages { stage('b') { steps { sh 'mvn -B package' } } } }\n",
-  "orders-client/pom.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <parent>\n    <groupId>io.acme</groupId>\n    <artifactId>orders-parent</artifactId>\n    <version>1.4.0</version>\n  </parent>\n  <artifactId>orders-client</artifactId>\n  <properties>\n    <jackson.version>2.17.1</jackson.version>\n  </properties>\n  <dependencies>\n    <dependency>\n      <groupId>io.acme</groupId>\n      <artifactId>orders-tools</artifactId>\n      <version>1.5.0-SNAPSHOT</version>\n    </dependency>\n    <dependency>\n      <groupId>com.fasterxml.jackson.core</groupId>\n      <artifactId>jackson-databind</artifactId>\n      <version>${jackson.version}</version>\n    </dependency>\n  </dependencies>\n</project>\n",
+  "orders-client/pom.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <parent>\n    <groupId>io.acme</groupId>\n    <artifactId>orders-parent</artifactId>\n    <version>1.4.0</version>\n  </parent>\n  <artifactId>orders-client</artifactId>\n  <properties>\n    <jackson.version>2.17.1</jackson.version>\n    <cyc.a>${cyc.b}</cyc.a>\n    <cyc.b>${cyc.a}</cyc.b>\n  </properties>\n  <dependencies>\n    <dependency>\n      <groupId>io.acme</groupId>\n      <artifactId>orders-cycle</artifactId>\n      <version>${cyc.a}</version>\n    </dependency>\n    <dependency>\n      <groupId>io.acme</groupId>\n      <artifactId>orders-tools</artifactId>\n      <version>1.5.0-SNAPSHOT</version>\n    </dependency>\n    <dependency>\n      <groupId>com.fasterxml.jackson.core</groupId>\n      <artifactId>jackson-databind</artifactId>\n      <version>${jackson.version}</version>\n    </dependency>\n  </dependencies>\n</project>\n",
   "orders-service/pom.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <parent>\n    <groupId>io.acme</groupId>\n    <artifactId>orders-parent</artifactId>\n    <version>1.4.0</version>\n  </parent>\n  <artifactId>orders-service</artifactId>\n  <dependencies>\n    <dependency>\n      <groupId>io.acme</groupId>\n      <artifactId>orders-client</artifactId>\n      <version>${project.version}</version>\n    </dependency>\n    <dependency>\n      <groupId>io.acme</groupId>\n      <artifactId>orders-events</artifactId>\n      <version>${project.version}</version>\n    </dependency>\n    <dependency>\n      <groupId>com.google.guava</groupId>\n      <artifactId>guava</artifactId>\n      <version>33.2.1-jre</version>\n    </dependency>\n    <dependency>\n      <groupId>org.slf4j</groupId>\n      <artifactId>slf4j-api</artifactId>\n      <version>${slf4j.version}</version>\n    </dependency>\n    <dependency>\n      <groupId>io.acme</groupId>\n      <artifactId>pricing-client</artifactId>\n      <version>${undefined.pricing}</version>\n    </dependency>\n    <dependency>\n      <groupId>io.acme</groupId>\n      <artifactId>no-version</artifactId>\n    </dependency>\n    <dependency>\n      <groupId>org.junit.jupiter</groupId>\n      <artifactId>junit-jupiter</artifactId>\n      <version>5.10.2</version>\n      <scope>test</scope>\n    </dependency>\n  </dependencies>\n</project>\n",
   "pom.xml": "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<project xmlns=\"http://maven.apache.org/POM/4.0.0\">\n  <modelVersion>4.0.0</modelVersion>\n  <groupId>io.acme</groupId>\n  <artifactId>orders-parent</artifactId>\n  <version>1.4.0</version>\n  <packaging>pom</packaging>\n  <properties>\n    <slf4j.version>[2.0,3.0)</slf4j.version>\n  </properties>\n  <modules>\n    <module>orders-client</module>\n    <module>orders-service</module>\n  </modules>\n</project>\n"
  },
@@ -14,6 +12,7 @@
   "orders-client/pom.xml",
   "orders-client/src/main/java/io/acme/orders/client/OrderClient.java",
   "orders-client/src/main/java/io/acme/orders/client/model/Order.java",
+  "orders-service/build/generated/Gen.java",
   "orders-service/pom.xml",
   "orders-service/src/main/java/io/acme/orders/service/OrderService.java",
   "orders-service/src/test/java/io/acme/orders/service/OrderServiceTest.java",
@@ -42,6 +41,16 @@
    [
     1,
     "package io.acme.orders.client.model;"
+   ]
+  ],
+  "orders-service/build/generated/Gen.java": [
+   [
+    1,
+    "package io.acme.generated;"
+   ],
+   [
+    2,
+    "import io.generated.Only;"
    ]
   ],
   "orders-service/src/main/java/io/acme/orders/service/OrderService.java": [
@@ -88,24 +97,6 @@
    [
     15,
     "import static com.google.common.base.Preconditions.*;"
-   ]
-  ],
-  "orders-service/src/test/java/io/acme/orders/service/OrderServiceTest.java": [
-   [
-    1,
-    "package io.acme.orders.service;"
-   ],
-   [
-    3,
-    "import org.junit.jupiter.api.Test;"
-   ],
-   [
-    4,
-    "import org.mockito.Mockito;"
-   ],
-   [
-    5,
-    "import static io.acme.pricing.client.Prices.quote;"
    ]
   ]
  },

@@ -1,12 +1,11 @@
 {
  "left_out": [],
  "manifests": {
-  ".circleci/config.yml": "version: 2.1\njobs:\n  build:\n    docker:\n      - image: cimg/node:20.12\n    steps:\n      - checkout\n      - run: npm ci\n",
-  "Dockerfile.web": "FROM node:20\nRUN npm install -g pnpm@9.1.0 && npm ci\n",
   "examples/demo/package.json": "{ \"name\": \"demo\", \"private\": true, \"dependencies\": { \"@acme/ui\": \"^2.0.0\" } }\n",
   "package-lock.json": "{\n  \"name\": \"acme-web-root\",\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {\n    \"\": {\n      \"name\": \"acme-web-root\",\n      \"workspaces\": [\n        \"packages/*\"\n      ],\n      \"devDependencies\": {\n        \"typescript\": \"^5.4.0\"\n      }\n    },\n    \"node_modules/@acme/app\": {\n      \"resolved\": \"packages/app\",\n      \"link\": true\n    },\n    \"node_modules/@acme/ui\": {\n      \"resolved\": \"packages/ui\",\n      \"link\": true\n    },\n    \"node_modules/left-pad\": {\n      \"version\": \"1.3.0\",\n      \"resolved\": \"https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz\"\n    },\n    \"node_modules/lodash\": {\n      \"version\": \"4.17.21\",\n      \"resolved\": \"https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz\"\n    },\n    \"node_modules/react\": {\n      \"version\": \"18.3.1\",\n      \"resolved\": \"https://registry.npmjs.org/react/-/react-18.3.1.tgz\"\n    },\n    \"node_modules/typescript\": {\n      \"version\": \"5.4.5\",\n      \"resolved\": \"https://registry.npmjs.org/typescript/-/typescript-5.4.5.tgz\",\n      \"dev\": true\n    },\n    \"packages/app/node_modules/acme-helpers\": {\n      \"version\": \"1.2.0\",\n      \"resolved\": \"https://npm.acme.dev/acme-helpers/-/acme-helpers-1.2.0.tgz\"\n    },\n    \"packages/app\": {\n      \"name\": \"@acme/app\",\n      \"version\": \"0.0.1\"\n    },\n    \"packages/ui\": {\n      \"name\": \"@acme/ui\",\n      \"version\": \"2.1.0\"\n    }\n  }\n}\n",
   "package.json": "{\n  \"name\": \"acme-web-root\",\n  \"private\": true,\n  \"workspaces\": [\n    \"packages/*\"\n  ],\n  \"devDependencies\": {\n    \"typescript\": \"^5.4.0\"\n  }\n}\n",
   "packages/app/package.json": "{\n  \"name\": \"@acme/app\",\n  \"version\": \"0.0.1\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@acme/ui\": \"*\",\n    \"left-pad\": \"1.3.0\",\n    \"lodash\": \"~4.17.21\",\n    \"acme-lib\": \"github:acme/lib#main\",\n    \"acme-tagged\": \"git+https://github.com/acme/tagged.git#v1.4.0\",\n    \"local-thing\": \"file:../../local-thing\",\n    \"zone.js\": \"^0.14.0\",\n    \"acme-helpers\": \"^1.0.0\",\n    \"acme-star\": \"*\",\n    \"acme-latest\": \"latest\"\n  },\n  \"devDependencies\": {\n    \"vitest\": \"^1.6.0\"\n  }\n}\n",
+  "packages/legacy/package.json": "{ \"name\": \"@acme/legacy\", \"version\": 2 }\n",
   "packages/ui/package.json": "{\n  \"name\": \"@acme/ui\",\n  \"version\": \"2.1.0\",\n  \"exports\": {\n    \".\": \"./dist/index.js\",\n    \"./admin\": \"./dist/admin.js\",\n    \"./forms/inputs\": \"./dist/forms/inputs.js\"\n  },\n  \"dependencies\": {\n    \"react\": \"^18.2.0\"\n  }\n}\n",
   "tsconfig.build.json": "{ \"extends\": \"./tsconfig.json\" }\n",
   "tsconfig.json": "{\n  \"compilerOptions\": { \"strict\": true, \"module\": \"esnext\" }\n}\n"
@@ -15,6 +14,7 @@
   ".circleci/config.yml",
   ".gitignore",
   "Dockerfile.web",
+  "build/out.js",
   "examples/demo/package-lock.json",
   "examples/demo/package.json",
   "package-lock.json",
@@ -24,10 +24,12 @@
   "packages/app/src/index.test.ts",
   "packages/app/src/index.ts",
   "packages/app/src/view.tsx",
+  "packages/legacy/package.json",
   "packages/ui/lib/vendor.min.js",
   "packages/ui/package.json",
   "packages/ui/src/admin.tsx",
   "packages/ui/src/index.ts",
+  "packages/ui/src/spec/schema.ts",
   "packages/ui/src/types.d.ts",
   "scripts/build.mjs",
   "scripts/legacy.cjs",
@@ -35,20 +37,22 @@
   "tsconfig.json"
  ],
  "statements": {
-  "packages/app/src/__tests__/helpers.ts": [
+  ".circleci/config.yml": [
    [
-    1,
-    "import { render } from \"@testing-library/react\";"
+    8,
+    "      - run: npm ci"
    ]
   ],
-  "packages/app/src/index.test.ts": [
-   [
-    1,
-    "import { describe, it } from \"vitest\";"
-   ],
+  "Dockerfile.web": [
    [
     2,
-    "import { http } from \"msw\";"
+    "RUN npm install -g pnpm@9.1.0 && npm ci"
+   ]
+  ],
+  "build/out.js": [
+   [
+    1,
+    "import \"build-only-dep\";"
    ]
   ],
   "packages/app/src/index.ts": [
@@ -157,6 +161,12 @@
    [
     3,
     "export * from \"./forms\";"
+   ]
+  ],
+  "packages/ui/src/spec/schema.ts": [
+   [
+    1,
+    "import { z } from \"zod\";"
    ]
   ],
   "scripts/build.mjs": [

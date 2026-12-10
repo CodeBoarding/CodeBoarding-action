@@ -1,12 +1,10 @@
 {
  "left_out": [],
  "manifests": {
-  ".gitlab-ci.yml": "test:\n  image: python:3.12\n  script:\n    - pip install tox==4.15.0\n    - tox\n",
   "requirements-dev.in": "black\n",
   "requirements-dev.txt": "-r requirements.txt\npytest==8.2.0\n",
-  "requirements.txt": "# runtime requirements; requests-fake==1.0 in a comment is nothing\n--index-url https://pypi.acme.dev/simple\nrequests>=2.0\nflask==3.0.3\nacme-rules @ git+https://github.com/acme/rules.git@main\nacme-utils @ git+https://github.com/acme/utils.git@v2.0.1\nnumpy\n-e ../acme-local\n--editable ../acme-extra#egg=Acme_Extra\n-e git+https://github.com/acme/tools.git@v0.3.0#egg=acme-tools\nJinja2~=3.1  # templating\nacme-sha @ git+https://github.com/acme/sha.git@4f1c2d3\n",
-  "setup.cfg": "[metadata]\nname = acme-reports\nversion = 0.3.0\n\n[options]\npackages = find:\ninstall_requires =\n    click>=8\n    pyyaml==6.0.1\n\n[options.packages.find]\nexclude =\n    tests*\n",
-  "setup.py": "from setuptools import setup\n\nsetup()\n"
+  "requirements.txt": "# runtime requirements; requests-fake==1.0 in a comment is nothing\n--index-url https://pypi.acme.dev/simple\nrequests>=2.0\nflask==3.0.3\nacme-rules @ git+https://github.com/acme/rules.git@main\nacme-utils @ git+https://github.com/acme/utils.git@v2.0.1\nnumpy\n-e ../acme-local\n--editable ../acme-extra#egg=Acme_Extra\n-e git+https://github.com/acme/tools.git@v0.3.0#egg=acme-tools\nJinja2~=3.1  # templating\nacme-sha @ git+https://github.com/acme/sha.git@4f1c2d3\ncryptography==42.0.5 \\\n    --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n../acme-shared\n-e git+https://github.com/acme/acme-notify.git@v1.1.0\n",
+  "setup.cfg": "[metadata]\nname = acme-reports\nversion = 0.3.0\n\n[options]\npackages = find:\ninstall_requires =\n    click>=8\n    pyyaml==6.0.1\n\n[options.packages.find]\nexclude =\n    tests*\n"
  },
  "paths": [
   ".gitignore",
@@ -20,12 +18,19 @@
   "requirements-dev.in",
   "requirements-dev.txt",
   "requirements.txt",
+  "scripts/test_env.sh",
   "setup.cfg",
   "setup.py",
   "tests/report_test.py",
   "tests/test_render.py"
  ],
  "statements": {
+  ".gitlab-ci.yml": [
+   [
+    4,
+    "    - pip install tox==4.15.0"
+   ]
+  ],
   "acme_reports/__init__.py": [
    [
     1,
@@ -84,26 +89,16 @@
     "from .formats.pdf import write"
    ]
   ],
+  "scripts/test_env.sh": [
+   [
+    2,
+    "pip install acme-envtool==0.2.0"
+   ]
+  ],
   "setup.py": [
    [
     1,
     "from setuptools import setup"
-   ]
-  ],
-  "tests/report_test.py": [
-   [
-    1,
-    "import hypothesis"
-   ]
-  ],
-  "tests/test_render.py": [
-   [
-    1,
-    "import pytest"
-   ],
-   [
-    2,
-    "from acme_reports.render import render"
    ]
   ]
  },

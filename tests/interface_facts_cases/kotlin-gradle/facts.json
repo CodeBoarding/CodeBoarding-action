@@ -3,7 +3,6 @@
  "manifests": {
   "build.gradle.kts": "plugins {\n    kotlin(\"jvm\") version \"2.0.0\" apply false\n}\n\nallprojects {\n    repositories { mavenCentral() }\n}\n",
   "buildSrc/settings.gradle": "rootProject.name = \"buildSrc\"\n",
-  "docker/app.dockerfile": "FROM eclipse-temurin:21\nRUN apt-get update && apt-get install -y curl\n",
   "gradle.properties": "org.gradle.jvmargs=-Xmx2g\n",
   "gradle/libs.versions.toml": "[versions]\nktor = \"2.3.11\"\n\n[libraries]\nktor-client-core = { module = \"io.ktor:ktor-client-core\", version.ref = \"ktor\" }\nacme-orders-client = { group = \"io.acme\", name = \"orders-client\", version = \"1.4.0\" }\nkotlinx-coroutines = { module = \"org.jetbrains.kotlinx:kotlinx-coroutines-core\", version = { strictly = \"1.8.1\" } }\njackson = \"com.fasterxml.jackson.core:jackson-databind:2.17.1\"\n\n[plugins]\nkotlin-jvm = { id = \"org.jetbrains.kotlin.jvm\", version = \"2.0.0\" }\n",
   "inventory-api/build.gradle.kts": "plugins {\n    kotlin(\"jvm\")\n    `maven-publish`\n}\n\ngroup = \"io.acme\"\nversion = \"0.5.0\"\n\ndependencies {\n    api(libs.acme.orders.client)\n    implementation(libs.jackson)\n}\n",
@@ -23,6 +22,7 @@
   "inventory-api/src/main/kotlin/io/acme/inventory/api/InventoryApi.kt",
   "inventory-api/src/main/kotlin/io/acme/inventory/api/dto/StockDto.kt",
   "inventory-app/build.gradle.kts",
+  "inventory-app/build/tmp/Generated.kt",
   "inventory-app/gradle.properties",
   "inventory-app/src/main/kotlin/io/acme/inventory/app/App.kt",
   "inventory-app/src/test/kotlin/io/acme/inventory/app/AppTests.kt",
@@ -53,6 +53,16 @@
    [
     3,
     "import com.fasterxml.jackson.annotation.JsonProperty;"
+   ]
+  ],
+  "inventory-app/build/tmp/Generated.kt": [
+   [
+    1,
+    "package io.acme.generated"
+   ],
+   [
+    2,
+    "import io.generated.KtOnly"
    ]
   ],
   "inventory-app/src/main/kotlin/io/acme/inventory/app/App.kt": [
@@ -87,20 +97,6 @@
    [
     11,
     "import okhttp3.OkHttpClient"
-   ]
-  ],
-  "inventory-app/src/test/kotlin/io/acme/inventory/app/AppTests.kt": [
-   [
-    1,
-    "package io.acme.inventory.app"
-   ],
-   [
-    3,
-    "import org.junit.jupiter.api.Test"
-   ],
-   [
-    4,
-    "import io.mockk.mockk"
    ]
   ],
   "legacy/src/main/java/io/acme/legacy/Legacy.java": [
