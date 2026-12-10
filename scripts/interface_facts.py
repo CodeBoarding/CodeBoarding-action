@@ -255,8 +255,8 @@ def _python(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, int]]:
         found = []
         for start, end in lines:
             line = text[start:end]
-            if _LINE_IMPORT.match(statement := line.strip()):
-                first = start + len(line) - len(line.lstrip())
+            if _LINE_IMPORT.match(statement := line.strip(" \t")):
+                first = start + len(line) - len(line.lstrip(" \t"))
                 found.append((first, first + len(statement)))
         return found
 

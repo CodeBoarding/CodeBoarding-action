@@ -1,5 +1,5 @@
 """Unit tests for interface_facts.py: which tracked files count, the manifests, the statements per language,
-the fit to the compressed limit and the same bytes for the same checkout."""
+the fit to both of the request's limits and the same bytes for the same checkout."""
 
 import json
 import os
@@ -202,7 +202,10 @@ class StatementTests(unittest.TestCase):
 
     def test_python_that_does_not_parse_is_read_a_line_at_a_time(self):
         text = 'print "two"\nimport legacy\n  from x import y  \nfromage = 1\nimportant = 2\n# import no\n'
-        self.assertEqual(_statements("old.py", text), [[2, "import legacy"], [3, "from x import y"]])
+        text += "\x0cimport no\nimport kept\xa0\n"  # only spaces and tabs are trimmed
+        self.assertEqual(
+            _statements("old.py", text), [[2, "import legacy"], [3, "from x import y"], [8, "import kept\xa0"]]
+        )
 
     def test_typescript_statements_and_calls_never_in_comments_or_strings(self):
         text = "\n".join(
