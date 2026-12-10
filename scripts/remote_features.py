@@ -21,7 +21,9 @@ bytes unless architecture's carries source:
   the methods and graph nodes as one table per file, the calls, the component tree, and the few
   analysis edges that are no call. Analyses are read through the installed engine's parser, never as a
   document, so whatever format the pinned release writes is read.
-- metadata.json: the review artifact's metadata, with the merge base as the base.
+- metadata.json: the head commit, the merge base as base_sha, and the pull request's number: what the
+  service reads of the review artifact's metadata. The rest describes the run (how it was seeded, how
+  long its chain is), which no answer depends on and which would make every run's request differ.
 - pr.json: the pull request's title, body, head commit and commit subjects.
 - pr-files.json: the files changed between the two analysed commits, as GitHub's compare API lists them.
 - files.json: those files' contents at both commits, keyed `<sha>:<path>`.
@@ -61,20 +63,32 @@ without one, and it never falls back to the hosted model. Either way the service
 caller is this repository's run: a fresh GitHub Actions OIDC token (plus the license, the same bearer the
 hosted proxy gets), or the run's GITHUB_TOKEN when the workflow cannot mint one.
 
+Reuse
+-----
+A review that would send the same requests again (a rerun, a `/codeboarding` comment, a reopen) takes the
+last run's answers instead. All three requests are built first, and the key is a digest of each input they
+send, the service URL and who calls it (see results_key). Answers are kept, in SAVE_RESULTS_DIR, only when
+all three answered in full, or as fully as this run's settings allow (see _final); the next run of the pull
+request finds them in PREVIOUS_RESULTS_DIR and sends nothing when its own key is equal. Anything missing,
+unreadable or for other inputs means asking the service, as a run without them does. The service tells no version before it answers, so a new deployment at the same
+URL is not seen: the per-PR artifact expires with warmstart_retention_days, and a push asks again.
+
 Environment: CLOSED_FUNCTIONS_URL, REPOSITORY, PR_NUMBER, ARTIFACT_DIR, HEAD_ANALYSIS_PATH,
 BASE_ANALYSIS_PATH, CHECKOUT_DIR, GITHUB_TOKEN, GITHUB_API_URL, GITHUB_OUTPUT, and optionally LICENSE_KEY,
 CLOSED_FEATURES_SOURCE, LLM, MODEL, AGENT_MODEL, <PROVIDER>_API_KEY, <PROVIDER>_BASE_URL,
-ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN.
+ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN, PREVIOUS_RESULTS_DIR, SAVE_RESULTS_DIR.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import lzma
 import os
 import pickle
 import re
+import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -137,6 +151,8 @@ MERGE_RISK_UNCHECKED = {
 }
 # The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
 MAX_MARKER_CHARS = 8_000
+# Bump when the requests' fixed fields or the kept answers change shape (see results_key).
+RESULTS_SCHEMA = 1
 
 
 class Skip(Exception):
@@ -467,7 +483,7 @@ def collect(env: dict) -> dict:
     return {
         "head.json": _side(head_analysis),
         "base.json": _side(base_analysis),
-        "metadata.json": json.dumps({**metadata, "base_sha": base_sha, "head_sha": head_sha, "pr_number": str(pr)}),
+        "metadata.json": json.dumps({"base_sha": base_sha, "head_sha": head_sha, "pr_number": str(pr)}),
         "pr.json": json.dumps(
             {
                 "title": pull.get("title") or "",
@@ -671,24 +687,33 @@ def _encode(body: dict, max_json_bytes: int, what: str = "bundle", preset: int =
     return data
 
 
-def _requests(ctx: dict, inputs: dict[str, str], env: dict) -> tuple[bytes, bytes]:
-    """The review guide's request and architecture's, compressed one after the other. Both can send the
-    body without source, so it is compressed once; it says why source is missing, which only architecture
-    reads. Architecture's body with source is compressed only when there is source, and the shared one
-    stands in when it does not fit. TooLarge when not even the shared one fits."""
+def feature_bodies(ctx: dict, env: dict) -> tuple[dict, dict | None]:
+    """The review guide's request body, which architecture sends too when there is no source, and
+    architecture's with source when there is. The first says why source is missing, which only
+    architecture reads."""
+    print("Journey analysis: preparing the analysis bundle.")
+    inputs = collect(env)
     try:
         source, why = collect_source(env)
     except Exception as error:
         source, why = None, f"reading it failed: {type(error).__name__}"
     body = {"version": 1, "repo": ctx["repo"], "pr": ctx["pr"], "files": inputs}
     missing = (why or "the source was not collected") if source is None else "the repository is too large to send"
-    shared = _encode({**body, "omitted": {"source.json": missing}}, MAX_FEATURE_JSON_BYTES)
-    if source is None:
-        return shared, shared
+    with_source = None if source is None else {**body, "files": {**inputs, "source.json": source}}
+    return {**body, "omitted": {"source.json": missing}}, with_source
+
+
+def _requests(shared: dict, with_source: dict | None) -> tuple[bytes, bytes]:
+    """The review guide's request and architecture's, compressed one after the other. The shared body is
+    compressed once; architecture's with source only when there is source, and the shared one stands in
+    when it does not fit. TooLarge when not even the shared one fits."""
+    data = _encode(shared, MAX_FEATURE_JSON_BYTES)
+    if with_source is None:
+        return data, data
     try:
-        return shared, _encode({**body, "files": {**inputs, "source.json": source}}, MAX_FEATURE_JSON_BYTES)
+        return data, _encode(with_source, MAX_FEATURE_JSON_BYTES)
     except TooLarge:
-        return shared, shared
+        return data, data
 
 
 def _no_architecture(ctx: dict, status: str, reason: str) -> dict:
@@ -723,7 +748,9 @@ def keep_bundle(artifact: Path, data: bytes | None) -> None:
         print(f"::notice::review-guide bundle not saved: {error}")
 
 
-def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Path) -> None:
+def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Path) -> str | None:
+    """Write the guide the service returned and return its status (`ok`, or `partial` when some journeys
+    could not be written), or None when there is no guide."""
     try:
         if "x-llm-provider" in headers and "x-llm-api-key" not in headers:
             raise Skip("the service cannot call this run's provider")
@@ -738,8 +765,10 @@ def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Pat
         journeys = guide.get("journeys")
         count = f" ({len(journeys)} journeys)" if isinstance(journeys, list) else ""
         print(f"Journey analysis: saved review_guide.json{count}.")
+        return answer.get("status")
     except Exception as error:
         print(f"::notice::review-guide {'skipped' if isinstance(error, Skip) else 'failed'}: {error}")
+        return None
 
 
 def run_architecture(service_url: str, ctx: dict, data: bytes, headers: dict) -> dict:
@@ -816,12 +845,13 @@ def merge_risk_request(ctx: dict, title: str, description: str, files: list[dict
     return _encode({**body, "files": without_patches}, MAX_MERGE_RISK_JSON_BYTES, "file list", MERGE_RISK_PRESET)
 
 
-def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifact: Path) -> None:
-    """Merge risk at this head, written to closed/merge_risk.json and handed to the review comment as
-    the step's `merge_risk_line` output. It needs neither the analysis nor the guide, so it runs whatever
-    happens to them, and a failure is one line in the log."""
+def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifact: Path, pulled) -> None:
+    """Merge risk at this head, from `pulled` (the future of merge_risk_pull), written to
+    closed/merge_risk.json and handed to the review comment as the step's `merge_risk_line` output. It needs
+    neither the analysis nor the guide, so it runs whatever happens to them, and a failure is one line in
+    the log."""
     try:
-        title, description, files = merge_risk_pull(ctx)
+        title, description, files = pulled.result()
         source = source_allowed(env)
         # With source off the description stays on the runner too: it can quote code.
         data = merge_risk_request(ctx, title, description if source else "", files, source)
@@ -880,23 +910,144 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
         print(f"::notice::merge-risk {'skipped' if isinstance(error, Skip) else 'failed'}: {error}")
 
 
-def _guide_and_architecture(pool, service_url: str, ctx: dict, headers: dict, env: dict, artifact: Path) -> dict:
-    """Collect the analysis once, ask for the guide and architecture side by side, and return
-    architecture's envelope, which records why when neither request went out."""
+def _guide_and_architecture(
+    pool, service_url: str, ctx: dict, headers: dict, artifact: Path, bodies
+) -> tuple[str | None, dict]:
+    """Ask for the guide and architecture side by side, from `bodies` (the future of feature_bodies), and
+    return the guide's status and architecture's envelope, which records why when neither request went out."""
     try:
-        print("Journey analysis: preparing the analysis bundle.")
-        guide_request, architecture_request = _requests(ctx, collect(env), env)
+        guide_request, architecture_request = _requests(*bodies.result())
     except TooLarge as error:
         print(f"::notice::review-guide skipped: {error}")
-        return _no_architecture(ctx, "skipped", str(error))
+        return None, _no_architecture(ctx, "skipped", str(error))
     except Exception as error:
         reason = f"collecting inputs failed: {type(error).__name__}: {error}"
         print(f"::notice::review-guide failed: {reason}")
-        return _no_architecture(ctx, "failed", reason)
+        return None, _no_architecture(ctx, "failed", reason)
     guide = pool.submit(run_review_guide, service_url, guide_request, headers, artifact)
     architecture = pool.submit(run_architecture, service_url, ctx, architecture_request, headers)
-    guide.result()
-    return architecture.result()
+    return guide.result(), architecture.result()
+
+
+# --- Reuse ----------------------------------------------------------------------------------------
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def results_key(env: dict, service_url: str, headers: dict, bodies, pulled) -> dict | None:
+    """What the three requests send, one digest per input, so an equal key means the service would be asked
+    exactly the same: each file of the guide's body (both side documents, metadata.json, pr.json,
+    pr-files.json, files.json), the source architecture adds or why it is missing, and merge risk's title,
+    description and files. Then where the requests go and who calls: CodeBoarding's hosted model, a
+    license, the run's own provider (its model, not its key) or one the service cannot reach. The bearer
+    changes on every run and is left out, and the service tells no version before it answers. None when an
+    input could not be had; each feature then says why."""
+    try:
+        shared, with_source = bodies.result()
+        title, description, files = pulled.result()
+    except Exception:
+        return None
+    if "x-llm-provider" in headers:
+        caller = "own provider" if "x-llm-api-key" in headers else "unreachable provider"
+    else:  # the license goes only beside an OIDC token (see _bearer)
+        names = ("LICENSE_KEY", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+        caller = "license" if all(env.get(name, "").strip() for name in names) else "hosted"
+    return {
+        "schema": RESULTS_SCHEMA,
+        "service": service_url.rstrip("/"),
+        "caller": caller,
+        "model": {
+            name: value for name, value in headers.items() if name in ("x-llm-provider", "x-llm-region", "x-llm-model")
+        },
+        **{name: _digest(text) for name, text in shared["files"].items()},
+        # The source, or why it is missing: off, unreadable or too large.
+        "source.json": _digest(
+            with_source["files"]["source.json"] if with_source else shared["omitted"]["source.json"]
+        ),
+        "merge-risk": _digest(json.dumps([title, description, files])),
+    }
+
+
+def _final(env: dict, key: dict, guide_status: str | None, architecture: dict, merge_risk: dict | None) -> bool:
+    """Whether the answers are as complete as asking again could make them: all `ok`, except what this run's
+    settings rule out. With no model the service can reach, there is no guide and merge risk's checklist
+    says `no_model`; with source off, merge risk is partial. Anything else short of `ok` is asked again."""
+    no_model = key["caller"] == "unreachable provider"
+    risk = merge_risk or {}
+    settled_risk = risk.get("status") == "partial" and (not source_allowed(env) or risk.get("unchecked") == "no_model")
+    return (
+        (guide_status == "ok" or (no_model and guide_status is None))
+        and architecture.get("status") == "ok"
+        and (risk.get("status") == "ok" or settled_risk)
+    )
+
+
+def reuse_results(env: dict, key: dict | None, artifact: Path) -> bool:
+    """Put the last run's answers into this review when they were given for this very key, and hand on
+    its merge-risk line. False, saying why, when they are for other inputs or cannot be read; nothing
+    from a run on a fork reaches PREVIOUS_RESULTS_DIR (see fetch-state.sh)."""
+    if key is None or not env.get("PREVIOUS_RESULTS_DIR"):
+        return False
+    previous = Path(env["PREVIOUS_RESULTS_DIR"])
+    try:
+        stored = json.loads((previous / "metadata.json").read_text())
+        if stored.get("kind") != "service":
+            raise ValueError("not a review-service bundle")
+        changed = sorted(part for part in key.keys() | stored["key"].keys() if key.get(part) != stored["key"].get(part))
+        if changed:
+            print(
+                f"::notice::Asking the review service: its last answers were for other inputs ({', '.join(changed)})."
+            )
+            return False
+        guide = previous / "review_guide.json"
+        if guide.exists() and not isinstance(json.loads(guide.read_text()), dict):
+            raise ValueError("the guide is not an object")
+        architecture = json.loads((previous / "closed" / "architecture.json").read_text())
+        merge_risk = json.loads((previous / "closed" / MERGE_RISK_NAME).read_text())
+        # Only a complete guide is kept, so one that is there is `ok`.
+        if not _final(env, key, "ok" if guide.exists() else None, architecture, merge_risk):
+            raise ValueError("the answers are not complete")
+        line = merge_risk_line(merge_risk)
+        shutil.copytree(previous / "closed", artifact / "closed", dirs_exist_ok=True)
+        if guide.exists():
+            shutil.copy2(guide, artifact / "review_guide.json")
+    except Exception as error:
+        print(
+            f"::notice::Asking the review service: its last answers could not be read ({type(error).__name__}: {error})."
+        )
+        return False
+    if line is not None and env.get("GITHUB_OUTPUT"):
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"merge_risk_line={line}\n")
+    print(
+        "::notice::Reused the review service's answers from this pull request's last run: nothing it depends on changed."
+    )
+    return True
+
+
+def keep_results(env: dict, key: dict | None, artifact: Path, guide_status: str | None) -> None:
+    """Stage this review's answers, under their key, for the next run of the pull request: only when they
+    are final (see _final), so one that is partial, skipped or failed for any other reason is asked again."""
+    if not env.get("SAVE_RESULTS_DIR"):
+        return
+    kept = Path(env["SAVE_RESULTS_DIR"])
+    try:
+        # A fixed path: a second use of the action in one job must not publish the first one's answers.
+        shutil.rmtree(kept, ignore_errors=True)
+        guide, merge_risk = artifact / "review_guide.json", artifact / "closed" / MERGE_RISK_NAME
+        architecture = json.loads((artifact / "closed" / "architecture.json").read_text())
+        # merge_risk.json is written only when the service answered.
+        risk = json.loads(merge_risk.read_text()) if merge_risk.is_file() else None
+        if key is None or not _final(env, key, guide_status if guide.is_file() else None, architecture, risk):
+            return
+        shutil.copytree(artifact / "closed", kept / "closed")
+        if guide.is_file():
+            shutil.copy2(guide, kept / "review_guide.json")
+        (kept / "metadata.json").write_text(json.dumps({"kind": "service", "key": key}, indent=1))
+    except Exception as error:
+        print(f"::notice::The review service's answers were not kept for the next run: {type(error).__name__}: {error}")
 
 
 def main(env: dict | None = None) -> int:
@@ -908,6 +1059,7 @@ def main(env: dict | None = None) -> int:
         service_url = env["CLOSED_FUNCTIONS_URL"]
         if not service_url.strip():
             return 0
+        key, guide_status = None, None
         try:
             # The run's own provider for every feature: its model decides, and its code reaches no
             # other model. Headers that cannot be built fail them all rather than fall back to ours.
@@ -919,14 +1071,21 @@ def main(env: dict | None = None) -> int:
             architecture = _no_architecture(ctx, "failed", reason)
         else:
             with ThreadPoolExecutor(max_workers=3) as pool:
-                # Before collecting the analysis, which merge risk does not need.
-                pool.submit(run_merge_risk, service_url, ctx, headers, env, artifact)
-                architecture = _guide_and_architecture(pool, service_url, ctx, headers, env, artifact)
+                # Every request's inputs first, side by side: the key is made of them.
+                pulled = pool.submit(merge_risk_pull, ctx)
+                bodies = pool.submit(feature_bodies, ctx, env)
+                key = results_key(env, service_url, headers, bodies, pulled)
+                if reuse_results(env, key, artifact):
+                    keep_results(env, key, artifact, "ok")  # only an `ok` guide is kept
+                    return 0
+                pool.submit(run_merge_risk, service_url, ctx, headers, env, artifact, pulled)
+                guide_status, architecture = _guide_and_architecture(pool, service_url, ctx, headers, artifact, bodies)
         path = artifact / "closed" / "architecture.json"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(architecture, ensure_ascii=False, indent=1))
         if architecture["status"] not in ("ok", "partial"):
             print(f"::notice::architecture {architecture['status']}: {architecture.get('reason')}")
+        keep_results(env, key, artifact, guide_status)
     except Exception as error:  # never fail the review over a remote feature
         print(f"::warning::Running the remote features failed: {type(error).__name__}: {error}")
     return 0

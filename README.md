@@ -106,7 +106,8 @@ copy per run would store the same bytes over and over. Read
 this review used, since two can share a name and disagree.
 
 Every artifact the action publishes carries a `metadata.json` with a `kind`: `review`
-for the review artifact, `base` for every stored analysis. Check it rather than
+for the review artifact, `base` for every stored analysis, `service` for the review
+service's answers. Check it rather than
 inferring from the payload: a stored analysis is otherwise indistinguishable from a
 review artifact.
 
@@ -121,6 +122,8 @@ Each review seeds the head analysis from this pull request's own previous run, s
 Everything here is best-effort. A missing artifact, an expired one, or a token without `actions: read` all mean the run looks further, and at worst analyzes from scratch. Stored analyses are read only when the run that produced them worked on this repository's own code, so a fork cannot leave one behind for a later run to load. On GitHub Enterprise Server, where `actions/upload-artifact@v4` is unsupported, nothing is stored or reused and every review derives from the committed baseline.
 
 Because artifacts are readable and writable from every trigger, all paths behave the same: an automatic run, a `/codeboarding` command and a manual dispatch each reuse the previous analysis and publish their own. A head analysis is continued only when it grew from the very base graph this run compares against: two analyses of one commit need not name components alike.
+
+The review service's answers (journeys, architecture and merge-risk checks) are kept per pull request as `codeboarding-service-pr<N>`, when all three answered as fully as asking again could make them, under a key of what the three requests send (both analyses as the service reads them, the head and merge base, the pull request's text, changed files and source), the service URL and who calls it (hosted, license or the run's own provider and model). A review whose key is equal, such as a rerun, a `/codeboarding` command or a reopen with nothing pushed, puts those answers in its artifact and comment and sends the service nothing. The service reports no version before it answers, so a redeployment at the same URL is not noticed until a push or the artifact's expiry.
 
 Fork pull requests never carry an analysis forward. They are reviewed on request, each review starts from the base, and nothing they produce is read by a run on this repository's own code: untrusted code must not shape state that a later run loads. The action also accepts `pull_request_target`, which runs on the base branch ref and lets both share one chain; that trigger has its own trade-offs (a PR that adds this workflow will not run it until merged, and the fork gate becomes load-bearing), so `pull_request` remains the recommended default.
 
