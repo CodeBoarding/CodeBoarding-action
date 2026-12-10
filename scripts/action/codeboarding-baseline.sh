@@ -135,8 +135,8 @@ json.dump({
   write_tree() {
     GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$tree" -C "$tree" add -A -f .codeboarding
     new_tree="$(GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree)"
-    # source.json is provenance, not a file the engine wrote.
-    files="$(find "$tree/.codeboarding" -maxdepth 1 -type f ! -name source.json | wc -l | tr -d ' ')"
+    # source.json is provenance and interface.json the service's answer, not files the engine wrote.
+    files="$(find "$tree/.codeboarding" -maxdepth 1 -type f ! -name source.json ! -name interface.json | wc -l | tr -d ' ')"
   }
   write_tree
   git config user.name 'codeboarding-review[bot]'
@@ -164,13 +164,13 @@ CodeBoarding-Config: $CFG_HASH")
         baseline_fail "$branch already exists and is not a CodeBoarding baseline branch, so sync will not write to it. Rename that branch, or set codeboarding_analysis_location: in_place."
       fi
       parent=(-p "$tip")
-      # A run whose interface step failed (the service down, a crash) keeps the branch's last one rather
-      # than dropping it: other repositories' pull requests read it to find this one as a consumer. It
-      # names the commit it describes, so a reader can tell it is older than the analysis beside it. A run
-      # that did not ask (the step skipped, or source turned off) drops it. On a second try the tip is
-      # another commit, so a copy from the first goes when this tip holds none.
+      # A run whose interface step tried and got none (INTERFACE=failed: the service down, a refusal, a
+      # crash) keeps the branch's last one rather than dropping it: other repositories' pull requests read
+      # it to find this one as a consumer. It names the commit it describes, so a reader can tell it is
+      # older than the analysis beside it. A run that did not ask (off) drops it. On a second try the tip
+      # is another commit, so a copy from the first goes when this tip holds none.
       if [ ! -f "$interface" ]; then
-        if [ "${INTERFACE_OUTCOME:-}" = failure ] &&
+        if [ "${INTERFACE:-}" = failed ] &&
           git show "$tip:.codeboarding/interface.json" > "$tree/.codeboarding/interface.json" 2>/dev/null; then
           echo "Interface: reading it failed this run; keeping the one already on $branch."
         else
