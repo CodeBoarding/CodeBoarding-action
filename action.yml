@@ -185,10 +185,12 @@ inputs:
       Off by default: nothing is sent. When 'true', a run that fails on CodeBoarding's hosted
       credentials (llm: hosted or license) also sends its diagnostics bundle to CodeBoarding, the
       same one attached to the run as the codeboarding-diagnostics artifact: Core's log files (file
-      paths, component names, timings and errors; no prompts or credentials), the credential relay's
-      log and a summary of the failed steps and versions. No analysis output. At most 4 MB
-      compressed, keeping the end of the longest log. Sent with the run's OIDC token like every LLM
-      call, so it needs nothing new. It never fails the run.
+      paths, component names, timings and errors; prompts and credentials are not logged, but a
+      model provider's error is logged as returned, and a moderation refusal quotes the flagged
+      input), the credential relay's log (an error's message and code, never a request body) and a summary
+      of the failed steps and versions. No analysis output. At most 4 MB compressed: older rotated
+      logs are left out first, then every log keeps the same length of its end. Sent with the
+      run's OIDC token like every LLM call, so it needs nothing new. It never fails the run.
     required: false
     default: 'false'
   github_token:
@@ -1086,7 +1088,7 @@ runs:
     # Through CodeBoarding's proxy with the run's own OIDC identity, like every LLM call.
     - name: Share diagnostics with CodeBoarding
       id: share_diagnostics
-      if: steps.diagnostics.outputs.dir != '' && inputs.share_diagnostics == 'true'
+      if: (failure() || cancelled()) && steps.diagnostics.outputs.dir != '' && inputs.share_diagnostics == 'true'
       continue-on-error: true
       shell: bash
       env:
@@ -1097,7 +1099,7 @@ runs:
       run: python3 "$GITHUB_ACTION_PATH/scripts/share_diagnostics.py"
 
     - name: Point the job summary at the diagnostics
-      if: steps.upload_diagnostics.outcome == 'success' || steps.share_diagnostics.outputs.id != ''
+      if: (failure() || cancelled()) && (steps.upload_diagnostics.outcome == 'success' || steps.share_diagnostics.outputs.id != '')
       continue-on-error: true
       shell: bash
       env:

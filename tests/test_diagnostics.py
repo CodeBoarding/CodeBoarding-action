@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import io
 import json
 import os
@@ -12,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -268,18 +268,62 @@ class ShareDiagnosticsTests(unittest.TestCase):
         self.assertIn("::notice::", result.stdout)
         self.assertEqual(_Proxy.received, [])
 
-    def test_an_oversized_bundle_keeps_the_end_of_the_longest_log(self) -> None:
-        # Random bytes do not compress, so 7 MB of them cannot fit in 4 MB without truncation.
-        log = os.urandom(7 * 1024 * 1024) + b"\nthe failure\n"
-        (self.bundle_dir / "engine-logs" / "run.log").write_bytes(log)
+    def test_a_job_without_id_token_permission_is_told_so(self) -> None:
+        result = self._run(ACTIONS_ID_TOKEN_REQUEST_URL="", ACTIONS_ID_TOKEN_REQUEST_TOKEN="")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("::warning::", result.stdout)
+        self.assertIn("`permissions: id-token: write`", result.stdout)
+        self.assertEqual(_Proxy.received, [])
+
+    def test_an_oversized_bundle_drops_old_backups_then_keeps_every_logs_end(self) -> None:
+        # Core rotates at 10 MB and keeps 5 backups; base and head make 12 such files. Random
+        # bytes do not compress, so 120 MB of them is 30 times the cap.
+        started = time.monotonic()
+        for role in ("base", "head"):
+            logs = self.bundle_dir / "engine-logs" / f"{role}-state" / "logs"
+            logs.mkdir(parents=True)
+            for n in range(6):
+                name = "20261210_120000.log" + (f".{n}" if n else "")
+                (logs / name).write_bytes(os.urandom(10 * 1024 * 1024) + f"\n{role} log {n} ends\n".encode())
         data = share_diagnostics.bundle(self.bundle_dir)
+        self.assertLess(time.monotonic() - started, 30)
         self.assertLessEqual(len(data), share_diagnostics.MAX_BYTES)
+
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
-            kept = tar.extractfile("engine-logs/run.log").read()
-            self.assertEqual(tar.extractfile("relay.log").read(), b"relay: POST /chat/completions -> 400\n")
-        self.assertTrue(kept.startswith(share_diagnostics.TRUNCATED))
-        self.assertTrue(kept.endswith(b"\nthe failure\n"))
-        self.assertTrue(gzip.decompress(data))
+            kept = {name: tar.extractfile(name).read() for name in tar.getnames()}
+        self.assertEqual(kept.pop("relay.log"), b"relay: POST /chat/completions -> 400\n")
+        self.assertEqual(kept.pop("failure.json"), b'{"run_id": "gh-42-2"}')
+        # Every backup went before the newest logs were cut, and those keep equal ends.
+        self.assertEqual(
+            sorted(kept),
+            ["engine-logs/base-state/logs/20261210_120000.log", "engine-logs/head-state/logs/20261210_120000.log"],
+        )
+        for role in ("base", "head"):
+            log = kept[f"engine-logs/{role}-state/logs/20261210_120000.log"]
+            self.assertTrue(log.startswith(share_diagnostics.TRUNCATED))
+            self.assertTrue(log.endswith(f"\n{role} log 0 ends\n".encode()))
+            self.assertGreater(len(log), 1024 * 1024)
+        self.assertEqual(len(set(map(len, kept.values()))), 1)
+
+    def test_only_as_many_backups_as_needed_are_dropped_oldest_first(self) -> None:
+        logs = self.bundle_dir / "engine-logs" / "head-state" / "logs"
+        logs.mkdir(parents=True)
+        for n in range(4):
+            name = "run.log" + (f".{n}" if n else "")
+            (logs / name).write_bytes(os.urandom(1536 * 1024))
+        with tarfile.open(fileobj=io.BytesIO(share_diagnostics.bundle(self.bundle_dir)), mode="r:gz") as tar:
+            names = sorted(tar.getnames())
+            sizes = {name: tar.getmember(name).size for name in names}
+        self.assertEqual(
+            names,
+            [
+                "engine-logs/head-state/logs/run.log",
+                "engine-logs/head-state/logs/run.log.1",
+                "failure.json",
+                "relay.log",
+            ],
+        )
+        self.assertEqual(sizes["engine-logs/head-state/logs/run.log"], 1536 * 1024, "a log was cut")
 
 
 class ShareDiagnosticsInputTests(unittest.TestCase):
