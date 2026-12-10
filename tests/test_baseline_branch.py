@@ -195,36 +195,32 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self._push_code("feature")
         self._analysis("second")
 
-        result, values = self._deliver(INTERFACE_OUTCOME="failure")
+        result, values = self._deliver(INTERFACE="failed")
 
-        self.assertEqual((values["committed"], values["files_written"]), ("true", "4"), "three analysis files and it")
+        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"), "the engine wrote three")
         self.assertIn("second", git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"))
         self.assertEqual(
             git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"), '{"sha": "first", "entries": []}'
         )
         self.assertIn("reading it failed this run; keeping the one already on", result.stdout)
-        _result, values = self._deliver(INTERFACE_OUTCOME="failure")
+        _result, values = self._deliver(INTERFACE="failed")
         self.assertEqual(values["committed"], "false", "a rerun with the kept interface adds nothing")
 
     def test_a_later_run_that_did_not_ask_for_the_interface_drops_it(self) -> None:
-        # Turning the interface off is no outage, so nothing stale stays behind: the step skipped (no service
-        # URL), or it ran and exited 0 without reading (source off).
+        # Turning the interface off (source off, no service URL, the step skipped) is no outage: nothing stale
+        # stays behind.
         interface = self.analysis.parent / "interface.json"
-        for outcome in ("skipped", "success"):
-            with self.subTest(outcome):
-                interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
-                self._push_code(f"with-{outcome}")
-                self._analysis(f"with {outcome}")
-                self._deliver(INTERFACE_OUTCOME="success")
-                interface.unlink()
-                self._push_code(f"without-{outcome}")
-                self._analysis(f"without {outcome}")
+        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
+        self._deliver(INTERFACE="read")
+        interface.unlink()
+        self._push_code("feature")
+        self._analysis("second")
 
-                _result, values = self._deliver(INTERFACE_OUTCOME=outcome)
+        _result, values = self._deliver(INTERFACE="off")
 
-                self.assertEqual((values["committed"], values["files_written"]), ("true", "3"))
-                files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
-                self.assertNotIn(".codeboarding/interface.json", files)
+        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"))
+        files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
+        self.assertNotIn(".codeboarding/interface.json", files)
 
     def test_in_place_never_commits_the_interface_to_the_code_branch(self) -> None:
         # Its sha would change on every push, and in_place would commit to the code branch every time.

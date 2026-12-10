@@ -1091,37 +1091,54 @@ def _interface_answer(path, body):
 
 
 class InterfaceRequestTests(unittest.TestCase):
-    def test_facts_the_analysis_takes_over_the_limit_are_fitted_again(self):
-        rng = random.Random(190)
-        statements = {f"src/m{i:02}.py": [[1, f"import {rng.randbytes(1500).hex()}"]] for i in range(20)}
-        paths = sorted(["package.json", *statements])
-        facts = {"version": 1, "paths": paths, "manifests": {"package.json": "{}"}, "statements": statements}
-        facts["left_out"] = []
-        analysis = json.dumps({"components": [{"component_id": rng.randbytes(20_000).hex()}]})
-        with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 40_000):
-            self.assertEqual(remote_features.interface_facts.fit(facts, 40_000), facts, "the facts alone fit")
-            data, sent = remote_features.interface_request("o/r", "S", ["v1"], analysis, facts)
-        self.assertLessEqual(len(data), 40_000)
-        body = json.loads(lzma.decompress(data))
-        expected = {"version": 1, "repo": "o/r", "sha": "S", "tags": ["v1"]}
-        self.assertEqual({key: body[key] for key in expected}, expected)
-        self.assertEqual(body["files"]["analysis.json"], analysis)
-        self.assertEqual(json.loads(body["files"]["facts.json"]), sent)
-        self.assertEqual(sent["paths"], paths, "every path is still sent")
-        self.assertTrue(sent["left_out"])
-        self.assertEqual(sorted(sent["statements"]) + sent["left_out"], sorted(statements), "code from the end")
+    """interface() cuts the facts until the whole request as sent fits, the analysis beside them included."""
 
-    def test_too_large_once_not_even_the_analysis_fits(self):
-        facts = {"version": 1, "paths": ["a.py"], "manifests": {}, "statements": {"a.py": [[1, "import x"]]}}
-        facts["left_out"] = []
-        analysis = json.dumps({"components": [{"component_id": random.Random(190).randbytes(2000).hex()}]})
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.checkout = Path(tmp.name)
+        _git(self.checkout, "init", "-q")
+        rng = random.Random(190)
+        self.code = {f"src/m{i:02}.py": f"import m{rng.randbytes(1500).hex()}\n" for i in range(20)}
+        _commit(self.checkout, {"package.json": "{}", **self.code})
+        self.component = rng.randbytes(20_000).hex()  # an analysis that takes room the facts alone had
+
+    def interface(self, limit: int) -> tuple[mock.Mock, dict]:
+        """The request interface() sends under a compressed limit of `limit`, and its facts."""
+        answer = json.dumps({"extractor": EXTRACTOR, "sha": "S"}).encode()
         with (
-            mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 1000),
-            mock.patch.object(remote_features.interface_facts, "fit", wraps=remote_features.interface_facts.fit) as fit,
-            self.assertRaises(remote_features.TooLarge),
+            mock.patch.object(
+                remote_features, "read_analysis", return_value=(_analysis([_component(self.component)]), {})
+            ),
+            mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", limit),
+            mock.patch.object(remote_features.interface_facts, "MAX_COMPRESSED_BYTES", limit),
+            mock.patch.object(remote_features, "_send", return_value=answer) as send,
+            mock.patch("builtins.print"),
         ):
-            remote_features.interface_request("o/r", "S", None, analysis, facts)
-        fit.assert_not_called()
+            remote_features.interface(
+                "https://service", {}, {"REPOSITORY": "o/r"}, self.checkout, "S", Path("a"), ["v1"]
+            )
+        return send, json.loads(json.loads(lzma.decompress(send.call_args.args[1]))["files"]["facts.json"])
+
+    def test_facts_the_analysis_takes_over_the_limit_are_cut_from_the_end(self):
+        facts_alone = len(lzma.compress(json.dumps(remote_features.interface_facts.collect(self.checkout)).encode()))
+        send, facts = self.interface(facts_alone + 5_000)
+        data = send.call_args.args[1]
+        self.assertLessEqual(len(data), facts_alone + 5_000)
+        body = json.loads(lzma.decompress(data))
+        self.assertEqual(
+            {key: body[key] for key in ("version", "repo", "sha", "tags")},
+            {"version": 1, "repo": "o/r", "sha": "S", "tags": ["v1"]},
+        )
+        self.assertIn(self.component, body["files"]["analysis.json"])
+        self.assertEqual(facts["paths"], sorted(["package.json", *self.code]), "every path is still sent")
+        self.assertTrue(facts["left_out"])
+        self.assertEqual(sorted(facts["statements"]) + facts["left_out"], sorted(self.code), "code from the end")
+        self.assertEqual(facts["manifests"], {"package.json": "{}"})
+
+    def test_too_large_when_not_even_the_analysis_fits(self):
+        with self.assertRaises(remote_features.TooLarge):
+            self.interface(1_000)
 
     def test_tags_are_one_sorted_page_or_none_when_github_does_not_give_them(self):
         env = {"REPOSITORY": "o/r", "GITHUB_TOKEN": "t", "GITHUB_GRAPHQL_URL": "https://api.example/graphql"}
@@ -1136,8 +1153,7 @@ class InterfaceRequestTests(unittest.TestCase):
         with mock.patch.object(remote_features, "_github", side_effect=OSError("down")), mock.patch("builtins.print"):
             self.assertIsNone(remote_features.repository_tags(env))
         facts = {"version": 1, "paths": [], "manifests": {}, "statements": {}, "left_out": []}
-        data, _ = remote_features.interface_request("o/r", "S", None, "{}", facts)
-        self.assertNotIn("tags", json.loads(lzma.decompress(data)), "unknown, not none")
+        self.assertNotIn("tags", remote_features.interface_request("o/r", "S", None, "{}", facts), "unknown, not none")
 
 
 class InterfaceSyncTests(unittest.TestCase):
@@ -1166,6 +1182,7 @@ class InterfaceSyncTests(unittest.TestCase):
             "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.example",
             "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
             "RUNNER_TEMP": str(root),
+            "GITHUB_OUTPUT": str(root / "github-output"),
         }
         stubs = (
             ("_bearer", {"Authorization": "Bearer oidc"}),
@@ -1177,13 +1194,19 @@ class InterfaceSyncTests(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def run_sync(self, respond, status: int):
-        """`status` is the exit code: 1 when it tried and got none, which tells delivery to keep the last one."""
+    def sync(self, env: dict, state: str) -> None:
+        """sync() exits 0 and sets the step output `interface` to `state`, which delivery reads."""
+        output = Path(env["GITHUB_OUTPUT"])
+        output.write_text("")
+        self.assertEqual(remote_features.sync(env), 0)
+        self.assertEqual(output.read_text(), f"interface={state}\n")
+
+    def run_sync(self, respond, state: str):
         service = _Server(respond)
         self.addCleanup(service.close)
         self.env["CLOSED_FUNCTIONS_URL"] = service.url
         with mock.patch("builtins.print") as printed:
-            self.assertEqual(remote_features.sync(self.env), status)
+            self.sync(self.env, state)
         return service, [str(call.args[0]) for call in printed.call_args_list if "nterface" in str(call.args[0])]
 
     def written(self) -> list[bytes]:
@@ -1191,7 +1214,7 @@ class InterfaceSyncTests(unittest.TestCase):
         return [path.read_bytes() for path in paths if path.exists()]
 
     def test_the_answer_is_written_as_sent_beside_the_analysis_and_into_the_staged_base(self):
-        service, _ = self.run_sync(_interface_answer, 0)
+        service, _ = self.run_sync(_interface_answer, "read")
         [request] = service.requests
         self.assertEqual((request["path"], request["headers"]["Authorization"]), ("/v1/interface", "Bearer oidc"))
         body = _sent(request)
@@ -1213,7 +1236,7 @@ class InterfaceSyncTests(unittest.TestCase):
         self.assertEqual(self.written(), [answer, answer])
         self.assertFalse((self.analysis / "interface.json").exists(), "never in the state a later run seeds from")
 
-    def test_every_failure_is_one_line_and_exits_1(self):
+    def test_every_try_that_gives_no_interface_is_one_line_and_failed(self):
         def slow(path, body):
             time.sleep(1)
             return _interface_answer(path, body)
@@ -1231,27 +1254,27 @@ class InterfaceSyncTests(unittest.TestCase):
         }
         for case, (respond, line) in cases.items():
             with self.subTest(case), mock.patch.object(remote_features, "INTERFACE_TIMEOUT", 0.2):
-                _service, printed = self.run_sync(respond, 1)
+                _service, printed = self.run_sync(respond, "failed")
                 self.assertEqual(self.written(), [])
                 self.assertEqual(len(printed), 1, printed)
                 self.assertTrue(printed[0].startswith(line), printed)
 
     def test_nothing_is_sent_without_a_url_source_or_an_oidc_token(self):
-        # Turning it off is no failure (exit 0), so the baseline drops its interface; a job without the token
-        # failed (exit 1), so the baseline keeps it.
+        # Turning it off is `off`, so the baseline drops its interface; a job without the token tried and got
+        # none, so the baseline keeps it.
         changes = (
-            ({"CLOSED_FUNCTIONS_URL": " "}, 0),
-            ({"CLOSED_FEATURES_SOURCE": "false"}, 0),
-            ({"ACTIONS_ID_TOKEN_REQUEST_URL": ""}, 1),
+            ({"CLOSED_FUNCTIONS_URL": " "}, "off"),
+            ({"CLOSED_FEATURES_SOURCE": "false"}, "off"),
+            ({"ACTIONS_ID_TOKEN_REQUEST_URL": ""}, "failed"),
         )
-        for change, status in changes:
+        for change, state in changes:
             env = {**self.env, "CLOSED_FUNCTIONS_URL": "http://127.0.0.1:9", **change}
             with (
                 self.subTest(change),
                 mock.patch.object(remote_features, "_send") as send,
                 mock.patch("builtins.print"),
             ):
-                self.assertEqual(remote_features.sync(env), status)
+                self.sync(env, state)
                 send.assert_not_called()
                 self.assertEqual(self.written(), [])
 

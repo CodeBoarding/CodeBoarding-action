@@ -155,10 +155,6 @@ MERGE_RISK_UNCHECKED = {
 }
 # The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
 MAX_MARKER_CHARS = 8_000
-# When the analysis beside the facts takes the interface request over MAX_COMPRESSED_BYTES, the facts are
-# fitted again to what the analysis leaves, a tenth less on each try, compressing the request up to
-# INTERFACE_COMPRESSIONS times in all.
-INTERFACE_COMPRESSIONS = 3
 # The service parses and calls no model; past this the run goes on without the interface.
 INTERFACE_TIMEOUT = 180
 # The newest hundred tag names, one page: the service keeps the versions they release for a package it
@@ -919,27 +915,10 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
 # --- Interface ------------------------------------------------------------------------------------
 
 
-def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str, facts: dict) -> tuple[bytes, dict]:
-    """The interface request, and the facts it sends. The facts fit the compressed limit alone; only when
-    the analysis beside them takes the request over it are they fitted again (interface_facts.fit) to what
-    the analysis leaves, a tenth under it on each try, since facts escaped inside the request compress a
-    little worse than alone. It is compressed at the preset the facts are measured at."""
-    body = {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags})}
-    budget = MAX_COMPRESSED_BYTES
-    for compressions in range(1, INTERFACE_COMPRESSIONS + 1):
-        request = {**body, "files": {"analysis.json": analysis, "facts.json": json.dumps(facts, separators=(",", ":"))}}
-        try:
-            return _encode(request, MAX_FEATURE_JSON_BYTES, "request", interface_facts.PRESET), facts
-        except TooLarge as error:
-            if error.fits is None or compressions == INTERFACE_COMPRESSIONS:
-                raise
-            if compressions == 1:
-                rest = json.dumps({**body, "files": {"analysis.json": analysis, "facts.json": ""}}).encode()
-                budget -= len(lzma.compress(rest, preset=interface_facts.PRESET))
-            budget = budget * 9 // 10
-            if budget <= 0 or not (facts["statements"] or facts["manifests"]):
-                raise  # the analysis alone is over, or there is nothing left to drop
-            facts = interface_facts.fit(facts, budget)
+def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str, facts: dict) -> dict:
+    """The interface request that carries `facts`, before it is encoded."""
+    files = {"analysis.json": analysis, "facts.json": json.dumps(facts, separators=(",", ":"))}
+    return {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags}), "files": files}
 
 
 def repository_tags(env: dict) -> list[str] | None:
@@ -977,8 +956,13 @@ def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: s
         ]
 
     analysis = json.dumps({"components": components(root)})
-    facts = interface_facts.collect(checkout, MAX_COMPRESSED_BYTES)
-    data, facts = interface_request(env["REPOSITORY"], sha, tags, analysis, facts)
+
+    def request(facts: dict) -> dict:
+        return interface_request(env["REPOSITORY"], sha, tags, analysis, facts)
+
+    # The facts are cut until the request as sent fits; when the analysis alone is over, encoding says so.
+    facts = interface_facts.collect(checkout, lambda facts: interface_facts.fits(request(facts)))
+    data = _encode(request(facts), interface_facts.MAX_JSON_BYTES, "request", interface_facts.PRESET)
     if left_out := facts["left_out"]:
         shown = ", ".join(left_out[:5]) + (", ..." if len(left_out) > 5 else "")
         print(
@@ -1132,32 +1116,36 @@ def sync(env: dict | None = None) -> int:
     """Sync's entry: the interface of the analysed commit, written beside the analysis directory for the
     baseline commit to carry, and into the staged base analysis that reviews forking there fetch. Never in
     the analysis directory itself: a state directory seeds later runs, which describe other commits. Only
-    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. A try that fails exits
-    1, which the step's outcome carries to delivery, so the baseline keeps its last interface; a workflow that
-    turned the interface off exits 0 having written nothing, so the baseline drops it."""
+    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. The step output
+    `interface` says what happened: `read`, `off` when the workflow turned it off, or `failed` when it tried
+    and got none (a refusal, a missing route, a request too large and an outage alike). Delivery keeps the
+    baseline's last interface on `failed`, or with no output at all, after a crash. Always exits 0."""
     env = dict(os.environ if env is None else env)
     service_url = env.get("CLOSED_FUNCTIONS_URL", "").strip()
-    if not service_url:
-        return 0
-    if not source_allowed(env):
+    state = "off"
+    if service_url and not source_allowed(env):
         _log_interface("interface", Skip("source is off for this workflow"))
-        return 0
-    try:
-        if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL") or not env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
-            raise Skip("the job cannot mint an OIDC token; add `id-token: write` to its permissions")
-        checkout, analysis_dir = Path(env["CHECKOUT_DIR"]), Path(env["ANALYSIS_DIR"])
-        sha = env["ANALYZED_SHA"]
-        answer = interface(
-            service_url, _bearer(env), env, checkout, sha, analysis_dir / "analysis.json", repository_tags(env)
-        )
-        directories = [analysis_dir.parent] + ([Path(env["STAGE_DIR"]) / "base"] if env.get("STAGE_DIR") else [])
-        for directory in directories:
-            if directory.is_dir():
-                (directory / INTERFACE_NAME).write_bytes(answer)
-        print(f"Interface: saved {INTERFACE_NAME} of {sha[:7]}.")
-    except Exception as error:
-        _log_interface("interface", error)
-        return 1
+    elif service_url:
+        state = "failed"
+        try:
+            if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL") or not env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
+                raise Skip("the job cannot mint an OIDC token; add `id-token: write` to its permissions")
+            checkout, analysis_dir = Path(env["CHECKOUT_DIR"]), Path(env["ANALYSIS_DIR"])
+            sha = env["ANALYZED_SHA"]
+            answer = interface(
+                service_url, _bearer(env), env, checkout, sha, analysis_dir / "analysis.json", repository_tags(env)
+            )
+            stage = [Path(env["STAGE_DIR"]) / "base"] if env.get("STAGE_DIR") else []
+            for directory in [analysis_dir.parent, *stage]:
+                if directory.is_dir():
+                    (directory / INTERFACE_NAME).write_bytes(answer)
+            print(f"Interface: saved {INTERFACE_NAME} of {sha[:7]}.")
+            state = "read"
+        except Exception as error:
+            _log_interface("interface", error)
+    if env.get("GITHUB_OUTPUT"):
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"interface={state}\n")
     return 0
 
 
