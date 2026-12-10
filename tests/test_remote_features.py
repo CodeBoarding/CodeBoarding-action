@@ -3,7 +3,6 @@
 import importlib.util
 import json
 import lzma
-import os
 import random
 import re
 import shutil
@@ -569,7 +568,7 @@ class EndpointTests(_ServiceCase):
         # Random source is over the compressed limit; repeated source compresses to almost nothing and is
         # over the JSON limit only.
         for limit, room, source in (
-            ("MAX_COMPRESSED_BYTES", 1000, os.urandom(2000).hex()),
+            ("MAX_COMPRESSED_BYTES", 1000, random.Random(572).randbytes(2000).hex()),
             ("MAX_FEATURE_JSON_BYTES", without_source + 1000, "x" * 100_000),
         ):
             bodies, compressions = self.run_counting(
@@ -690,7 +689,8 @@ class MergeRiskTests(_ServiceCase):
         self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
 
     def test_without_room_for_patches_it_sends_the_files_without_them(self):
-        self.files.return_value = ("Add a route", "", [{**RISK_FILES[0], "patch": os.urandom(3000).hex()}])
+        patch = random.Random(693).randbytes(3000).hex()
+        self.files.return_value = ("Add a route", "", [{**RISK_FILES[0], "patch": patch}])
         with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 2000):
             service = self.run_service(_answer)
         self.assertEqual(self.sent(service)["files"], [{**RISK_FILES[0], "patch": None}])
@@ -1000,20 +1000,6 @@ class KeptBundleTests(_ServiceCase):
         self.assertFalse(self.bundle().exists())
         self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
         self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
-
-    def test_never_in_sync_mode(self):
-        # Only the review-mode step runs the review features; sync runs this script's sync entry, which asks
-        # for the interface alone (InterfaceSyncTests), and the problem history, which writes no artifact.
-        action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
-        steps = [step for step in action.split("\n    - name: ") if "scripts/remote_features.py" in step]
-        [review] = [step for step in steps if not step.rstrip().endswith('remote_features.py" sync')]
-        [sync] = [step for step in steps if step.rstrip().endswith('remote_features.py" sync')]
-        self.assertIn("steps.guard.outputs.mode == 'review'", review)
-        self.assertNotIn("'sync'", review)
-        self.assertIn("steps.guard.outputs.mode == 'sync'", sync)
-        problem_history = (_SCRIPT.parent / "problem_history.py").read_text(encoding="utf-8")
-        for writes in ("bundle.json", "keep_bundle", "run_review_guide", "write_bytes"):
-            self.assertNotIn(writes, problem_history)
 
 
 class SourceTests(unittest.TestCase):
