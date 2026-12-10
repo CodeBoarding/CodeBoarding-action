@@ -91,7 +91,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
@@ -168,6 +168,8 @@ query($owner:String!,$name:String!){ repository(owner:$owner, name:$name){
   refs(refPrefix:"refs/tags/", first:100, orderBy:{field:TAG_COMMIT_DATE, direction:DESC}){ nodes{ name } } } }"""
 INTERFACE_NAME = "interface.json"
 INTERFACE_BASE_NAME = "interface.base.json"
+# Written beside the analysis directory when sync tried to read the interface and could not.
+INTERFACE_FAILED_NAME = "interface.failed"
 
 
 class Skip(Exception):
@@ -1132,14 +1134,17 @@ def sync(env: dict | None = None) -> int:
     """Sync's entry: the interface of the analysed commit, written beside the analysis directory for the
     baseline commit to carry, and into the staged base analysis that reviews forking there fetch. Never in
     the analysis directory itself: a state directory seeds later runs, which describe other commits. Only
-    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository."""
+    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. A try that fails
+    writes INTERFACE_FAILED_NAME beside the analysis directory instead, so the baseline keeps its last
+    interface; a workflow that turned the interface off writes neither, so the baseline drops it."""
     env = dict(os.environ if env is None else env)
+    service_url = env.get("CLOSED_FUNCTIONS_URL", "").strip()
+    if not service_url:
+        return 0
+    if not source_allowed(env):
+        _log_interface("interface", Skip("source is off for this workflow"))
+        return 0
     try:
-        service_url = env.get("CLOSED_FUNCTIONS_URL", "").strip()
-        if not service_url:
-            return 0
-        if not source_allowed(env):
-            raise Skip("source is off for this workflow")
         if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL") or not env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
             raise Skip("the job cannot mint an OIDC token; add `id-token: write` to its permissions")
         checkout, analysis_dir = Path(env["CHECKOUT_DIR"]), Path(env["ANALYSIS_DIR"])
@@ -1154,6 +1159,9 @@ def sync(env: dict | None = None) -> int:
         print(f"Interface: saved {INTERFACE_NAME} of {sha[:7]}.")
     except Exception as error:
         _log_interface("interface", error)
+        if env.get("ANALYSIS_DIR"):
+            with suppress(OSError):
+                (Path(env["ANALYSIS_DIR"]).parent / INTERFACE_FAILED_NAME).touch()
     return 0
 
 

@@ -1207,6 +1207,9 @@ class InterfaceSyncTests(unittest.TestCase):
         paths = (self.analysis.parent / "interface.json", self.staged / "interface.json")
         return [path.read_bytes() for path in paths if path.exists()]
 
+    def failed(self) -> bool:
+        return (self.analysis.parent / "interface.failed").exists()
+
     def test_the_answer_is_written_as_sent_beside_the_analysis_and_into_the_staged_base(self):
         service, _ = self.run_sync(_interface_answer)
         [request] = service.requests
@@ -1229,8 +1232,9 @@ class InterfaceSyncTests(unittest.TestCase):
         answer = _interface_answer("", request["body"])[1]
         self.assertEqual(self.written(), [answer, answer])
         self.assertFalse((self.analysis / "interface.json").exists(), "never in the state a later run seeds from")
+        self.assertFalse(self.failed())
 
-    def test_every_failure_is_one_line_and_writes_nothing(self):
+    def test_every_failure_is_one_line_and_marks_the_try_failed(self):
         def slow(path, body):
             time.sleep(1)
             return _interface_answer(path, body)
@@ -1248,19 +1252,23 @@ class InterfaceSyncTests(unittest.TestCase):
         }
         for case, (respond, line) in cases.items():
             with self.subTest(case), mock.patch.object(remote_features, "INTERFACE_TIMEOUT", 0.2):
+                (self.analysis.parent / "interface.failed").unlink(missing_ok=True)
                 _service, printed = self.run_sync(respond)
                 self.assertEqual(self.written(), [])
+                self.assertTrue(self.failed(), "the baseline keeps its last interface")
                 self.assertEqual(len(printed), 1, printed)
                 self.assertTrue(printed[0].startswith(line), printed)
 
     def test_nothing_is_sent_without_a_url_source_or_an_oidc_token(self):
+        # Turning it off is no failure, so the baseline drops its interface; a job without the token failed.
         changes = (
-            {"CLOSED_FUNCTIONS_URL": " "},
-            {"CLOSED_FEATURES_SOURCE": "false"},
-            {"ACTIONS_ID_TOKEN_REQUEST_URL": ""},
+            ({"CLOSED_FUNCTIONS_URL": " "}, False),
+            ({"CLOSED_FEATURES_SOURCE": "false"}, False),
+            ({"ACTIONS_ID_TOKEN_REQUEST_URL": ""}, True),
         )
-        for change in changes:
+        for change, failed in changes:
             env = {**self.env, "CLOSED_FUNCTIONS_URL": "http://127.0.0.1:9", **change}
+            (self.analysis.parent / "interface.failed").unlink(missing_ok=True)
             with (
                 self.subTest(change),
                 mock.patch.object(remote_features, "_send") as send,
@@ -1268,7 +1276,7 @@ class InterfaceSyncTests(unittest.TestCase):
             ):
                 self.assertEqual(remote_features.sync(env), 0)
                 send.assert_not_called()
-                self.assertEqual(self.written(), [])
+                self.assertEqual((self.written(), self.failed()), ([], failed))
 
 
 class InterfaceReviewTests(unittest.TestCase):

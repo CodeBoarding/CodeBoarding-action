@@ -112,14 +112,16 @@ from_codeboarding_baseline() {
 # whose REMOTE, BASE_SHA and emit_result it uses; always exits.
 save_to_codeboarding_baseline() {
   local branch="$BASELINE_BRANCH" tree="$RUNNER_TEMP/codeboarding-baseline-tree"
-  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files interface new_tree tip tip_source parent commit push_output now
+  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files interface failed new_tree tip tip_source parent commit push_output now
   git_dir="$(git rev-parse --absolute-git-dir)"
   rm -rf "$tree" "$index"
   mkdir -p "$tree"
   CHECKOUT_DIR="$tree" "$ACTION_PATH/scripts/action/install-sync.sh" > /dev/null
   # The analysed commit's interface, when this run read one: remote_features.py sync writes it beside the
-  # analysis directory, not in it, so it is never one a seed carried over from another commit.
+  # analysis directory, not in it, so it is never one a seed carried over from another commit. When it
+  # tried and could not, it writes interface.failed there instead.
   interface="$(dirname "$ANALYSIS_DIR")/interface.json"
+  failed="$(dirname "$ANALYSIS_DIR")/interface.failed"
   [ ! -f "$interface" ] || cp "$interface" "$tree/.codeboarding/interface.json"
   # Engine output is never edited; which commit it describes, and under which
   # configuration, lives here and in the commit's trailers only.
@@ -164,13 +166,15 @@ CodeBoarding-Config: $CFG_HASH")
         baseline_fail "$branch already exists and is not a CodeBoarding baseline branch, so sync will not write to it. Rename that branch, or set codeboarding_analysis_location: in_place."
       fi
       parent=(-p "$tip")
-      # A run that read no interface (the service down, say) keeps the branch's last one rather than
+      # A run whose interface step failed (the service down, say) keeps the branch's last one rather than
       # dropping it: other repositories' pull requests read it to find this one as a consumer. It names
-      # the commit it describes, so a reader can tell it is older than the analysis beside it. On a second
-      # try the tip is another commit, so a copy from the first goes when this tip holds none.
+      # the commit it describes, so a reader can tell it is older than the analysis beside it. A run that
+      # did not ask (the workflow turned it off) drops it. On a second try the tip is another commit, so a
+      # copy from the first goes when this tip holds none.
       if [ ! -f "$interface" ]; then
-        if git show "$tip:.codeboarding/interface.json" > "$tree/.codeboarding/interface.json" 2>/dev/null; then
-          echo "Interface: none read this run; keeping the one already on $branch."
+        if [ -f "$failed" ] &&
+          git show "$tip:.codeboarding/interface.json" > "$tree/.codeboarding/interface.json" 2>/dev/null; then
+          echo "Interface: reading it failed this run; keeping the one already on $branch."
         else
           rm -f "$tree/.codeboarding/interface.json"
         fi

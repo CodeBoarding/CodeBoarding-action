@@ -186,12 +186,13 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
         self.assertNotIn(".codeboarding/interface.json", files)
 
-    def test_a_later_run_that_read_no_interface_keeps_the_last_one(self) -> None:
+    def test_a_later_run_whose_interface_failed_keeps_the_last_one(self) -> None:
         # The service down for one sync must not drop this repository from other pull requests' cards.
         interface = self.analysis.parent / "interface.json"
         interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
         self._deliver()
         interface.unlink()
+        (self.analysis.parent / "interface.failed").touch()
         self._push_code("feature")
         self._analysis("second")
 
@@ -202,9 +203,24 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(
             git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"), '{"sha": "first", "entries": []}'
         )
-        self.assertIn("keeping the one already on", result.stdout)
+        self.assertIn("reading it failed this run; keeping the one already on", result.stdout)
         _result, values = self._deliver()
         self.assertEqual(values["committed"], "false", "a rerun with the kept interface adds nothing")
+
+    def test_a_later_run_that_did_not_ask_for_the_interface_drops_it(self) -> None:
+        # Turning the interface off (source off, no service URL) is no outage: nothing stale stays behind.
+        interface = self.analysis.parent / "interface.json"
+        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
+        self._deliver()
+        interface.unlink()
+        self._push_code("feature")
+        self._analysis("second")
+
+        _result, values = self._deliver()
+
+        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"))
+        files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
+        self.assertNotIn(".codeboarding/interface.json", files)
 
     def test_in_place_never_commits_the_interface_to_the_code_branch(self) -> None:
         # Its sha would change on every push, and in_place would commit to the code branch every time.
