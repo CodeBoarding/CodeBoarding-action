@@ -44,6 +44,23 @@ class WithAuthTests(unittest.TestCase):
         self.assertEqual(self._run().returncode, 0, "the second analysis step found no credentials")
         self.assertFalse(self.auth.exists())
 
+    def test_the_relay_log_goes_into_the_job_log_and_outlives_the_credentials(self) -> None:
+        line = "relay: POST /chat/completions -> 400 in 12 ms request_bytes=25 run_id=- scope=-"
+        # Anything but the relay's own lines stays out: a traceback can quote the Authorization header.
+        traceback = "Traceback (most recent call last):\nValueError: Invalid header value b'Bearer token~codeboarding-license~key'\n"
+        (self.auth / "relay.log").write_text(line + "\n" + traceback, encoding="utf-8")
+        result = self._run()
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, f"::group::CodeBoarding relay log\n{line}\n::endgroup::\n")
+        self.assertFalse(self.auth.exists())
+        # The copy the failure report reads.
+        self.assertEqual((self.runner_temp / "codeboarding-relay.log").read_text(encoding="utf-8"), line + "\n")
+        # An empty log, every request answered, prints nothing.
+        self.setUp()
+        (self.auth / "relay.log").touch()
+        self.assertEqual(self._run().stdout, "")
+        self.assertFalse((self.runner_temp / "codeboarding-relay.log").exists())
+
 
 class ActionWiringTests(unittest.TestCase):
     def _steps(self) -> list[str]:
@@ -71,7 +88,25 @@ class ActionWiringTests(unittest.TestCase):
         cleanup = self._steps()[names.index("Remove analysis credentials")]
         self.assertIn("clear-auth.sh", cleanup)
         self.assertIn("always()", cleanup)
+        self.assertNotIn("mode ==", cleanup, "sync's relay log needs printing too")
         self.assertGreater(names.index("Remove analysis credentials"), names.index("Analyze pull request"))
+
+    def test_a_failed_or_cancelled_run_is_reported(self) -> None:
+        names = [s.splitlines()[0] for s in self._steps()]
+        report = self._steps()[names.index("Report the failed run to CodeBoarding")]
+        # Without a status function GitHub adds success(), and the step never runs after a failure.
+        self.assertIn("if: (failure() || cancelled()) && ", report)
+        self.assertIn("continue-on-error: true", report)
+        # After the relay has stopped and clear-auth.sh has copied its log.
+        self.assertGreater(
+            names.index("Report the failed run to CodeBoarding"), names.index("Remove analysis credentials")
+        )
+        ids = set(re.findall(r"^      id: (\S+)$", ACTION, re.MULTILINE))
+        listed = re.findall(r"steps\.(\w+)\.outcome == 'failure' && '(\w+)'", report)
+        self.assertIn(("review_analyze", "review_analyze"), listed)
+        for step_id, reported in listed:
+            self.assertIn(step_id, ids)
+            self.assertEqual(step_id, reported)
 
 
 if __name__ == "__main__":

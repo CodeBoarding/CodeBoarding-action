@@ -278,6 +278,20 @@ When your CodeBoarding quota is exhausted, the failure reason links to
 weekly reset. If CodeBoarding's hosted provider runs out of quota, the failure reason identifies
 a CodeBoarding service issue. Own-provider quota failures retain their provider billing guidance.
 
+### Failed runs
+
+On the hosted tiers, each request CodeBoarding's proxy refuses, or the relay on the runner cannot
+forward, is one line in the job log's `CodeBoarding relay log` group: its status, run id, scope,
+AWS and OpenRouter request ids, and the error's message, code and type.
+
+When a run fails or is cancelled after the engine is installed, the action sends CodeBoarding one
+`action_run_failed` event through the engine's own usage telemetry: the run id, status, mode, tier,
+failed steps, failure reason (500 characters at most), action version, triggering event, runner,
+and the statuses and errors the relay saw. Never code, prompts, file paths or credentials. Its
+`run_id` is `gh-<run>-<attempt>`; the engine's own events carry `gh-<run>-<attempt>-<role>`, so
+they join by prefix. `DO_NOT_TRACK: 1` or `CODEBOARDING_TELEMETRY: false` in the step's or job's
+`env:` turns it off, with the engine's own events.
+
 ## Model selection
 
 All model inputs are optional and are passed directly to Core. The action checks one thing: with
