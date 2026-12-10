@@ -104,8 +104,9 @@ import interface_facts  # noqa: E402
 # base64, and a compressed body goes through base64 on the way in: 4.5 MB of it arrives, and 5 MB is
 # refused with a 413. Decompressed, the service refuses a feature request over 256 MiB and a problem
 # history request over 32 MiB: MAX_BUNDLE_BYTES and MAX_BRIEFING_BYTES in licensing-aws
-# closed_functions/handler.py.
-MAX_COMPRESSED_BYTES = 4_300_000
+# closed_functions/handler.py. The compressed limit is the one facts.json is defined against too, so it is
+# kept with the facts.
+MAX_COMPRESSED_BYTES = interface_facts.MAX_COMPRESSED_BYTES
 MAX_FEATURE_JSON_BYTES = 256 * 1024 * 1024
 MAX_BRIEFING_JSON_BYTES = 32 * 1024 * 1024
 # Changed files whose contents are sent at both commits; past this a feature reads diffs only.
@@ -153,8 +154,9 @@ MERGE_RISK_UNCHECKED = {
 }
 # The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
 MAX_MARKER_CHARS = 8_000
-# A request whose facts and analysis together are over MAX_COMPRESSED_BYTES fits its facts again to what the
-# ratio it measured says is left, up to INTERFACE_COMPRESSIONS times in all.
+# When the analysis beside the facts takes the interface request over MAX_COMPRESSED_BYTES, the facts are
+# fitted again to what the analysis leaves, a tenth less on each try, compressing the request up to
+# INTERFACE_COMPRESSIONS times in all.
 INTERFACE_COMPRESSIONS = 3
 # The service parses and calls no model; past this the run goes on without the interface.
 INTERFACE_TIMEOUT = 180
@@ -920,19 +922,19 @@ def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str
     """The interface request, and the facts it sends. The facts fit the compressed limit alone; only when
     the analysis beside them takes the request over it are they fitted again (interface_facts.fit) to what
     the analysis leaves, a tenth under it on each try, since facts escaped inside the request compress a
-    little worse than alone. It is compressed at MERGE_RISK_PRESET, since this request is not kept either."""
+    little worse than alone. It is compressed at the preset the facts are measured at."""
     body = {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags})}
     budget = MAX_COMPRESSED_BYTES
     for compressions in range(1, INTERFACE_COMPRESSIONS + 1):
         request = {**body, "files": {"analysis.json": analysis, "facts.json": json.dumps(facts, separators=(",", ":"))}}
         try:
-            return _encode(request, MAX_FEATURE_JSON_BYTES, "request", MERGE_RISK_PRESET), facts
+            return _encode(request, MAX_FEATURE_JSON_BYTES, "request", interface_facts.PRESET), facts
         except TooLarge as error:
             if error.fits is None or compressions == INTERFACE_COMPRESSIONS:
                 raise
             if compressions == 1:
                 rest = json.dumps({**body, "files": {"analysis.json": analysis, "facts.json": ""}}).encode()
-                budget -= len(lzma.compress(rest, preset=MERGE_RISK_PRESET))
+                budget -= len(lzma.compress(rest, preset=interface_facts.PRESET))
             budget = budget * 9 // 10
             if budget <= 0 or not (facts["statements"] or facts["manifests"]):
                 raise  # the analysis alone is over, or there is nothing left to drop

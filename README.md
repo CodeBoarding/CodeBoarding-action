@@ -215,7 +215,7 @@ hidden line of the review comment, `<!-- codeboarding:merge_risk {json} -->`, wh
 platform's dashboard reads. When the request fails, or the pull request moved on to a newer head
 during the run, neither is written and the run logs one notice.
 
-Architecture receives optional `source.json`: tracked Python, JavaScript/TypeScript
+Only architecture receives optional `source.json`: tracked Python, JavaScript/TypeScript
 and C# files (`.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.cs`, `.csproj`), excluding
 dependency/build directories, docs/public/fixtures, minified JS and TypeScript declarations.
 Symlinks are not read. Individual files are capped at 300 KB and source at 16 MB. If adding
