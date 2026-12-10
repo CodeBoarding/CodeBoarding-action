@@ -14,12 +14,13 @@ service answers with size and tests alone and says its checklist did not run.
 
 The interface (what a commit provides to and requires from other repositories) is stored as
 closed/interface.json, the service's answer byte for byte, and the merge base's as
-closed/interface.base.json when the base analysis carries none of that commit from the same extractor.
+closed/interface.base.json, copied from the base analysis when that carries the commit's from the same
+extractor.
 Its request sends the component tree (which component holds each file), the repository's newest tag
 names and facts.json: the manifests, the import, package and namespace statements and the tracked paths
 the service reads, collected by interface_facts.py, never a function body. Sync saves the analysed
 commit's beside the analysis directory, for the baseline commit to carry. Without source, or when the
-service refuses the caller, it is skipped.
+service refuses the caller or has no such route, it is skipped.
 
 What a request sends
 --------------------
@@ -90,7 +91,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
@@ -104,8 +105,9 @@ import interface_facts  # noqa: E402
 # base64, and a compressed body goes through base64 on the way in: 4.5 MB of it arrives, and 5 MB is
 # refused with a 413. Decompressed, the service refuses a feature request over 256 MiB and a problem
 # history request over 32 MiB: MAX_BUNDLE_BYTES and MAX_BRIEFING_BYTES in licensing-aws
-# closed_functions/handler.py.
-MAX_COMPRESSED_BYTES = 4_300_000
+# closed_functions/handler.py. The compressed limit is the one facts.json is defined against too, so it is
+# kept with the facts.
+MAX_COMPRESSED_BYTES = interface_facts.MAX_COMPRESSED_BYTES
 MAX_FEATURE_JSON_BYTES = 256 * 1024 * 1024
 MAX_BRIEFING_JSON_BYTES = 32 * 1024 * 1024
 # Changed files whose contents are sent at both commits; past this a feature reads diffs only.
@@ -153,8 +155,9 @@ MERGE_RISK_UNCHECKED = {
 }
 # The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
 MAX_MARKER_CHARS = 8_000
-# A request whose facts and analysis together are over MAX_COMPRESSED_BYTES fits its facts again to what the
-# ratio it measured says is left, up to INTERFACE_COMPRESSIONS times in all.
+# When the analysis beside the facts takes the interface request over MAX_COMPRESSED_BYTES, the facts are
+# fitted again to what the analysis leaves, a tenth less on each try, compressing the request up to
+# INTERFACE_COMPRESSIONS times in all.
 INTERFACE_COMPRESSIONS = 3
 # The service parses and calls no model; past this the run goes on without the interface.
 INTERFACE_TIMEOUT = 180
@@ -165,6 +168,8 @@ query($owner:String!,$name:String!){ repository(owner:$owner, name:$name){
   refs(refPrefix:"refs/tags/", first:100, orderBy:{field:TAG_COMMIT_DATE, direction:DESC}){ nodes{ name } } } }"""
 INTERFACE_NAME = "interface.json"
 INTERFACE_BASE_NAME = "interface.base.json"
+# Written beside the analysis directory when sync tried to read the interface and could not.
+INTERFACE_FAILED_NAME = "interface.failed"
 
 
 class Skip(Exception):
@@ -920,19 +925,19 @@ def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str
     """The interface request, and the facts it sends. The facts fit the compressed limit alone; only when
     the analysis beside them takes the request over it are they fitted again (interface_facts.fit) to what
     the analysis leaves, a tenth under it on each try, since facts escaped inside the request compress a
-    little worse than alone. It is compressed at MERGE_RISK_PRESET, since this request is not kept either."""
+    little worse than alone. It is compressed at the preset the facts are measured at."""
     body = {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags})}
     budget = MAX_COMPRESSED_BYTES
     for compressions in range(1, INTERFACE_COMPRESSIONS + 1):
         request = {**body, "files": {"analysis.json": analysis, "facts.json": json.dumps(facts, separators=(",", ":"))}}
         try:
-            return _encode(request, MAX_FEATURE_JSON_BYTES, "request", MERGE_RISK_PRESET), facts
+            return _encode(request, MAX_FEATURE_JSON_BYTES, "request", interface_facts.PRESET), facts
         except TooLarge as error:
             if error.fits is None or compressions == INTERFACE_COMPRESSIONS:
                 raise
             if compressions == 1:
                 rest = json.dumps({**body, "files": {"analysis.json": analysis, "facts.json": ""}}).encode()
-                budget -= len(lzma.compress(rest, preset=MERGE_RISK_PRESET))
+                budget -= len(lzma.compress(rest, preset=interface_facts.PRESET))
             budget = budget * 9 // 10
             if budget <= 0 or not (facts["statements"] or facts["manifests"]):
                 raise  # the analysis alone is over, or there is nothing left to drop
@@ -956,7 +961,7 @@ def repository_tags(env: dict) -> list[str] | None:
 
 def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: str, analysis_path: Path, tags) -> bytes:
     """The interface.json of the commit checked out at `checkout`, as the bytes the service answered, which
-    are the same for an unchanged repository. Skip when the service refuses the caller."""
+    are the same for an unchanged repository. Skip when the service refuses the caller or has no such route."""
 
     # The service reads only which component holds each file, so the rest of the analysis stays here.
     root, sub_analyses = read_analysis(analysis_path)
@@ -984,6 +989,8 @@ def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: s
     try:
         answer = _send(f"{service_url.rstrip('/')}/v1/interface", data, headers, INTERFACE_TIMEOUT)
     except HTTPError as error:
+        if error.code == 404:
+            raise Skip("the service at review_guide_url has no /v1/interface route (404)") from error
         reason = f"the service answered {error.code}: {_error_message(error) or error.reason}"
         raise (Skip if error.code in (401, 402, 403) else RuntimeError)(reason) from error
     document = json.loads(answer)
@@ -1032,8 +1039,9 @@ def _worktree(env: dict, sha: str):
 
 def run_interface(service_url: str, headers: dict, env: dict, artifact: Path, metadata: dict) -> None:
     """The interface at the head, saved as closed/interface.json, and at the merge base as
-    closed/interface.base.json unless the base analysis already carries that commit's interface from the
-    same extractor (sync saves it there). A failure is one line in the log and writes neither."""
+    closed/interface.base.json: a copy of the one the base analysis carries when it is that commit's from the
+    same extractor (sync saves it there), else read from the service. A failure is one line in the log and
+    writes neither."""
     what = "interface"
     try:
         if not source_allowed(env):
@@ -1047,19 +1055,22 @@ def run_interface(service_url: str, headers: dict, env: dict, artifact: Path, me
         print(f"Interface: saved closed/{INTERFACE_NAME}.")
         what = "base interface"
         base_sha = metadata.get("merge_base_sha") or metadata.get("base_sha")
+        if not base_sha:
+            raise Skip("the review's metadata names no merge base")
+        extractor = json.loads(head)["extractor"]
         try:
-            saved = json.loads((base_analysis.parent / INTERFACE_NAME).read_bytes())
+            base = (base_analysis.parent / INTERFACE_NAME).read_bytes()
+            saved = json.loads(base)
         except (OSError, ValueError):
             saved = None
-        extractor = json.loads(head)["extractor"]
         if isinstance(saved, dict) and saved.get("sha") == base_sha and saved.get("extractor") == extractor:
-            return
-        with _worktree(env, base_sha) as checkout:
-            base = interface(service_url, headers, env, checkout, base_sha, base_analysis, tags)
+            source = "copied from the baseline"
+        else:
+            with _worktree(env, base_sha) as checkout:
+                base = interface(service_url, headers, env, checkout, base_sha, base_analysis, tags)
+            source = f"the baseline had none of {base_sha[:7]} from {extractor}"
         (artifact / "closed" / INTERFACE_BASE_NAME).write_bytes(base)
-        print(
-            f"Interface: saved closed/{INTERFACE_BASE_NAME}: the baseline had none of {base_sha[:7]} from {extractor}."
-        )
+        print(f"Interface: saved closed/{INTERFACE_BASE_NAME}: {source}.")
     except Exception as error:
         _log_interface(what, error)
 
@@ -1123,14 +1134,17 @@ def sync(env: dict | None = None) -> int:
     """Sync's entry: the interface of the analysed commit, written beside the analysis directory for the
     baseline commit to carry, and into the staged base analysis that reviews forking there fetch. Never in
     the analysis directory itself: a state directory seeds later runs, which describe other commits. Only
-    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository."""
+    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. A try that fails
+    writes INTERFACE_FAILED_NAME beside the analysis directory instead, so the baseline keeps its last
+    interface; a workflow that turned the interface off writes neither, so the baseline drops it."""
     env = dict(os.environ if env is None else env)
+    service_url = env.get("CLOSED_FUNCTIONS_URL", "").strip()
+    if not service_url:
+        return 0
+    if not source_allowed(env):
+        _log_interface("interface", Skip("source is off for this workflow"))
+        return 0
     try:
-        service_url = env.get("CLOSED_FUNCTIONS_URL", "").strip()
-        if not service_url:
-            return 0
-        if not source_allowed(env):
-            raise Skip("source is off for this workflow")
         if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL") or not env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
             raise Skip("the job cannot mint an OIDC token; add `id-token: write` to its permissions")
         checkout, analysis_dir = Path(env["CHECKOUT_DIR"]), Path(env["ANALYSIS_DIR"])
@@ -1145,6 +1159,9 @@ def sync(env: dict | None = None) -> int:
         print(f"Interface: saved {INTERFACE_NAME} of {sha[:7]}.")
     except Exception as error:
         _log_interface("interface", error)
+        if env.get("ANALYSIS_DIR"):
+            with suppress(OSError):
+                (Path(env["ANALYSIS_DIR"]).parent / INTERFACE_FAILED_NAME).touch()
     return 0
 
 

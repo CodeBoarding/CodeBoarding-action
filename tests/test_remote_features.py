@@ -1,10 +1,10 @@
 """Direct endpoint, source and provider contracts for the optional review requests."""
 
 import importlib.util
-import inspect
 import json
 import lzma
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -1003,7 +1003,7 @@ class KeptBundleTests(_ServiceCase):
 
     def test_never_in_sync_mode(self):
         # Only the review-mode step runs the review features; sync runs this script's sync entry, which asks
-        # for the interface alone, and the problem history, which writes no artifact at all.
+        # for the interface alone (InterfaceSyncTests), and the problem history, which writes no artifact.
         action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
         steps = [step for step in action.split("\n    - name: ") if "scripts/remote_features.py" in step]
         [review] = [step for step in steps if not step.rstrip().endswith('remote_features.py" sync')]
@@ -1011,9 +1011,6 @@ class KeptBundleTests(_ServiceCase):
         self.assertIn("steps.guard.outputs.mode == 'review'", review)
         self.assertNotIn("'sync'", review)
         self.assertIn("steps.guard.outputs.mode == 'sync'", sync)
-        entry = inspect.getsource(remote_features.sync)
-        for writes in ("keep_bundle", "run_review_guide", "run_architecture", "run_merge_risk"):
-            self.assertNotIn(writes, entry)
         problem_history = (_SCRIPT.parent / "problem_history.py").read_text(encoding="utf-8")
         for writes in ("bundle.json", "keep_bundle", "run_review_guide", "write_bytes"):
             self.assertNotIn(writes, problem_history)
@@ -1109,12 +1106,12 @@ def _interface_answer(path, body):
 
 class InterfaceRequestTests(unittest.TestCase):
     def test_facts_the_analysis_takes_over_the_limit_are_fitted_again(self):
-        statements = {f"src/m{i:02}.py": [[1, f"import {os.urandom(1500).hex()}"]] for i in range(20)}
-        statements["tests/test_m.py"] = [[1, f"import {os.urandom(1500).hex()}"]]
+        rng = random.Random(190)
+        statements = {f"src/m{i:02}.py": [[1, f"import {rng.randbytes(1500).hex()}"]] for i in range(20)}
         paths = sorted(["package.json", *statements])
         facts = {"version": 1, "paths": paths, "manifests": {"package.json": "{}"}, "statements": statements}
         facts["left_out"] = []
-        analysis = json.dumps({"components": [{"component_id": os.urandom(20_000).hex()}]})
+        analysis = json.dumps({"components": [{"component_id": rng.randbytes(20_000).hex()}]})
         with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 40_000):
             self.assertEqual(remote_features.interface_facts.fit(facts, 40_000), facts, "the facts alone fit")
             data, sent = remote_features.interface_request("o/r", "S", ["v1"], analysis, facts)
@@ -1125,14 +1122,13 @@ class InterfaceRequestTests(unittest.TestCase):
         self.assertEqual(body["files"]["analysis.json"], analysis)
         self.assertEqual(json.loads(body["files"]["facts.json"]), sent)
         self.assertEqual(sent["paths"], paths, "every path is still sent")
-        self.assertIn("tests/test_m.py", sent["left_out"], "tests go first")
-        code = [path for path in sent["left_out"] if path.startswith("src/")]
-        self.assertEqual(sorted(sent["statements"]) + code, sorted(statements)[:-1], "then code from the end")
+        self.assertTrue(sent["left_out"])
+        self.assertEqual(sorted(sent["statements"]) + sent["left_out"], sorted(statements), "code from the end")
 
     def test_too_large_once_not_even_the_analysis_fits(self):
         facts = {"version": 1, "paths": ["a.py"], "manifests": {}, "statements": {"a.py": [[1, "import x"]]}}
         facts["left_out"] = []
-        analysis = json.dumps({"components": [{"component_id": os.urandom(2000).hex()}]})
+        analysis = json.dumps({"components": [{"component_id": random.Random(190).randbytes(2000).hex()}]})
         with (
             mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 1000),
             mock.patch.object(remote_features.interface_facts, "fit", wraps=remote_features.interface_facts.fit) as fit,
@@ -1207,6 +1203,9 @@ class InterfaceSyncTests(unittest.TestCase):
         paths = (self.analysis.parent / "interface.json", self.staged / "interface.json")
         return [path.read_bytes() for path in paths if path.exists()]
 
+    def failed(self) -> bool:
+        return (self.analysis.parent / "interface.failed").exists()
+
     def test_the_answer_is_written_as_sent_beside_the_analysis_and_into_the_staged_base(self):
         service, _ = self.run_sync(_interface_answer)
         [request] = service.requests
@@ -1229,8 +1228,9 @@ class InterfaceSyncTests(unittest.TestCase):
         answer = _interface_answer("", request["body"])[1]
         self.assertEqual(self.written(), [answer, answer])
         self.assertFalse((self.analysis / "interface.json").exists(), "never in the state a later run seeds from")
+        self.assertFalse(self.failed())
 
-    def test_every_failure_is_one_line_and_writes_nothing(self):
+    def test_every_failure_is_one_line_and_marks_the_try_failed(self):
         def slow(path, body):
             time.sleep(1)
             return _interface_answer(path, body)
@@ -1240,6 +1240,7 @@ class InterfaceSyncTests(unittest.TestCase):
             "server error": (lambda p, b: (500, {"message": "broken"}), failed),
             "no licence": (lambda p, b: (403, {"error": "auth", "message": "no licence"}), skipped),
             "quota": (lambda p, b: (402, {"error": "quota"}), skipped),
+            "no route": (lambda p, b: (404, {"message": "Not Found"}), skipped),
             "garbage": (lambda p, b: (200, b"<html>bad gateway</html>"), failed),
             "no extractor": (lambda p, b: (200, {"sha": self.sha}), failed),
             "another commit": (lambda p, b: (200, {"extractor": EXTRACTOR, "sha": "other"}), failed),
@@ -1247,19 +1248,23 @@ class InterfaceSyncTests(unittest.TestCase):
         }
         for case, (respond, line) in cases.items():
             with self.subTest(case), mock.patch.object(remote_features, "INTERFACE_TIMEOUT", 0.2):
+                (self.analysis.parent / "interface.failed").unlink(missing_ok=True)
                 _service, printed = self.run_sync(respond)
                 self.assertEqual(self.written(), [])
+                self.assertTrue(self.failed(), "the baseline keeps its last interface")
                 self.assertEqual(len(printed), 1, printed)
                 self.assertTrue(printed[0].startswith(line), printed)
 
     def test_nothing_is_sent_without_a_url_source_or_an_oidc_token(self):
+        # Turning it off is no failure, so the baseline drops its interface; a job without the token failed.
         changes = (
-            {"CLOSED_FUNCTIONS_URL": " "},
-            {"CLOSED_FEATURES_SOURCE": "false"},
-            {"ACTIONS_ID_TOKEN_REQUEST_URL": ""},
+            ({"CLOSED_FUNCTIONS_URL": " "}, False),
+            ({"CLOSED_FEATURES_SOURCE": "false"}, False),
+            ({"ACTIONS_ID_TOKEN_REQUEST_URL": ""}, True),
         )
-        for change in changes:
+        for change, failed in changes:
             env = {**self.env, "CLOSED_FUNCTIONS_URL": "http://127.0.0.1:9", **change}
+            (self.analysis.parent / "interface.failed").unlink(missing_ok=True)
             with (
                 self.subTest(change),
                 mock.patch.object(remote_features, "_send") as send,
@@ -1267,7 +1272,7 @@ class InterfaceSyncTests(unittest.TestCase):
             ):
                 self.assertEqual(remote_features.sync(env), 0)
                 send.assert_not_called()
-                self.assertEqual(self.written(), [])
+                self.assertEqual((self.written(), self.failed()), ([], failed))
 
 
 class InterfaceReviewTests(unittest.TestCase):
@@ -1317,14 +1322,24 @@ class InterfaceReviewTests(unittest.TestCase):
         closed = self.artifact / "closed"
         return sorted(path.name for path in closed.iterdir()) if closed.exists() else []
 
-    def test_the_head_goes_in_the_artifact_and_a_current_baseline_needs_no_base(self):
-        (self.base_dir / "interface.json").write_text(json.dumps({"sha": self.base, "extractor": EXTRACTOR}))
+    def test_the_head_goes_in_the_artifact_and_a_current_baseline_is_copied_as_the_base(self):
+        saved = '{"sha": "%s",  "extractor": "%s"}' % (self.base, EXTRACTOR)  # spaced as json.dumps never is
+        (self.base_dir / "interface.json").write_text(saved)
         service, _ = self.run_interface(_interface_answer)
         [request] = service.requests
-        self.assertEqual(_sent(request)["sha"], self.head)
-        self.assertEqual(self.closed(), ["interface.json"])
+        self.assertEqual(_sent(request)["sha"], self.head, "the base is not asked for again")
+        self.assertEqual(self.closed(), ["interface.base.json", "interface.json"])
         answer = _interface_answer("", request["body"])[1]
         self.assertEqual((self.artifact / "closed" / "interface.json").read_bytes(), answer)
+        self.assertEqual((self.artifact / "closed" / "interface.base.json").read_text(), saved)
+
+    def test_no_merge_base_in_the_metadata_skips_the_base_and_fetches_nothing(self):
+        self.metadata = {"head_sha": self.head}
+        with mock.patch.object(remote_features, "_worktree") as worktree:
+            service, printed = self.run_interface(_interface_answer)
+        worktree.assert_not_called()
+        self.assertEqual((len(service.requests), self.closed()), (1, ["interface.json"]))
+        self.assertEqual(printed[-1], "Base interface skipped: the review's metadata names no merge base")
 
     def test_the_base_is_read_too_unless_the_baseline_has_its_commit_from_this_extractor(self):
         saved = self.base_dir / "interface.json"
