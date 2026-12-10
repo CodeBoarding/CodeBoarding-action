@@ -296,14 +296,13 @@ On GitHub Enterprise Server the artifact is not uploaded.
 
 Or let the run send it: with `share_diagnostics: 'true'` (off by default), a run on `llm: hosted`
 or `license` that fails also sends that bundle to CodeBoarding, with the run's OIDC token like its
-LLM calls, and the failure comment and job summary say the id it was stored under. What is sent:
-Core's log files, which name files, components, timings and errors and do not log prompts or
-credentials, though an error from the model provider is logged as the provider returned it, and a
-moderation refusal quotes the input it flagged; the relay log, which keeps an error's message and
-code, never a request body; and `failure.json`. No analysis output, no source files. At most 4 MB compressed: past
+LLM calls. A cancelled run sends nothing, since a cancellation is not necessarily a problem. The
+job log and job summary say the id the bundle was stored under, and so does the failure comment in
+review mode. What is sent is exactly the artifact described above. At most 4 MB compressed: past
 that, Core's rotated older logs are left out first, oldest first, then every log keeps the same
-length of its end. Runs on your own provider key skip it with a note. Sharing needs
-`id-token: write`, like hosted credentials. Sending never fails the run.
+length of its end. A file that cannot be read is left out and named in a warning. Runs on your own
+provider key skip it with a note. Sharing needs `id-token: write`, like hosted credentials.
+Sending never fails the run.
 
 ## Model selection
 

@@ -51,7 +51,16 @@ def bundle(directory: Path) -> bytes:
     end, the longest that fits: a failure is at the end of a log, and the newest log is
     one of these. failure.json and relay.log are never cut.
     """
-    files = {p.relative_to(directory).as_posix(): p.read_bytes() for p in sorted(directory.rglob("*")) if p.is_file()}
+    files, unreadable = {}, []
+    for path in sorted(directory.rglob("*")):
+        if path.is_file():
+            name = path.relative_to(directory).as_posix()
+            try:
+                files[name] = path.read_bytes()
+            except OSError:
+                unreadable.append(name)
+    if unreadable:
+        print(f"::warning::Left out of the shared diagnostics, as they could not be read: {', '.join(unreadable)}")
     # A file's own compressed size is about what it adds to the archive: one pass says how
     # many backups to leave out without packing the archive once per backup. The margin
     # covers tar headers.
@@ -138,9 +147,12 @@ def main() -> int:
         try:
             shared_id = share(Path(os.environ["DIAGNOSTICS_DIR"]), os.environ["RUN_ID"], config)
         except HTTPError as error:
-            with error:
-                body = oidc_relay._logged_body(error.read())
-            print(f"::warning::Could not share the diagnostics with CodeBoarding: HTTP {error.code} {json.dumps(body)}")
+            try:
+                with error:
+                    body = json.dumps(oidc_relay._logged_body(error.read()))
+            except (OSError, HTTPException) as unread:
+                body = f"(the answer could not be read: {unread})"
+            print(f"::warning::Could not share the diagnostics with CodeBoarding: HTTP {error.code} {body}")
             return 0
         except (RuntimeError, URLError, OSError, HTTPException, ValueError, KeyError, TypeError) as error:
             print(f"::warning::Could not share the diagnostics with CodeBoarding: {error}")

@@ -169,6 +169,10 @@ class DiagnosticsWiringTests(unittest.TestCase):
             for name in names[names.index("Collect diagnostics") :]
             if name == "Collect diagnostics" or re.search(r"\n      if: .*steps\.\w*diagnostics\.", steps[name])
         ]
+        # Except sharing, which a cancellation must not spend the weekly upload limit on.
+        chain.remove("Share diagnostics with CodeBoarding")
+        self.assertIn("\n      if: failure() && ", steps["Share diagnostics with CodeBoarding"])
+        self.assertNotIn("cancelled()", steps["Share diagnostics with CodeBoarding"])
         self.assertIn("Upload diagnostics", chain)
         self.assertIn("Point the job summary at the diagnostics", chain)
         for name in chain:
@@ -182,6 +186,10 @@ class DiagnosticsWiringTests(unittest.TestCase):
         self.assertLess(list(_steps()).index("Upload diagnostics"), list(_steps()).index("Post review failure"))
 
 
+# The shape licensing-aws gives it: diagnostics/<repository>/<run id>/<UTC time>.tar.gz.
+SHARED_ID = "diagnostics/acme/widgets/gh-42-2/20261210T120000.123456Z.tar.gz"
+
+
 class _Proxy(BaseHTTPRequestHandler):
     """Answers the OIDC token request and the diagnostics upload, as GitHub and the proxy do."""
 
@@ -193,9 +201,23 @@ class _Proxy(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.received.append((self.headers, self.rfile.read(int(self.headers["Content-Length"]))))
+        if self.status == 502:
+            # An error answer cut short.
+            self.send_response(502)
+            self.send_header("Content-Length", "100")
+            self.end_headers()
+            self.wfile.write(b'{"error"')
+            self.close_connection = True
+            return
         self._answer(
             self.status,
-            b'{"id": "diagnostics/gh-42-2/abc.tar.gz"}' if self.status == 201 else b'{"error": "too large"}',
+            (
+                json.dumps({"id": SHARED_ID})
+                if self.status == 201
+                else json.dumps(
+                    {"error": {"message": "The bundle is too large.", "type": "gha_proxy", "code": "bundle_too_large"}}
+                )
+            ).encode(),
         )
 
     def _answer(self, status: int, body: bytes) -> None:
@@ -244,8 +266,8 @@ class ShareDiagnosticsTests(unittest.TestCase):
     def test_the_bundle_is_sent_like_an_llm_call_and_its_id_reported(self) -> None:
         result = self._run(LICENSE_KEY=" a-license ")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Shared the diagnostics with CodeBoarding as diagnostics/gh-42-2/abc.tar.gz.", result.stdout)
-        self.assertIn("id=diagnostics/gh-42-2/abc.tar.gz\n", (self.root / "outputs").read_text(encoding="utf-8"))
+        self.assertIn(f"Shared the diagnostics with CodeBoarding as {SHARED_ID}.", result.stdout)
+        self.assertIn(f"id={SHARED_ID}\n", (self.root / "outputs").read_text(encoding="utf-8"))
 
         [(headers, body)] = _Proxy.received
         self.assertEqual(headers["Authorization"], "Bearer jwt-1~codeboarding-license~a-license")
@@ -259,8 +281,38 @@ class ShareDiagnosticsTests(unittest.TestCase):
         _Proxy.status = 413
         result = self._run()
         self.assertEqual(result.returncode, 0)
-        self.assertIn("::warning::Could not share the diagnostics with CodeBoarding: HTTP 413", result.stdout)
+        self.assertIn(
+            '::warning::Could not share the diagnostics with CodeBoarding: HTTP 413 {"message": "The bundle is too'
+            ' large.", "type": "gha_proxy", "code": "bundle_too_large"}',
+            result.stdout,
+        )
         self.assertFalse((self.root / "outputs").exists())
+
+    def test_an_error_answer_cut_short_is_still_a_warning(self) -> None:
+        _Proxy.status = 502
+        result = self._run()
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(
+            "::warning::Could not share the diagnostics with CodeBoarding: HTTP 502 (the answer", result.stdout
+        )
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_an_unreadable_file_is_left_out_and_named(self) -> None:
+        unreadable = self.bundle_dir / "engine-logs" / "locked.log"
+        unreadable.write_text("x", encoding="utf-8")
+        unreadable.chmod(0)
+        self.addCleanup(unreadable.chmod, 0o600)
+        if os.access(unreadable, os.R_OK):
+            self.skipTest("running as a user who can read anything")
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "::warning::Left out of the shared diagnostics, as they could not be read: engine-logs/locked.log",
+            result.stdout,
+        )
+        [(_, body)] = _Proxy.received
+        with tarfile.open(fileobj=io.BytesIO(body), mode="r:gz") as tar:
+            self.assertEqual(sorted(tar.getnames()), ["failure.json", "relay.log"])
 
     def test_a_run_on_its_own_provider_key_sends_nothing(self) -> None:
         result = self._run(PROXY_URL="")
