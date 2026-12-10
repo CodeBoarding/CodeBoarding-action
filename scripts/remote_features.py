@@ -1163,6 +1163,7 @@ def interface_limits() -> dict:
         "manifests": sorted(interface_facts.MANIFEST_NAMES),
         "lockfiles": sorted(interface_facts.LOCKFILE_NAMES),
         "code": sorted(interface_facts.CODE),
+        "test_paths": interface_facts.TESTS.pattern,
     }
 
 

@@ -1229,10 +1229,12 @@ class InterfaceCommandTests(unittest.TestCase):
         self.assertEqual(out, json.dumps(limits, indent=2) + "\n")
         expected = {"max_compressed_bytes": 4_300_000, "max_json_bytes": 67_108_864, "max_path_chars": 4096}
         self.assertEqual({key: limits[key] for key in expected}, expected)
-        self.assertEqual(list(limits)[3:], ["manifests", "lockfiles", "code"])
+        self.assertEqual(list(limits)[3:], ["manifests", "lockfiles", "code", "test_paths"])
         self.assertIn("tsconfig*.json", limits["manifests"])
         self.assertLessEqual(set(limits["lockfiles"]), set(limits["manifests"]))
         self.assertEqual(limits["code"], sorted(remote_features.interface_facts.CODE))
+        self.assertEqual(limits["test_paths"], remote_features.interface_facts.TESTS.pattern)
+        self.assertRegex("src/tests/test_app.py", limits["test_paths"])
         for names in (limits["manifests"], limits["lockfiles"], limits["code"]):
             self.assertEqual(names, sorted(names))
 
