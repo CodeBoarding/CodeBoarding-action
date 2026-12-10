@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Ask the CodeBoarding service for a pull request's review guide, architecture checks, merge risk and
 interface, and for the interface of each commit sync analyses (`remote_features.py sync`).
+`remote_features.py interface-request` writes the interface request for a checkout without sending it,
+and `interface-request --limits` the limits it is cut to, for tests run from outside.
 
 Runs after the review analysis. The four requests go out in parallel and independently: any one
 failing leaves the others alone, and nothing here fails the run. The guide is stored as
@@ -80,6 +82,7 @@ ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN.
 
 from __future__ import annotations
 
+import argparse
 import base64
 import importlib.util
 import json
@@ -91,7 +94,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
@@ -915,10 +918,34 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
 # --- Interface ------------------------------------------------------------------------------------
 
 
-def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str, facts: dict) -> dict:
-    """The interface request that carries `facts`, before it is encoded."""
-    files = {"analysis.json": analysis, "facts.json": json.dumps(facts, separators=(",", ":"))}
-    return {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags}), "files": files}
+def interface_request(repo: str, sha: str, tags: list[str] | None, checkout: Path, analysis_path: Path) -> tuple:
+    """The interface request for the commit checked out at `checkout`, before it is encoded, and the facts it
+    carries, cut until the request as sent fits the service's limits. When the analysis alone is over them,
+    encoding says so."""
+
+    # The service reads only which component holds each file, so the rest of the analysis stays here.
+    root, sub_analyses = read_analysis(analysis_path)
+
+    def components(scope) -> list[dict]:
+        return [
+            {
+                "component_id": component.component_id,
+                "file_methods": [{"file_path": group.file_path} for group in component.file_methods],
+                "components": (
+                    components(sub_analyses[component.component_id]) if component.component_id in sub_analyses else []
+                ),
+            }
+            for component in scope.components
+        ]
+
+    analysis = json.dumps({"components": components(root)})
+
+    def request(facts: dict) -> dict:
+        files = {"analysis.json": analysis, "facts.json": json.dumps(facts, separators=(",", ":"))}
+        return {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags}), "files": files}
+
+    facts = interface_facts.collect(checkout, lambda facts: interface_facts.fits(request(facts)))
+    return request(facts), facts
 
 
 def repository_tags(env: dict) -> list[str] | None:
@@ -939,30 +966,8 @@ def repository_tags(env: dict) -> list[str] | None:
 def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: str, analysis_path: Path, tags) -> bytes:
     """The interface.json of the commit checked out at `checkout`, as the bytes the service answered, which
     are the same for an unchanged repository. Skip when the service refuses the caller or has no such route."""
-
-    # The service reads only which component holds each file, so the rest of the analysis stays here.
-    root, sub_analyses = read_analysis(analysis_path)
-
-    def components(scope) -> list[dict]:
-        return [
-            {
-                "component_id": component.component_id,
-                "file_methods": [{"file_path": group.file_path} for group in component.file_methods],
-                "components": (
-                    components(sub_analyses[component.component_id]) if component.component_id in sub_analyses else []
-                ),
-            }
-            for component in scope.components
-        ]
-
-    analysis = json.dumps({"components": components(root)})
-
-    def request(facts: dict) -> dict:
-        return interface_request(env["REPOSITORY"], sha, tags, analysis, facts)
-
-    # The facts are cut until the request as sent fits; when the analysis alone is over, encoding says so.
-    facts = interface_facts.collect(checkout, lambda facts: interface_facts.fits(request(facts)))
-    data = _encode(request(facts), interface_facts.MAX_JSON_BYTES, "request", interface_facts.PRESET)
+    body, facts = interface_request(env["REPOSITORY"], sha, tags, checkout, analysis_path)
+    data = _encode(body, interface_facts.MAX_JSON_BYTES, "request", interface_facts.PRESET)
     if left_out := facts["left_out"]:
         shown = ", ".join(left_out[:5]) + (", ..." if len(left_out) > 5 else "")
         print(
@@ -1149,5 +1154,52 @@ def sync(env: dict | None = None) -> int:
     return 0
 
 
+def interface_limits() -> dict:
+    """The limits the collector and the service must share (SPEC §4, Limits)."""
+    return {
+        "max_compressed_bytes": interface_facts.MAX_COMPRESSED_BYTES,
+        "max_json_bytes": interface_facts.MAX_JSON_BYTES,
+        "max_path_chars": interface_facts.MAX_PATH_CHARS,
+        "manifests": sorted(interface_facts.MANIFEST_NAMES),
+        "lockfiles": sorted(interface_facts.LOCKFILE_NAMES),
+        "code": sorted(interface_facts.CODE),
+    }
+
+
+def interface_request_command(argv: list[str]) -> int:
+    """`interface-request <checkout> --repo <owner/name> --sha <sha> [--tags <tags.json>] [--analysis
+    <analysis.json>]` writes the request POST /v1/interface would get for that checkout, before compression,
+    and `interface-request --limits` the limits (SPEC §4). JSON on stdout and exit 0; a refusal is written
+    as {"error": ...} and exits 1. Whatever the code prints on the way goes to stderr."""
+    parser = argparse.ArgumentParser(prog="remote_features.py interface-request")
+    parser.add_argument("checkout", nargs="?", type=Path)
+    parser.add_argument("--repo")
+    parser.add_argument("--sha")
+    parser.add_argument("--tags", type=Path, help="a JSON list of tag names; without it the request has no tags")
+    parser.add_argument("--analysis", type=Path, help="default: <checkout>/.codeboarding/analysis.json")
+    parser.add_argument("--limits", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        with redirect_stdout(sys.stderr):
+            if args.limits:
+                document = interface_limits()
+            else:
+                if not (args.checkout and args.repo and args.sha):
+                    raise ValueError("a checkout, --repo and --sha are required")
+                tags = None if args.tags is None else json.loads(args.tags.read_text(encoding="utf-8"))
+                if tags is not None and not (isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)):
+                    raise ValueError("--tags must hold a JSON list of tag names")
+                analysis = args.analysis or args.checkout / ".codeboarding" / "analysis.json"
+                document, _facts = interface_request(args.repo, args.sha, tags, args.checkout, analysis)
+                _encode(document, interface_facts.MAX_JSON_BYTES, "request", interface_facts.PRESET)  # as a run would
+        status = 0
+    except Exception as error:
+        document, status = {"error": f"{type(error).__name__}: {error}"}, 1
+    sys.stdout.write(json.dumps(document, indent=2) + "\n")
+    return status
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["interface-request"]:
+        sys.exit(interface_request_command(sys.argv[2:]))
     sys.exit(sync() if sys.argv[1:] == ["sync"] else main())

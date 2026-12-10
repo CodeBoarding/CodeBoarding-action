@@ -1,6 +1,7 @@
 """Direct endpoint, source and provider contracts for the optional review requests."""
 
 import importlib.util
+import io
 import json
 import lzma
 import random
@@ -1152,8 +1153,88 @@ class InterfaceRequestTests(unittest.TestCase):
                     self.assertIsNone(remote_features.repository_tags(env))
         with mock.patch.object(remote_features, "_github", side_effect=OSError("down")), mock.patch("builtins.print"):
             self.assertIsNone(remote_features.repository_tags(env))
-        facts = {"version": 1, "paths": [], "manifests": {}, "statements": {}, "left_out": []}
-        self.assertNotIn("tags", remote_features.interface_request("o/r", "S", None, "{}", facts), "unknown, not none")
+
+
+class InterfaceCommandTests(unittest.TestCase):
+    """`remote_features.py interface-request`: the request a run would send, and the shared limits (SPEC §4)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.checkout = Path(tmp.name) / "repo"
+        self.checkout.mkdir()
+        _git(self.checkout, "init", "-q")
+        _commit(self.checkout, {"package.json": '{"name": "a"}', "src/a.py": "import os\n"})
+        tree = (_analysis([_component("1", "App", {"src/a.py": ["a.f"]})]), {})
+        patch = mock.patch.object(remote_features, "read_analysis", return_value=tree)
+        self.read_analysis = patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_command(self, *argv: str) -> tuple[int, str]:
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch("sys.stderr", new=io.StringIO()):
+            status = remote_features.interface_request_command(list(argv))
+        return status, out.getvalue()
+
+    def test_a_checkout_gives_the_request_a_run_sends(self):
+        status, out = self.run_command(str(self.checkout), "--repo", "o/r", "--sha", "S")
+        self.assertEqual(status, 0)
+        request = json.loads(out)
+        self.assertEqual(out, json.dumps(request, indent=2) + "\n", "two-space indent, final newline, nothing else")
+        self.assertEqual(list(request), ["version", "repo", "sha", "files"], "no --tags, no tags")
+        self.assertEqual((request["version"], request["repo"], request["sha"]), (1, "o/r", "S"))
+        self.assertEqual(
+            json.loads(request["files"]["analysis.json"]),
+            {"components": [{"component_id": "1", "file_methods": [{"file_path": "src/a.py"}], "components": []}]},
+        )
+        facts = {
+            "version": 1,
+            "paths": ["package.json", "src/a.py"],
+            "manifests": {"package.json": '{"name": "a"}'},
+            "statements": {"src/a.py": [[1, "import os"]]},
+            "left_out": [],
+        }
+        self.assertEqual(json.loads(request["files"]["facts.json"]), facts)
+        self.read_analysis.assert_called_once_with(self.checkout / ".codeboarding" / "analysis.json")
+
+    def test_tags_and_analysis_are_read_from_the_files_named(self):
+        tags, analysis = self.checkout.parent / "tags.json", self.checkout.parent / "analysis.json"
+        tags.write_text('["v2.0.0", "v1.0.0"]')
+        status, out = self.run_command(
+            str(self.checkout), "--repo", "o/r", "--sha", "S", "--tags", str(tags), "--analysis", str(analysis)
+        )
+        self.assertEqual((status, json.loads(out)["tags"]), (0, ["v2.0.0", "v1.0.0"]))
+        self.read_analysis.assert_called_once_with(analysis)
+
+    def test_a_refusal_is_an_error_and_exit_1(self):
+        bad_tags = self.checkout.parent / "tags.json"
+        bad_tags.write_text('{"v1": true}')
+        cases = {
+            "no sha": [str(self.checkout), "--repo", "o/r"],
+            "tags not a list": [str(self.checkout), "--repo", "o/r", "--sha", "S", "--tags", str(bad_tags)],
+        }
+        for case, argv in cases.items():
+            with self.subTest(case):
+                status, out = self.run_command(*argv)
+                self.assertEqual(status, 1)
+                self.assertEqual(list(json.loads(out)), ["error"])
+        with mock.patch.object(remote_features.interface_facts, "MAX_JSON_BYTES", 10):
+            status, out = self.run_command(str(self.checkout), "--repo", "o/r", "--sha", "S")
+        self.assertEqual(status, 1, "over the limits however it is cut, as a run would refuse it")
+        self.assertIn("TooLarge", json.loads(out)["error"])
+
+    def test_the_limits_both_sides_share(self):
+        status, out = self.run_command("--limits")
+        self.assertEqual(status, 0)
+        limits = json.loads(out)
+        self.assertEqual(out, json.dumps(limits, indent=2) + "\n")
+        expected = {"max_compressed_bytes": 4_300_000, "max_json_bytes": 67_108_864, "max_path_chars": 4096}
+        self.assertEqual({key: limits[key] for key in expected}, expected)
+        self.assertEqual(list(limits)[3:], ["manifests", "lockfiles", "code"])
+        self.assertIn("tsconfig*.json", limits["manifests"])
+        self.assertLessEqual(set(limits["lockfiles"]), set(limits["manifests"]))
+        self.assertEqual(limits["code"], sorted(remote_features.interface_facts.CODE))
+        for names in (limits["manifests"], limits["lockfiles"], limits["code"]):
+            self.assertEqual(names, sorted(names))
 
 
 class InterfaceSyncTests(unittest.TestCase):
