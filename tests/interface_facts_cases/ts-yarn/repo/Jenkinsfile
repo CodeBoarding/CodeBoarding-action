@@ -1,0 +1,6 @@
+pipeline {
+  agent any
+  stages {
+    stage('build') { steps { sh 'yarn install --frozen-lockfile' } }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "name": "@acme/core",
+  "version": "1.2.0",
+  "exports": {
+    ".": "./dist/index.js",
+    "./server": "./dist/server.js",
+    "./client": {
+      "import": "./dist/client.mjs",
+      "require": "./dist/client.cjs"
+    }
+  },
+  "dependencies": {
+    "lodash-es": "^4.17.0"
+  }
+}

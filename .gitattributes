@@ -1,0 +1,3 @@
+# Fixture repositories for tests/test_interface_facts_cases.py: stored and checked out byte for byte
+# (CRLF and BOMs on purpose), never normalised.
+tests/interface_facts_cases/** -text

@@ -1,0 +1,12 @@
+# runtime requirements; requests-fake==1.0 in a comment is nothing
+--index-url https://pypi.acme.dev/simple
+requests>=2.0
+flask==3.0.3
+acme-rules @ git+https://github.com/acme/rules.git@main
+acme-utils @ git+https://github.com/acme/utils.git@v2.0.1
+numpy
+-e ../acme-local
+--editable ../acme-extra#egg=Acme_Extra
+-e git+https://github.com/acme/tools.git@v0.3.0#egg=acme-tools
+Jinja2~=3.1  # templating
+acme-sha @ git+https://github.com/acme/sha.git@4f1c2d3

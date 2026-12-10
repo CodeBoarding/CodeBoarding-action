@@ -1,0 +1,111 @@
+{
+ "left_out": [],
+ "manifests": {
+  ".gitlab-ci.yml": "test:\n  image: python:3.12\n  script:\n    - pip install tox==4.15.0\n    - tox\n",
+  "requirements-dev.in": "black\n",
+  "requirements-dev.txt": "-r requirements.txt\npytest==8.2.0\n",
+  "requirements.txt": "# runtime requirements; requests-fake==1.0 in a comment is nothing\n--index-url https://pypi.acme.dev/simple\nrequests>=2.0\nflask==3.0.3\nacme-rules @ git+https://github.com/acme/rules.git@main\nacme-utils @ git+https://github.com/acme/utils.git@v2.0.1\nnumpy\n-e ../acme-local\n--editable ../acme-extra#egg=Acme_Extra\n-e git+https://github.com/acme/tools.git@v0.3.0#egg=acme-tools\nJinja2~=3.1  # templating\nacme-sha @ git+https://github.com/acme/sha.git@4f1c2d3\n",
+  "setup.cfg": "[metadata]\nname = acme-reports\nversion = 0.3.0\n\n[options]\npackages = find:\ninstall_requires =\n    click>=8\n    pyyaml==6.0.1\n\n[options.packages.find]\nexclude =\n    tests*\n",
+  "setup.py": "from setuptools import setup\n\nsetup()\n"
+ },
+ "paths": [
+  ".gitignore",
+  ".gitlab-ci.yml",
+  "acme_reports/__init__.py",
+  "acme_reports/_cache.py",
+  "acme_reports/formats/__init__.py",
+  "acme_reports/formats/pdf.py",
+  "acme_reports/render.py",
+  "docs/index.md",
+  "requirements-dev.in",
+  "requirements-dev.txt",
+  "requirements.txt",
+  "setup.cfg",
+  "setup.py",
+  "tests/report_test.py",
+  "tests/test_render.py"
+ ],
+ "statements": {
+  "acme_reports/__init__.py": [
+   [
+    1,
+    "from __future__ import annotations"
+   ],
+   [
+    2,
+    "from .render import render"
+   ]
+  ],
+  "acme_reports/_cache.py": [
+   [
+    1,
+    "import functools"
+   ]
+  ],
+  "acme_reports/formats/__init__.py": [
+   [
+    1,
+    "from . import pdf"
+   ]
+  ],
+  "acme_reports/formats/pdf.py": [
+   [
+    1,
+    "import numpy as np"
+   ],
+   [
+    6,
+    "from acme_utils.pdf import fast_write"
+   ]
+  ],
+  "acme_reports/render.py": [
+   [
+    1,
+    "import json, yaml"
+   ],
+   [
+    2,
+    "import jinja2 as j2"
+   ],
+   [
+    3,
+    "from flask import Flask, \\\n    render_template"
+   ],
+   [
+    5,
+    "from acme_rules.engine import evaluate"
+   ],
+   [
+    6,
+    "from acme_reports.formats import pdf"
+   ],
+   [
+    7,
+    "from .formats.pdf import write"
+   ]
+  ],
+  "setup.py": [
+   [
+    1,
+    "from setuptools import setup"
+   ]
+  ],
+  "tests/report_test.py": [
+   [
+    1,
+    "import hypothesis"
+   ]
+  ],
+  "tests/test_render.py": [
+   [
+    1,
+    "import pytest"
+   ],
+   [
+    2,
+    "from acme_reports.render import render"
+   ]
+  ]
+ },
+ "version": 1
+}

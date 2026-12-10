@@ -1,0 +1,11 @@
+[versions]
+ktor = "2.3.11"
+
+[libraries]
+ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
+acme-orders-client = { group = "io.acme", name = "orders-client", version = "1.4.0" }
+kotlinx-coroutines = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version = { strictly = "1.8.1" } }
+jackson = "com.fasterxml.jackson.core:jackson-databind:2.17.1"
+
+[plugins]
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version = "2.0.0" }

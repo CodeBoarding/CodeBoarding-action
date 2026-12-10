@@ -1,0 +1,23 @@
+[tool.poetry]
+name = "acme-ledger"
+version = "1.0.0"
+description = "Ledger"
+authors = ["Acme <dev@acme.example>"]
+packages = [{ include = "acme_ledger" }]
+
+[build-system]
+requires = ["poetry-core>=1.9"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.poetry.dependencies]
+python = "^3.11"
+requests = "^2.31"
+pendulum = "3.0.0"
+acme-pricing = { git = "https://github.com/acme/pricing.git", branch = "main" }
+acme-rules = { git = "https://github.com/acme/rules.git", tag = "v1.0.0" }
+acme-local = { path = "../acme-local", develop = true }
+SQLAlchemy = ">=2.0,<2.1"
+"zope.interface" = "6.4"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.0"

@@ -1,0 +1,1 @@
+pipeline { agent any; stages { stage('b') { steps { sh 'mvn -B package' } } } }

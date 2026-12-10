@@ -1,0 +1,6 @@
+﻿<Project>
+  <PropertyGroup>
+    <Authors>Acme</Authors>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>

@@ -1,0 +1,101 @@
+{
+ "left_out": [],
+ "manifests": {
+  ".github/workflows/ci.yml": "name: ci\non: pull_request\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm install --global pnpm@9.4.0 && pnpm install\n",
+  "apps/site/package.json": "{\n  \"name\": \"acme-site\",\n  \"version\": \"0.4.0\",\n  \"private\": true,\n  \"dependencies\": {\n    \"@acme/core\": \"workspace:^\",\n    \"zod\": \"^3.23.0\",\n    \"dayjs\": \"1.11.11\",\n    \"acme-branch\": \"git+ssh://git@github.com/acme/branch.git#develop\",\n    \"acme-link\": \"link:../../../acme-link\",\n    \"lodash-es\": \"4.17.21\",\n    \"acme-prop\": \"\"\n  },\n  \"devDependencies\": {\n    \"@types/node\": \"^20.14.0\"\n  }\n}\n",
+  "package.json": "{\n  \"name\": \"acme-mono\",\n  \"private\": true,\n  \"devDependencies\": {\n    \"turbo\": \"2.0.4\"\n  }\n}\n",
+  "packages/core/package.json": "{\n  \"name\": \"@acme/core\",\n  \"version\": \"1.2.0\",\n  \"exports\": {\n    \".\": \"./dist/index.js\",\n    \"./server\": \"./dist/server.js\",\n    \"./client\": {\n      \"import\": \"./dist/client.mjs\",\n      \"require\": \"./dist/client.cjs\"\n    }\n  },\n  \"dependencies\": {\n    \"lodash-es\": \"^4.17.0\"\n  }\n}\n",
+  "pnpm-lock.yaml": "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n  excludeLinksFromLockfile: false\n\nimporters:\n\n  .:\n    devDependencies:\n      turbo:\n        specifier: 2.0.4\n        version: 2.0.4\n\n  apps/site:\n    dependencies:\n      '@acme/core':\n        specifier: workspace:^\n        version: link:../../packages/core\n      dayjs:\n        specifier: 1.11.11\n        version: 1.11.11\n      lodash-es:\n        specifier: 4.17.21\n        version: 4.17.21\n      zod:\n        specifier: ^3.23.0\n        version: 3.23.8\n\n  packages/core:\n    dependencies:\n      lodash-es:\n        specifier: ^4.17.0\n        version: 4.17.20\n\npackages:\n\n  dayjs@1.11.11:\n    resolution: {integrity: sha512-AAAA}\n\n  lodash-es@4.17.20:\n    resolution: {integrity: sha512-BBBB}\n\n  lodash-es@4.17.21:\n    resolution: {integrity: sha512-CCCC}\n\n  turbo@2.0.4:\n    resolution: {integrity: sha512-DDDD}\n\n  zod@3.23.8:\n    resolution: {integrity: sha512-EEEE}\n\nsnapshots:\n\n  dayjs@1.11.11: {}\n\n  lodash-es@4.17.20: {}\n\n  lodash-es@4.17.21: {}\n\n  turbo@2.0.4: {}\n\n  zod@3.23.8: {}\n",
+  "tsconfig.base.json": "{ \"compilerOptions\": { \"strict\": true } }\n"
+ },
+ "paths": [
+  ".github/workflows/ci.yml",
+  ".github/workflows/nested/not-a-workflow.yml",
+  ".gitignore",
+  "apps/site/package.json",
+  "apps/site/src/legacy.cts",
+  "apps/site/src/main.mts",
+  "apps/site/src/page.spec.ts",
+  "package.json",
+  "packages/core/package.json",
+  "packages/core/src/index.ts",
+  "packages/core/src/server.mts",
+  "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  "test/lockfixture/pnpm-lock.yaml",
+  "tsconfig.base.json"
+ ],
+ "statements": {
+  "apps/site/src/legacy.cts": [
+   [
+    1,
+    "import fs = require(\"fs\");"
+   ],
+   [
+    2,
+    "import cfg = require(\"acme-cjs-config\");"
+   ],
+   [
+    3,
+    "require(\"dayjs\")"
+   ]
+  ],
+  "apps/site/src/main.mts": [
+   [
+    1,
+    "import { z } from \"zod\";"
+   ],
+   [
+    2,
+    "import { core } from \"@acme/core\";"
+   ],
+   [
+    3,
+    "import { server } from \"@acme/core/server\";"
+   ],
+   [
+    4,
+    "export type { Foo } from \"acme-types\";"
+   ],
+   [
+    5,
+    "import dayjs from \"dayjs\";"
+   ],
+   [
+    6,
+    "import { a } from \"acme-branch\";"
+   ],
+   [
+    7,
+    "import { b } from \"acme-link\";"
+   ]
+  ],
+  "apps/site/src/page.spec.ts": [
+   [
+    1,
+    "import { expect } from \"playwright-test\";"
+   ]
+  ],
+  "packages/core/src/index.ts": [
+   [
+    1,
+    "import { merge } from \"lodash-es\";"
+   ],
+   [
+    2,
+    "export * from \"./server\";"
+   ]
+  ],
+  "packages/core/src/server.mts": [
+   [
+    1,
+    "import { createServer } from \"node:http\";"
+   ],
+   [
+    2,
+    "import { z } from \"zod\";"
+   ]
+  ]
+ },
+ "version": 1
+}

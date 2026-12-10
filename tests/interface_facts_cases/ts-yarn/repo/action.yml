@@ -1,0 +1,4 @@
+name: acme-widgets-action
+runs:
+  using: node20
+  main: lib/index.js
