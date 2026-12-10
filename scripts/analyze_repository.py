@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,15 +15,19 @@ PROG = "codeboarding"
 # Shared with CodeBoarding/codeboarding_cli/main.py; keep the prefix in sync.
 ENGINE_ERROR_PREFIX = "CodeBoarding: "
 
-# Fallback guidance for engine refusals without a recovery message.
-ENGINE_REFUSALS = {
-    2: "The LLM provider rejected the API key. Check the key's secret and re-run.",
-    3: "The LLM provider's token or credit quota is exhausted. Add credits or raise the quota, then re-run.",
-}
+QUOTA_EXHAUSTED = "The LLM provider's token or credit quota is exhausted. Add credits or raise the quota, then re-run."
 
 
 class AnalysisError(RuntimeError):
     pass
+
+
+def _refused(reason: str) -> AnalysisError:
+    """Names why Core refused the run in the step's outputs, which the review comment and sync summary show."""
+    # Written straight to the outputs: the shell never sees this script's stdout on failure.
+    with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a", encoding="utf-8") as outputs:
+        outputs.write(f"failure_reason={reason}\n")
+    return AnalysisError(reason)
 
 
 def _parse_cli_response(raw: str, working_dir: str) -> tuple[Path, dict]:
@@ -47,6 +50,9 @@ def _parse_cli_response(raw: str, working_dir: str) -> tuple[Path, dict]:
 
     if not isinstance(payload, dict):
         raise AnalysisError("CodeBoarding JSON response is not an object")
+    # Core reports some refusals, such as a missing API key, in the payload of a successful exit.
+    if payload.get("error"):
+        raise _refused(f"CodeBoarding could not analyze ({payload.get('kind') or 'error'}): {payload['error']}")
     # With --depth-cap Core settles every difference itself, so asking for a full run breaks the contract.
     if payload.get("requiresFullAnalysis") not in (False, "false"):
         raise AnalysisError(f"Invalid contract field 'requiresFullAnalysis': {payload.get('requiresFullAnalysis')!r}")
@@ -97,17 +103,20 @@ def _run_command(args: list[str], output_dir: Path) -> str:
         process.stderr.close()
     stdout = "".join(stdout_lines)
     if return_code != 0:
-        reason = ENGINE_REFUSALS.get(return_code)
-        if return_code in ENGINE_REFUSALS:
-            for line in reversed(stderr_lines):
-                if ENGINE_ERROR_PREFIX in line:
-                    reason = line.partition(ENGINE_ERROR_PREFIX)[2].strip() or reason
-                    break
-        if reason:
-            # Written straight to the step's outputs: the shell never sees this script's stdout on failure.
-            with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a", encoding="utf-8") as outputs:
-                outputs.write(f"failure_reason={reason}\n")
-            raise AnalysisError(reason)
+        # Exit 2 is Core refusing a key and also argparse refusing the call, as an older Core does
+        # --depth-cap: only Core's own message tells them apart, so without one the last line says.
+        last = next((line.strip() for line in reversed(stderr_lines) if line.strip()), "no message")
+        fallback = {2: f"The CodeBoarding CLI refused the call (exit code 2): {last}", 3: QUOTA_EXHAUSTED}
+        if return_code in fallback:
+            said = next(
+                (
+                    line.partition(ENGINE_ERROR_PREFIX)[2].strip()
+                    for line in reversed(stderr_lines)
+                    if ENGINE_ERROR_PREFIX in line
+                ),
+                "",
+            )
+            raise _refused(said or fallback[return_code])
         details = stdout.strip() or f"exit code {return_code}; see command logs above"
         raise AnalysisError(f"Command failed ({' '.join(args)}): {details}")
 
@@ -131,9 +140,6 @@ def main(argv: list[str] | None = None) -> int:
     if not checkout.is_dir():
         raise SystemExit(f"Missing checkout directory: {checkout}")
 
-    if args.mode == "full":
-        # The one run that reuses nothing, not even a static-analysis cache.
-        shutil.rmtree(output_dir, ignore_errors=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     command = [
         PROG,

@@ -89,6 +89,15 @@ class ActionInputTests(unittest.TestCase):
         self.assertEqual(len(uploads), 4, [step.splitlines()[0] for step in uploads])
         for step in uploads:
             self.assertIn("steps.guard.outputs.is_fork != 'true'", step, step.splitlines()[0])
+            # A re-run attempt stores under the same names, which a plain upload refuses.
+            self.assertIn("overwrite: true", step, step.splitlines()[0])
+
+    def test_the_analysis_is_staged_and_stored_whatever_happened_before(self) -> None:
+        """A timed-out or cancelled analysis still stores the static analysis Core wrote."""
+        steps = {step.splitlines()[0]: step for step in ACTION.split("\n    - name: ")}
+        for name in ("Stage the analysis", "Store the analysis"):
+            self.assertIn("if: always() && ", steps[name], name)
+        self.assertIn("steps.review_analyze.outcome == 'success'", steps["Stage the head analysis"])
 
     def test_default_workflow_reviews_drafts_on_open_and_new_commits(self) -> None:
         self.assertNotIn("github.event.pull_request.draft", DOGFOOD)

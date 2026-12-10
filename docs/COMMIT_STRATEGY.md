@@ -38,7 +38,7 @@ Core to compare, and it brings any analysis it is handed up to date.
 | `codeboarding-base-<commit>-<tree>` (sync's commit, a review's merge base) | the working directory: graph, pickle, fingerprint, `metadata.json` | 30 days, renewed while still referenced | any later run |
 | `codeboarding-base-<commit>-<tree>` (a review's head) | the same | **5 days**, `warmstart_retention_days` | that pull request's later runs, the sync of its squash merge |
 | `codeboarding-warmstart-pr<N>` | the head's `metadata.json` only: a pointer to its newest head analysis | `warmstart_retention_days` | that pull request's next run |
-| `codeboarding-base-<commit>-<tree>-partial` | the static analysis of a run that failed, no graph | 3 days, `warmstart_retention_days` for a head | for a base, the next run that builds that commit from scratch |
+| `codeboarding-base-<commit>-<tree>-partial` | the static analysis of a sync or review base that failed, timed out or was cancelled, no graph | 3 days | the next run that builds that commit from scratch |
 | `codeboarding-building-<commit>` | a claim: this run is building that commit's base | 1 day | reviews and syncs that need the same base |
 
 Stored analyses carry analysis state, not the engine's scratch: run logs and lock
@@ -55,8 +55,12 @@ A run stores an analysis whenever it produced one that differs from what is
 stored under that name, or the stored one is about to expire while a review
 artifact still points at it. A review's base is stored before the head is
 analyzed: building a base from scratch can take most of a job's time limit, and a
-run that then fails on the head still keeps it. When no artifact holds the base,
-because the upload failed or because a fork review stores nothing, the review
+run that then fails on the head still keeps it. Staging runs in a step of its own
+that runs whatever happened before it, so a timeout or a cancel still stores the
+static analysis Core wrote. A rerun attempt overwrites what the first stored under
+the same name. When no artifact holds the base,
+because the upload failed or because a fork review stores nothing, or when Core
+changed the stored one and storing the new one failed, the review
 artifact carries the graph inline and leaves `base_artifact` empty: a reader
 should prefer an inline `base_analysis.json` and fall back to the named artifact.
 
@@ -143,16 +147,18 @@ head grown from one base graph and diffed against another would report changes
 nobody made. Under `fresh_analysis` the head still grows from the fresh base.
 
 **Sync**, first match wins. This is `sync-generate-baseline.sh`, and it stays on
-the lineage of the branch's latest analysis:
+the lineage of the branch's latest analysis: its newest analysis-branch entry, or,
+`in_place`, the analysis committed on it.
 
-1. the stored analysis of the commit, by exact name;
-2. a stored analysis of the same tree, in the newest two listing pages, whose
-   `base_digest` is the branch's latest analysis: a pull request's head, squash
-   merged after it caught up with the branch;
-3. the branch's latest analysis: its newest analysis-branch entry, or, `in_place`,
-   the analysis committed on it;
-4. with neither, the analysis a review is building of this commit, then the
-   review base's steps 3 and 5.
+1. a stored analysis of the same tree on that lineage, the commit's own first, then
+   those in the newest two listing pages: the latest analysis itself, or one whose
+   `base_digest` or `updated_from` is it, such as a sync whose delivery failed or
+   a pull request's head squash merged after it caught up with the branch. An
+   analysis of this commit grown elsewhere, like a pull request's head that a
+   fast-forward made this commit, is passed over;
+2. the latest analysis;
+3. with neither, the stored analysis of the commit, then the analysis a review is
+   building of it, then the review base's steps 3 and 5.
 
 **Telemetry.** Every engine run carries `CODEBOARDING_RUN_ID=gh-<run id>-<attempt>-<role>`,
 the role being `base`, `head` or `sync`, so the engine's own `analysis_started` /

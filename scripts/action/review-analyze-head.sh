@@ -32,18 +32,12 @@ else
   replace_state "$(dirname "$BASE_ANALYSIS_PATH")" "$state" "$CHECKOUT_DIR"
 fi
 
-UPDATED_FROM="$(analysis_digest "$state/analysis.json")"
-export UPDATED_FROM
+label "$state" head "${HEAD_NAME:-}"
 unset GIT_TOKEN
-# A failed run stores what static analysis it finished, for the next one.
-if ! result="$("$ACTION_PATH/scripts/action/analyze.sh" head "$CHECKOUT_DIR" "$state")"; then
-  stage "$state" head "${HEAD_NAME:-}" false
-  exit 1
+result="$("$ACTION_PATH/scripts/action/analyze.sh" head "$CHECKOUT_DIR" "$state")"
+if [ "$exact" = true ] && grep -qx analysis_mode=unchanged <<< "$result"; then
+  echo current=true >> "$GITHUB_OUTPUT"
 fi
-if [ "$exact" != true ] || ! grep -qx analysis_mode=unchanged <<< "$result"; then
-  stage "$state" head "${HEAD_NAME:-}" true
-fi
-
 {
   echo "$result"
   echo "seed_source=$seed_source"

@@ -12,7 +12,7 @@ source "$(dirname "$0")/analysis-state.sh"
 rm -rf "${DEST:?}"
 [ -n "${ARTIFACT_NAME:-}" ] || exit 0
 
-read -r _ selected expires _ < <(list_artifacts "$ARTIFACT_NAME" 10) || true
+read -r _ selected _ expires _ < <(list_artifacts "$ARTIFACT_NAME" 10) || true
 if [ -z "${selected:-}" ]; then
   echo "::notice::No stored $ARTIFACT_NAME to reuse."
   exit 0

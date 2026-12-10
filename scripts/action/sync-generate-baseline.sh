@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Produces the analysis of the synced branch's head. It stays on the lineage of the
-# branch's latest analysis, so first match wins:
+# branch's latest analysis (its newest entry on the analysis branch, or the analysis
+# committed in place), so first match wins:
 #
-#   1. the stored analysis of this commit
-#   2. a stored analysis of the same tree grown from the branch's latest analysis:
-#      a pull request's head, squash-merged after it caught up with the branch
-#   3. the branch's latest analysis: its newest entry on the analysis branch, or the
-#      analysis committed in place
-#   4. with neither, a review's analysis of this commit if one is being built, else
-#      what a review base starts from (review-generate-baseline.sh)
+#   1. a stored analysis of this tree on that lineage: the latest analysis itself, or
+#      one grown from it, like this commit's own or a pull request's head
+#      squash-merged after it caught up with the branch. This commit's comes first.
+#   2. the latest analysis
+#   3. with none, the stored analysis of this commit, a review's analysis of it if
+#      one is being built, else what a review base starts from
+#      (review-generate-baseline.sh)
 #
 # fresh_analysis reads none of them. Outputs analysis_mode=, analysis_path=,
-# analysis_dir=, analyzed_sha= and store_name=.
+# analysis_dir=, analyzed_sha=, and current=true when the stored analysis of this
+# commit needs no storing again.
 set -euo pipefail
 # shellcheck source=scripts/action/seed-sources.sh
 source "$(dirname "$0")/seed-sources.sh"
@@ -28,17 +30,25 @@ if [ -n "$(git -C "$CHECKOUT_DIR" log -1 --format='%(trailers:key=CodeBoarding-S
   exit 1
 fi
 
-# Same tree, and grown from the base graph the branch's latest analysis is: the
-# stored analysis already describes this commit on this lineage.
-from_same_tree() {
+# The stored analyses of this tree on the latest analysis's lineage: it, or grown
+# from it. Its digest is all a sync can check, so this is what keeps an analysis of
+# another lineage out, such as a pull request's head that a fast-forward made this
+# commit.
+from_lineage() {
   local digest name tree="${BASE_NAME##*-}"
   digest="$(analysis_digest "$latest/analysis.json")"
-  for name in $(list_artifacts "" 2 | awk '{print $3}' |
+  [ -n "$digest" ] || return 1
+  for name in "$BASE_NAME" $(list_artifacts "" 2 | awk '{print $3}' |
     grep -E "^codeboarding-base-[0-9a-f]{40}-$tree\$" | grep -vx "$BASE_NAME" | head -n 3); do
     fetch_stored "$name" "$found" && [ -f "$found/analysis.json" ] || continue
-    [ "$(json_field "$found/metadata.json" base_digest)" = "$digest" ] || continue
+    case "$digest" in
+      "$(analysis_digest "$found/analysis.json")" | "$(json_field "$found/metadata.json" base_digest)" | \
+        "$(json_field "$found/metadata.json" updated_from)") ;;
+      *) continue ;;
+    esac
     replace_state "$found" "$state" "$CHECKOUT_DIR"
-    echo "::notice::Starting from $name, an analysis of this tree grown from the branch's latest analysis."
+    [ "$name" != "$BASE_NAME" ] || exact=true
+    echo "::notice::Starting from $name, an analysis of this tree on the branch's latest analysis's lineage."
     return 0
   done
   return 1
@@ -47,31 +57,25 @@ from_same_tree() {
 exact=false
 if [ "${FRESH_ANALYSIS:-false}" = true ]; then
   keep_user_config "$CHECKOUT_DIR" "$state"
+elif from_codeboarding_baseline "$REPOSITORY" "$latest" "$CHECKOUT_DIR" 3 "$SYNCED_BRANCH" ||
+  from_committed_baseline "$CHECKOUT_DIR" "$latest"; then
+  { [ -n "${BASE_NAME:-}" ] && from_lineage; } || replace_state "$latest" "$state" "$CHECKOUT_DIR"
 elif [ -n "${BASE_NAME:-}" ] && fetch_stored "$BASE_NAME" "$found" && [ -f "$found/analysis.json" ]; then
   replace_state "$found" "$state" "$CHECKOUT_DIR"
   exact=true
   echo "::notice::Starting from the stored analysis of ${head_sha:0:7}."
-elif from_codeboarding_baseline "$REPOSITORY" "$latest" "$CHECKOUT_DIR" 3 "$SYNCED_BRANCH" ||
-  from_committed_baseline "$CHECKOUT_DIR" "$latest"; then
-  { [ -n "${BASE_NAME:-}" ] && from_same_tree; } || replace_state "$latest" "$state" "$CHECKOUT_DIR"
 elif [ -n "${BASE_NAME:-}" ] && GITHUB_OUTPUT="" DEST="$found" "$HERE/wait-for-base.sh" >&2 && [ -f "$found/analysis.json" ]; then
   replace_state "$found" "$state" "$CHECKOUT_DIR"
 elif ! from_nearest "$REPOSITORY" "$head_sha" "$SYNCED_BRANCH" "$state" "$CHECKOUT_DIR"; then
   from_partial "${BASE_NAME:-}" "$state" "$CHECKOUT_DIR"
 fi
 
-UPDATED_FROM="$(analysis_digest "$state/analysis.json")"
-export UPDATED_FROM
+label "$state" base "${BASE_NAME:-}"
 # Core never sees the token.
 unset GIT_TOKEN
-# A failed run stores what static analysis it finished, for the next one.
-if ! result="$("$ACTION_PATH/scripts/action/analyze.sh" sync "$CHECKOUT_DIR" "$state")"; then
-  stage "$state" base "${BASE_NAME:-}" false
-  exit 1
-fi
-# Stored again only when it differs from what was stored under this name.
-if [ "$exact" != true ] || ! grep -qx analysis_mode=unchanged <<< "$result"; then
-  stage "$state" base "${BASE_NAME:-}" true
+result="$("$ACTION_PATH/scripts/action/analyze.sh" sync "$CHECKOUT_DIR" "$state")"
+if [ "$exact" = true ] && grep -qx analysis_mode=unchanged <<< "$result"; then
+  echo current=true >> "$GITHUB_OUTPUT"
 fi
 {
   echo "$result"

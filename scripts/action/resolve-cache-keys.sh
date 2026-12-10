@@ -13,7 +13,7 @@ source "$(dirname "$0")/analysis-state.sh"
 head="$(git -C "$CHECKOUT_DIR" rev-parse HEAD)"
 commit="${MERGE_BASE_SHA:-$head}"
 fetch_trees "$REPOSITORY" "$commit"
-if ! tree="$(normalized_tree "$commit" 2>/dev/null)"; then
+if ! tree="$(normalized_tree "$commit")"; then
   echo "::warning::Could not read the tree of ${commit:0:7}; not reusing or storing analyses."
   exit 0
 fi
@@ -30,4 +30,6 @@ fi
   echo "warmstart_name=codeboarding-warmstart-pr$PR_NUMBER"
 } >> "$GITHUB_OUTPUT"
 mkdir -p "$STAGE_DIR/claim"
-printf '{"run_id": "%s", "run_attempt": "%s"}\n' "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" > "$STAGE_DIR/claim/claim.json"
+# The job, not just the run: a failed job ends its claim while the rest of its
+# workflow still runs.
+printf '{"run_id": "%s", "run_attempt": "%s", "job_id": "%s"}\n' "${GITHUB_RUN_ID:-}" "${GITHUB_RUN_ATTEMPT:-}" "${JOB_ID:-}" > "$STAGE_DIR/claim/claim.json"

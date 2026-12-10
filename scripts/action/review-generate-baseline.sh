@@ -10,7 +10,8 @@
 #   5. a failed run's static analysis of it, or nothing: built from scratch
 #
 # Whichever it is, Core brings it up to date. fresh_analysis reads none of them.
-# Outputs base_analysis_path, and store_name when there is something to store.
+# Outputs base_analysis_path, and current=true when the stored analysis of the merge
+# base needs no storing again; stage-analysis.sh lays out what does.
 set -euo pipefail
 # shellcheck source=scripts/action/seed-sources.sh
 source "$(dirname "$0")/seed-sources.sh"
@@ -49,19 +50,14 @@ elif ! from_codeboarding_baseline "$REVIEW_BASE_REPO" "$state" "$checkout" 2 "$R
   fi
 fi
 
-UPDATED_FROM="$(analysis_digest "$state/analysis.json")"
-export UPDATED_FROM
+label "$state" base "${BASE_NAME:-}"
 # Core never sees the token.
 unset GIT_TOKEN
-# A failed run stores what static analysis it finished, for the next one.
-if ! result="$("$ACTION_PATH/scripts/action/analyze.sh" base "$checkout" "$state")"; then
-  stage "$state" base "${BASE_NAME:-}" false
-  exit 1
-fi
+result="$("$ACTION_PATH/scripts/action/analyze.sh" base "$checkout" "$state")"
 [ "$scratch" != true ] || progress head
-# A stored base is stored again only when Core changed it, or when it is about to
+# The stored base is current when Core left it as it was, unless it is about to
 # expire: a review artifact references it by id for its whole retention.
-if [ "$exact" != true ] || ! grep -qx analysis_mode=unchanged <<< "$result" || [ "${RENEW_BASE:-false}" = true ]; then
-  stage "$state" base "${BASE_NAME:-}" true
+if [ "$exact" = true ] && grep -qx analysis_mode=unchanged <<< "$result" && [ "${RENEW_BASE:-false}" != true ]; then
+  echo current=true >> "$GITHUB_OUTPUT"
 fi
 printf 'base_analysis_path=%s\n' "$state/analysis.json" >> "$GITHUB_OUTPUT"

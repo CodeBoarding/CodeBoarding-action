@@ -36,7 +36,8 @@ key = url.path + "?" + parse_qs(url.query).get("name", [""])[0]
 counts[key] = counts.get(key, 0) + 1
 json.dump(counts, open(counts_path, "w"))
 if url.path.endswith("/zip"):
-    sys.stdout.buffer.write(open(config["zip"], "rb").read())
+    artifact = url.path.split("/")[-2]
+    sys.stdout.buffer.write(open(config.get("zips", {}).get(artifact, config["zip"]), "rb").read())
     sys.exit(0)
 if url.path.endswith("/actions/artifacts"):
     name = parse_qs(url.query)["name"][0]
@@ -46,6 +47,7 @@ if url.path.endswith("/actions/artifacts"):
         found = counts[key] > config.get("base_after", 10**9)
         body = {"artifacts": [config["base"]] if found else []}
 else:
+    # A run or a job, by id.
     run = url.path.rsplit("/", 1)[-1]
     ends_after = config["runs"].get(run)
     done = ends_after is not None and counts[key] > ends_after
@@ -90,8 +92,22 @@ class BaseClaimTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def _wait(self, claims: list[dict], *, runs: dict | None = None, base_after: int | None = None, **extra: str):
-        config = {"claims": claims, "runs": runs or {}, "base": _artifact(7, 200, BASE), "zip": str(self.bundle)}
+    def _wait(
+        self,
+        claims: list[dict],
+        *,
+        runs: dict | None = None,
+        base_after: int | None = None,
+        zips: dict | None = None,
+        **extra: str,
+    ):
+        config = {
+            "claims": claims,
+            "runs": runs or {},
+            "base": _artifact(7, 200, BASE),
+            "zip": str(self.bundle),
+            "zips": zips or {},
+        }
         if base_after is not None:
             config["base_after"] = base_after
         config["fail"] = json.loads(extra.pop("FAIL", "[]"))
@@ -150,6 +166,18 @@ class BaseClaimTests(unittest.TestCase):
         self.assertIn("No other run is building", self.log)
         self.assertTrue(self._builds())
 
+    def test_a_claim_ends_with_its_job_while_the_rest_of_its_workflow_runs(self) -> None:
+        claim = self.root / "claim.zip"
+        with zipfile.ZipFile(claim, "w") as archive:
+            archive.writestr("claim.json", json.dumps({"run_id": "200", "job_id": "2001"}))
+
+        self._wait([_artifact(5, 200), _artifact(9, ME)], runs={"2001": 0}, zips={"5": str(claim)})
+
+        self.assertIn("/actions/jobs/2001", self.gh_log.read_text())
+        self.assertNotIn("/actions/runs/200", self.gh_log.read_text(), "run 200 is still going")
+        self.assertIn("No other run is building", self.log)
+        self.assertTrue(self._builds())
+
     def test_a_claimant_behind_a_live_one_keeps_waiting_when_an_earlier_one_ends(self) -> None:
         self._wait([_artifact(3, 300), _artifact(5, 200), _artifact(9, ME)], runs={"300": 0}, base_after=3)
 
@@ -201,6 +229,21 @@ class BaseClaimWiringTests(unittest.TestCase):
 
     def test_a_base_a_waiter_took_is_the_one_the_review_names(self) -> None:
         self.assertIn("steps.review_baseline.outputs.artifact_id", self._step("Build review artifact"))
+
+    def test_a_stored_base_core_changed_is_never_named(self) -> None:
+        # Resaved, regrouped or replayed, it is no longer what the review compared
+        # against: the review names the copy it stored, or carries the base inline.
+        build = self._step("Build review artifact")
+        self.assertIn(
+            "BASE_ARTIFACT_ID: ${{ steps.publish_base.outputs.artifact-id || "
+            "(steps.review_baseline.outputs.current == 'true' && ",
+            build,
+        )
+        self.assertIn(
+            "INLINE_BASE: ${{ steps.publish_base.outputs.artifact-id == '' && "
+            "(steps.review_baseline.outputs.current != 'true' || ",
+            build,
+        )
 
     def test_the_wait_is_bounded_by_an_input(self) -> None:
         inputs = (ROOT / "action.yml").read_text(encoding="utf-8").split("\nruns:")[0]

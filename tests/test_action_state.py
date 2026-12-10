@@ -15,10 +15,16 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts" / "action"
 NAMES = SCRIPTS / "resolve-cache-keys.sh"
-# The analysis steps of each mode, in the order action.yml runs them.
+STAGE = SCRIPTS / "stage-analysis.sh"
+# The analysis steps of each mode, in the order action.yml runs them: each script, the
+# state directory it leaves for its stage step, the kind it is staged as, and the name
+# it is stored under. A head is staged only when its analysis finished.
 STEPS = {
-    "review": (SCRIPTS / "review-generate-baseline.sh", SCRIPTS / "review-analyze-head.sh"),
-    "sync": (SCRIPTS / "sync-generate-baseline.sh",),
+    "review": (
+        (SCRIPTS / "review-generate-baseline.sh", "codeboarding-review/base-state", "base", "BASE_NAME"),
+        (SCRIPTS / "review-analyze-head.sh", "codeboarding-review/head-state", "head", "HEAD_NAME"),
+    ),
+    "sync": ((SCRIPTS / "sync-generate-baseline.sh", "codeboarding-sync/analysis", "base", "BASE_NAME"),),
 }
 
 
@@ -31,27 +37,45 @@ def read_outputs(output: Path) -> dict[str, str]:
 
 
 def run_steps(env: dict[str, str], output: Path) -> tuple[int, str, dict[str, str]]:
-    """Runs one mode's analysis steps as action.yml does, each seeing the outputs before it.
+    """Runs one mode's analysis steps as action.yml does, each seeing the outputs before it,
+    and after each its stage step, as action.yml does even when the analysis failed.
 
-    Returns the first failing exit code (or 0), everything the steps logged, and their outputs.
+    Returns the first failing exit code (or 0), everything the steps logged, and their
+    outputs; a stage step's store_name is <kind>_store_name.
     """
     env = dict(env)
-    kind = env.pop("ANALYSIS_KIND", "review")
-    output.write_text("", encoding="utf-8")
+    mode = env.pop("ANALYSIS_KIND", "review")
+    values: dict[str, str] = {}
     log = ""
-    for script in STEPS[kind]:
-        base = read_outputs(output).get("base_analysis_path", "")
+    for script, state, kind, name in STEPS[mode]:
+        output.write_text("", encoding="utf-8")
         result = subprocess.run(
             [str(script)],
-            env={**env, "GITHUB_OUTPUT": str(output), "BASE_ANALYSIS_PATH": base},
+            env={**env, "GITHUB_OUTPUT": str(output), "BASE_ANALYSIS_PATH": values.get("base_analysis_path", "")},
             capture_output=True,
             text=True,
             check=False,
         )
         log += result.stdout + result.stderr
-        if result.returncode != 0:
-            return result.returncode, log, read_outputs(output)
-    return 0, log, read_outputs(output)
+        step = read_outputs(output)
+        values.update(step)
+        ok = result.returncode == 0
+        if "STAGE_DIR" in env and (ok or kind == "base"):
+            staged = output.with_name(output.name + "-stage")
+            staged.write_text("", encoding="utf-8")
+            stage = {
+                "STATE_DIR": f"{env['RUNNER_TEMP']}/{state}",
+                "KIND": kind,
+                "NAME": env.get(name, ""),
+                "OK": "true" if ok else "false",
+                "CURRENT": step.get("current", ""),
+                "GITHUB_OUTPUT": str(staged),
+            }
+            subprocess.run([str(STAGE)], env={**env, **stage}, check=True)
+            values.update({f"{kind}_{key}": value for key, value in read_outputs(staged).items()})
+        if not ok:
+            return result.returncode, log, values
+    return 0, log, values
 
 
 ENGINE_STUB = '''#!/usr/bin/env python3
@@ -74,6 +98,8 @@ with open(os.environ["CB_ENGINE_LOG"], "a") as log:
         "run_id": os.environ.get("CODEBOARDING_RUN_ID", ""),
         "seed": seed and seed.get("id"),
         "static": open(static).read() if os.path.isfile(static) else None,
+        "config": sorted(f for f in (".codeboardingignore", "health/health_config.json", "health/.healthignore")
+                         if os.path.isfile(os.path.join(output, f))),
     }) + "\\n")
 with open(static, "w") as handle:
     handle.write(f"static of the {role}")
@@ -293,6 +319,18 @@ class NameTests(StoreTestCase):
         self.assertNotIn("warmstart_name", names)
         self.assertFalse((self.stage_dir / "claim").exists())
 
+    def test_a_merge_base_whose_tree_cannot_be_read_gets_no_name(self) -> None:
+        self.check_out(self.commit({"app.py": "pass\n"}))
+        output = self.root / "names-output"
+        output.write_text("", encoding="utf-8")
+        env = self.env(STORE="true", MERGE_BASE_SHA="f" * 40, PR_NUMBER="7", IS_FORK="false")
+
+        result = subprocess.run([str(NAMES)], env={**env, "GITHUB_OUTPUT": str(output)}, capture_output=True, text=True)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Could not read the tree of {'f' * 7}", result.stdout)
+        self.assertEqual(output.read_text(encoding="utf-8"), "")
+
     def test_without_an_artifact_store_there_are_no_names(self) -> None:
         self.check_out(self.commit({"app.py": "pass\n"}))
         output = self.root / "names-output"
@@ -376,10 +414,33 @@ class ReviewTests(StoreTestCase):
 
         values = self.review(expect=1, CB_FAIL="base")
 
-        self.assertEqual(values["store_name"], f"{self.names_['base_name']}-partial")
+        self.assertEqual(values["base_store_name"], f"{self.names_['base_name']}-partial")
         partial = self.stage_dir / "base"
         self.assertFalse((partial / "analysis.json").exists(), "the analysis there is its seed's, not this commit's")
         self.assertEqual((partial / "static_analysis.pkl").read_text(encoding="utf-8"), "static of the base")
+
+    def test_a_failed_head_stores_nothing(self) -> None:
+        # No run builds a head from scratch, so its static analysis alone is never read.
+        self.fetched_base()
+
+        values = self.review(expect=1, CB_FAIL="head")
+
+        self.assertFalse((self.stage_dir / "head").exists())
+        self.assertNotIn("head_store_name", values)
+        self.assertEqual(values["base_store_name"], self.names_["base_name"], "the base it built is kept")
+
+    def test_a_stored_base_is_renewed_only_near_its_expiry(self) -> None:
+        # It expires on 10 January 2027; a review artifact names it for 14 days.
+        self.store(self.names_["base_name"], {"analysis.json": self.stored_base})
+        output = self.root / "fetch-output"
+        for within, renew in (("1", "false"), ("400", "true")):
+            with self.subTest(within=within):
+                output.write_text("", encoding="utf-8")
+                env = self.env(
+                    ARTIFACT_NAME=self.names_["base_name"], DEST=str(self.base_dir), RENEW_WITHIN_DAYS=within
+                )
+                subprocess.run([str(SCRIPTS / "fetch-state.sh")], env={**env, "GITHUB_OUTPUT": str(output)}, check=True)
+                self.assertEqual(read_outputs(output), {"renew": renew, "artifact_id": "1"})
 
     def test_scratch_files_are_not_stored(self) -> None:
         self.fetched_base()
@@ -479,7 +540,7 @@ class ReviewTests(StoreTestCase):
 
     def test_invalid_depth_fails_before_analysis(self) -> None:
         result = subprocess.run(
-            [str(STEPS["review"][0])],
+            [str(STEPS["review"][0][0])],
             env={"PATH": os.environ["PATH"], "DEPTH_CAP": "-1"},
             capture_output=True,
             text=True,
@@ -500,9 +561,16 @@ class NearestTests(StoreTestCase):
         self.newer = self.commit({"d.py": "pass\n"})
         self.check_out(self.commit({"feature.py": "pass\n"}))
 
-    def stored(self, sha: str, *, fork: bool = False) -> None:
+    def stored(self, sha: str, *, fork: bool = False, pr_number: str = "") -> None:
         tree = self._git(self.work, "rev-parse", f"{sha}^{{tree}}")
-        self.store(f"codeboarding-base-{sha}-{tree}", {"analysis.json": json.dumps({"id": sha})}, fork=fork)
+        self.store(
+            f"codeboarding-base-{sha}-{tree}",
+            {
+                "analysis.json": json.dumps({"id": sha}),
+                "metadata.json": json.dumps({"kind": "base", "pr_number": pr_number}),
+            },
+            fork=fork,
+        )
 
     def review(self) -> None:
         names = self.names(MERGE_BASE_SHA=self.merge_base, PR_NUMBER="42", IS_FORK="false")
@@ -527,6 +595,15 @@ class NearestTests(StoreTestCase):
         self.stored(self.older)
         self.stored(self.newer)
         self.gh["behind"][self.newer] = 1
+
+        self.review()
+
+        self.assertEqual(self.calls()[0]["seed"], self.older)
+
+    def test_a_pull_requests_head_is_never_taken_for_the_branchs_own(self) -> None:
+        # Its merge commit can be on the branch while the head itself holds work it never took.
+        self.stored(self.older)
+        self.stored(self.newer, pr_number="9")
 
         self.review()
 
@@ -558,14 +635,52 @@ class SyncTests(StoreTestCase):
             **extra,
         )
 
+    def stored_here(self, metadata: dict) -> None:
+        """This commit's stored analysis, labelled with `metadata`."""
+        self.store(
+            self.names_["base_name"],
+            {"analysis.json": json.dumps({"id": "stored"}), "metadata.json": json.dumps(metadata)},
+        )
+
     def test_the_stored_analysis_of_the_commit_is_stored_again_only_when_it_changed(self) -> None:
-        self.store(self.names_["base_name"], {"analysis.json": json.dumps({"id": "stored"})})
+        # A sync whose delivery failed: it grew from the branch's latest analysis.
+        self.stored_here({"updated_from": digest(self.latest.encode())})
 
         values = self.sync(CB_REUSE="unchanged")
 
         self.assertEqual(self.calls()[0]["seed"], "stored")
         self.assertEqual(values["analysis_mode"], "unchanged")
-        self.assertNotIn("store_name", values)
+        self.assertNotIn("base_store_name", values)
+
+    def test_the_stored_analysis_of_the_commit_off_the_latest_lineage_is_passed_over(self) -> None:
+        # A pull request's head that a fast-forward made this commit, grown from another base.
+        self.stored_here({"base_digest": "another base", "updated_from": "another base"})
+
+        values = self.sync(CB_REUSE="unchanged")
+
+        self.assertEqual(self.calls()[0]["seed"], "committed analysis")
+        self.assertEqual(values["base_store_name"], self.names_["base_name"])
+
+    def test_without_a_latest_analysis_the_stored_analysis_of_the_commit_is_taken(self) -> None:
+        self.check_out(self.commit({".codeboarding/analysis.json": None}))
+        self.names_ = self.names()
+        self.stored_here({"base_digest": "another base"})
+
+        self.sync()
+
+        self.assertEqual(self.calls()[0]["seed"], "stored")
+
+    def test_fresh_analysis_keeps_the_user_configuration(self) -> None:
+        self.check_out(
+            self.commit({".codeboarding/health/health_config.json": "{}", ".codeboarding/.codeboardingignore": "x/\n"})
+        )
+        self.names_ = self.names()
+
+        self.sync(FRESH_ANALYSIS="true")
+
+        call = self.calls()[0]
+        self.assertEqual((call["mode"], call["seed"]), ("full", None))
+        self.assertEqual(call["config"], [".codeboardingignore", "health/health_config.json"])
 
     def test_a_squash_merged_head_grown_from_the_latest_analysis_is_reused(self) -> None:
         tree = self.names_["base_name"].rsplit("-", 1)[1]
@@ -579,7 +694,7 @@ class SyncTests(StoreTestCase):
 
         self.assertEqual(self.calls()[0]["seed"], "pr head")
         self.assertEqual(self.staged("base")["updated_from"], digest(json.dumps({"id": "pr head"}).encode()))
-        self.assertEqual(values["store_name"], self.names_["base_name"])
+        self.assertEqual(values["base_store_name"], self.names_["base_name"])
 
     def test_the_branchs_latest_analysis_is_the_seed_otherwise(self) -> None:
         self.sync()

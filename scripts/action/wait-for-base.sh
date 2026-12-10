@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # One build per stored analysis. A review about to build BASE_NAME has published a
-# claim, CLAIM_NAME, from its run; a sync with no analysis to continue from only
-# waits. The lowest claim, by artifact id, whose run is still going builds it; every
-# other run waits for it, checking about every POLL_SECONDS. When that run ends
+# claim, CLAIM_NAME, from its job; a sync with no analysis to continue from only
+# waits. The lowest claim, by artifact id, whose job is still going builds it; every
+# other run waits for it, checking about every POLL_SECONDS. When that job ends
 # without storing it, the next claimant still going builds it. After
 # BASE_WAIT_MINUTES a run stops waiting.
 #
@@ -20,29 +20,34 @@ build() {
   echo "$1"
   exit 0
 }
+# Whether job $2 of run $1 is still going, or the run when the claim named no job:
+# 0 going, 1 ended, 2 unknown.
 going() {
-  local status
-  status="$(api "repos/$REPOSITORY/actions/runs/$1" --jq .status 2>/dev/null)" || return 2
+  local status path="runs/$1"
+  [ -z "$2" ] || path="jobs/$2"
+  status="$(api "repos/$REPOSITORY/actions/$path" --jq .status 2>/dev/null)" || return 2
   [ -n "$status" ] && [ "$status" != null ] || return 2
   [ "$status" != completed ]
 }
-# The run of the lowest claim whose run is still going; this run's own when no
+# "<run> <job>" of the lowest claim whose job is still going; this run's own when no
 # claim below it is.
 builder() {
-  local run status
-  while read -r _ _ _ _ run; do
+  local id run job status archive="$RUNNER_TEMP/codeboarding-claim.zip"
+  while read -r _ id _ _ run; do
     [ "$run" != "$GITHUB_RUN_ID" ] || break
+    job="$(api "repos/$REPOSITORY/actions/artifacts/$id/zip" > "$archive" 2>/dev/null &&
+      unzip -p "$archive" claim.json 2>/dev/null | jq -r '.job_id // empty' 2>/dev/null || true)"
     status=0
-    going "$run" || status=$?
+    going "$run" "$job" || status=$?
     [ "$status" != 2 ] || return 1
-    [ "$status" != 0 ] || { echo "$run"; return 0; }
+    [ "$status" != 0 ] || { echo "$run $job"; return 0; }
   done < <(list_artifacts "$CLAIM_NAME" 1 | sort -k2,2n)
   echo "$GITHUB_RUN_ID"
 }
 
 # A claim uploaded at the same moment as this one is listed a little later.
 sleep "${CLAIM_SETTLE_SECONDS:-10}"
-start=$SECONDS next_poll=$SECONDS run=""
+start=$SECONDS next_poll=$SECONDS run="" job=""
 while :; do
   if [ "$SECONDS" -ge "$next_poll" ]; then
     if [ -n "$(list_artifacts "$BASE_NAME" 1)" ]; then
@@ -54,12 +59,13 @@ while :; do
     status=1
     if [ -n "$run" ]; then
       status=0
-      going "$run" || status=$?
+      going "$run" "$job" || status=$?
     fi
     [ "$status" != 2 ] || build "::warning::Could not read run $run; building $BASE_NAME here."
     if [ "$status" = 1 ]; then
       [ -z "$run" ] || echo "Run $run ended without storing $BASE_NAME."
-      run="$(builder)" || build "::warning::Could not read the claims on $BASE_NAME; building it here."
+      claimant="$(builder)" || build "::warning::Could not read the claims on $BASE_NAME; building it here."
+      read -r run job <<< "$claimant"
     fi
     [ "$run" != "$GITHUB_RUN_ID" ] || build "::notice::No other run is building $BASE_NAME; building it here."
     next_poll=$(( SECONDS + poll ))

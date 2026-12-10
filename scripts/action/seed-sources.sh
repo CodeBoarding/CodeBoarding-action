@@ -52,10 +52,13 @@ from_nearest() {
     case "$kind" in
       entry) from_codeboarding_baseline "$repository" "$state" "$config_from" 2 "$commit" || continue ;;
       artifact)
-        # A stored analysis may be a pull request's head, holding work the branch
-        # never took. Only the branch's own commits: those it already contains.
+        # Only the branch's own analyses: of a commit it contains, and not a pull
+        # request's head, which holds work the branch never took even when its
+        # merge commit is on the branch. Checked from the best down, so only what
+        # is ranked above the winner is downloaded.
         [ "$(api "repos/$repository/compare/$commit...$branch" --jq .behind_by 2>/dev/null)" = 0 ] || continue
-        fetch_stored "$locator" "$found" && [ -f "$found/analysis.json" ] || continue
+        fetch_stored "$locator" "$found" && [ -f "$found/analysis.json" ] && [ -f "$found/metadata.json" ] &&
+          [ -z "$(json_field "$found/metadata.json" pr_number)" ] || continue
         replace_state "$found" "$state" "$config_from"
         ;;
       *) continue ;;

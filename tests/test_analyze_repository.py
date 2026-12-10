@@ -125,11 +125,34 @@ class AnalyzeRepositoryTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), message)
                 self.assertEqual(outputs.read_text(), f"failure_reason={message}\n")
 
-    def test_run_command_names_a_rejected_key(self) -> None:
+    def test_a_refused_call_is_not_taken_for_a_rejected_key(self) -> None:
+        # argparse exits 2 too: an older Core than the pin refuses --depth-cap.
         with tempfile.TemporaryDirectory() as tmp:
-            error = self._fail_with(2, Path(tmp) / "github_output")
+            outputs = Path(tmp) / "github_output"
+            program = "import sys; print('codeboarding: error: unrecognized arguments: --depth-cap 2', file=sys.stderr); sys.exit(2)"
+            with patch.dict("os.environ", {"GITHUB_OUTPUT": str(outputs)}), patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(ar.AnalysisError) as caught:
+                    ar._run_command([sys.executable, "-c", program], Path(tmp) / "out")
 
-            self.assertIn("rejected the API key", str(error))
+            message = "The CodeBoarding CLI refused the call (exit code 2): codeboarding: error: unrecognized arguments: --depth-cap 2"
+            self.assertEqual(str(caught.exception), message)
+            self.assertEqual(outputs.read_text(), f"failure_reason={message}\n")
+
+    def test_a_refusal_in_the_payload_says_what_core_said(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp) / "github_output"
+            payload = json.dumps(
+                {"mode": "incremental", "error": "OPENAI_API_KEY is not set", "kind": "api_key_missing"}
+            )
+            with (
+                patch.dict("os.environ", {"GITHUB_OUTPUT": str(outputs)}),
+                self.assertRaises(ar.AnalysisError) as caught,
+            ):
+                ar._parse_cli_response(payload, tmp)
+
+            message = "CodeBoarding could not analyze (api_key_missing): OPENAI_API_KEY is not set"
+            self.assertEqual(str(caught.exception), message)
+            self.assertEqual(outputs.read_text(), f"failure_reason={message}\n")
 
     def test_run_command_leaves_other_failures_unnamed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -188,8 +211,9 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             out_dir = root / "out"
             checkout.mkdir()
             out_dir.mkdir()
-            stale_artifact = out_dir / "fingerprint.json"
-            stale_artifact.write_text("stale", encoding="utf-8")
+            # fresh_analysis: the action cleared the directory and copied the user's configuration in.
+            config = out_dir / ".codeboardingignore"
+            config.write_text("build/\n", encoding="utf-8")
 
             def fake_run(_args, output_dir):
                 self.assertIn("--depth-cap", _args)
@@ -214,7 +238,7 @@ class AnalyzeRepositoryTests(unittest.TestCase):
 
             self.assertIn(f"analysis_path={out_dir / 'analysis.json'}", stdout.getvalue())
             self.assertIn("analysis_mode=full", stdout.getvalue())
-            self.assertFalse(stale_artifact.exists(), "a forced run reuses nothing")
+            self.assertTrue(config.exists(), "--force is Core's to honour; the configuration stays")
 
     def test_old_depth_input_is_rejected(self) -> None:
         with patch("sys.stderr", io.StringIO()), patch.object(ar, "_run_command") as command:

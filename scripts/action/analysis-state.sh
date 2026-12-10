@@ -72,11 +72,12 @@ fetch_trees() {
     for sha in "${missing[@]}"; do "${fetch[@]}" "$sha" >/dev/null 2>&1 || true; done
 }
 
-# The git tree hash of commit $1 (fetched by fetch_trees) without .codeboarding/,
+# The git tree hash of commit $1 (fetched by fetch_trees; fails without it) without .codeboarding/,
 # except the user configuration: everything an analysis of it depends on, and
 # nothing the analysis itself adds when sync commits it there.
 normalized_tree() {
   local index="$TREES/normalized-index"
+  git -C "$TREES" cat-file -e "$1^{commit}" 2>/dev/null || return 1
   rm -f "$index"
   git -C "$TREES" ls-tree -r -z --full-tree "$1" | python3 -c 'import sys
 keep = {".codeboarding/" + name for name in sys.argv[1:]}
@@ -145,40 +146,25 @@ list_artifacts() {
   } | sort -r
 }
 
-# Lays out what an upload step stores, and names it in the step's store_name output.
-# A run that failed ($4 is not true) stores only its static analysis, as
-# <name>-partial, for the next run that builds this commit from nothing; with none
-# it stores nothing. The label is written here rather than carried in the state, so
-# an analysis never inherits the label of the one it grew from.
-stage() {
-  local state="$1" kind="$2" name="$3" ok="$4" dest
-  [ -n "${STAGE_DIR:-}" ] && [ -n "$name" ] && [ -d "$state" ] || return 0
-  dest="$STAGE_DIR/$kind"
-  rm -rf "$dest"
+# Writes the label of the analysis about to grow in state $1, as kind $2 under name
+# $3, for stage-analysis.sh to put on it. Written before Core runs, so a run that
+# times out still stores what it got to, and outside the state, so an analysis never
+# inherits the label of the one it grew from. kind "base" is what the webview
+# accepts as a base graph; a head also records the base graph it grew from, so the
+# pull request's next run knows whether it may continue it.
+label() {
+  local state="$1" kind="$2" name="$3"
+  [ -n "${STAGE_DIR:-}" ] && [ -n "$name" ] || return 0
   mkdir -p "$STAGE_DIR"
-  cp -a "$state" "$dest"
-  # Run logs and lock files are the engine's scratch, not analysis state, and every
-  # fetch pays for them. Health config stays: a run seeded from this reads it.
-  rm -rf "$dest/logs"
-  find "$dest" -name '*.lock' -delete
-  if [ "$ok" != true ]; then
-    # Any analysis here is the seed's, not one of this commit.
-    rm -f "$dest/analysis.json"
-    [ -f "$dest/static_analysis.pkl" ] || { rm -rf "$dest"; return 0; }
-    name="$name-partial"
-  fi
-  # kind "base" is what the webview accepts as a base graph. A head records the base
-  # graph it grew from, so the pull request's next run knows whether it may continue it.
   python3 -c 'import json,os,sys
-_, _, commit, tree, *_ = sys.argv[2].split("-")
+_, _, commit, tree = sys.argv[2].split("-")
 head = sys.argv[3] == "head"
 json.dump({
     "kind": "base",
     "commit": commit,
     "tree": tree,
-    "updated_from": os.environ.get("UPDATED_FROM", ""),
+    "updated_from": sys.argv[4],
     "base_digest": os.environ.get("BASE_DIGEST", "") if head else "",
     "pr_number": os.environ.get("PR_NUMBER", "") if head else "",
-}, open(sys.argv[1], "w"), indent=2)' "$dest/metadata.json" "$name" "$kind"
-  echo "store_name=$name" >> "$GITHUB_OUTPUT"
+}, open(sys.argv[1], "w"), indent=2)' "$STAGE_DIR/$kind-metadata.json" "$name" "$kind" "$(analysis_digest "$state/analysis.json")"
 }
