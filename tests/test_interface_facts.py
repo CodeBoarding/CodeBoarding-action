@@ -85,6 +85,19 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(sorted(facts["manifests"]), sorted(manifests + ["examples/demo/pyproject.toml"]))
         self.assertEqual((facts["version"], facts["left_out"], facts["statements"]), (1, [], {}))
 
+    def test_a_path_the_service_would_refuse_is_skipped_as_if_absent(self):
+        # A path this long cannot be made on every file system, so the rule collect applies is asked directly.
+        longest = "a/" * 2047 + "bc"
+        self.assertEqual(len(longest), interface_facts.MAX_PATH_CHARS)
+        self.assertTrue(interface_facts.carried(longest))
+        self.assertTrue(interface_facts.carried("src/a.py"))
+        for name in (longest + "d", "back\\slash.py", "", "/a.py", "a//b.py", "./a.py", "a/../b.py", "a/"):
+            self.assertFalse(interface_facts.carried(name), name)
+        root = _checkout({"back\\slash.py": "import y\n", "a.py": "import x\n"}, self.root)
+        with mock.patch.object(interface_facts, "MAX_PATH_CHARS", 4):
+            facts = interface_facts.collect(root)
+        self.assertEqual((facts["paths"], facts["statements"]), (["a.py"], {"a.py": [[1, "import x"]]}))
+
     def test_a_manifest_or_program_over_its_limit_is_a_path_left_out_and_never_read_whole(self):
         big_import = "import " + "x" * 20 + "\n"
         files = {"package-lock.json": "x" * 20, "package.json": "{}", "big.py": big_import, "small.py": "import y\n"}
