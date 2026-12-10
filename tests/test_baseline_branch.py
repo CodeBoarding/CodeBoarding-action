@@ -199,7 +199,9 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
 
         self.assertEqual((values["committed"], values["files_written"]), ("true", "4"), "three analysis files and it")
         self.assertIn("second", git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"))
-        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"), '{"sha": "first", "entries": []}')
+        self.assertEqual(
+            git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"), '{"sha": "first", "entries": []}'
+        )
         self.assertIn("keeping the one already on", result.stdout)
         _result, values = self._deliver()
         self.assertEqual(values["committed"], "false", "a rerun with the kept interface adds nothing")
