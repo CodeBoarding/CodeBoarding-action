@@ -976,7 +976,9 @@ def _final(env: dict, key: dict, guide_status: str | None, architecture: dict, m
     says `no_model`; with source off, merge risk is partial. Anything else short of `ok` is asked again."""
     no_model = key["caller"] == "unreachable provider"
     risk = merge_risk or {}
-    settled_risk = risk.get("status") == "partial" and (not source_allowed(env) or risk.get("unchecked") == "no_model")
+    settled_risk = risk.get("status") == "partial" and (
+        not source_allowed(env) or (no_model and risk.get("unchecked") == "no_model")
+    )
     return (
         (guide_status == "ok" or (no_model and guide_status is None))
         and architecture.get("status") == "ok"

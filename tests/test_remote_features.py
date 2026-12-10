@@ -1053,12 +1053,15 @@ class ReuseTests(_ServiceCase):
             (no_model, {**settled, "unchecked": "no_model"}, True, 2),
             # The same provider, but a checklist that timed out: asking again may finish it.
             (no_model, {**settled, "unchecked": "timeout"}, False, 2),
+            # The hosted model out of reach this once: asking again may reach it.
+            ({}, {**settled, "unchecked": "no_model"}, False, 3),
         ]
         for settings, risk, kept, requests in cases:
             with self.subTest(settings=settings, unchecked=risk["unchecked"]), mock.patch.dict(self.env, settings):
                 self.respond = lambda path, body: (
                     (200, {**RISK_ANSWER, **risk}) if path.endswith("merge-risk") else (_complete(path, body))
                 )
+                shutil.rmtree(self.env["PREVIOUS_RESULTS_DIR"], ignore_errors=True)  # nothing kept yet
                 self.assertEqual(len(self.run_review()[0]), requests)
                 self.assertEqual(Path(self.env["SAVE_RESULTS_DIR"]).exists(), kept)
                 self.next_run()
