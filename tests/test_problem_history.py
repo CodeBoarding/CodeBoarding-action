@@ -1024,7 +1024,7 @@ class WiringTests(unittest.TestCase):
         ):
             self.assertIn(wired, self.step())
         self.assertLess(
-            self.ACTION.index("- name: Publish baseline analysis for the analyzed commit"),
+            self.ACTION.index("- name: Store the analysis\n"),
             self.ACTION.index("- name: Update problem history"),
         )
 

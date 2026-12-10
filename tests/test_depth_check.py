@@ -225,7 +225,7 @@ class WiringTests(unittest.TestCase):
     def test_its_reason_reaches_the_pull_request_and_the_sync_summary(self):
         review = ACTION[ACTION.index("- name: Post review failure") :]
         self.assertIn("steps.depth.outputs.failure_reason", review)
-        summary = ACTION[ACTION.index("- name: Write sync summary") : ACTION.index("- name: Generate review baseline")]
+        summary = ACTION[ACTION.index("- name: Write sync summary") : ACTION.index("- name: Analyze pull request")]
         self.assertIn("steps.depth.outputs.failure_reason", summary)
 
     def test_ci_runs_the_behaviour_tests_where_pyyaml_is_installed(self):

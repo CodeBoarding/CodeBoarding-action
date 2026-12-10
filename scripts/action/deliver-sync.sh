@@ -18,12 +18,8 @@ SH
 chmod 700 "$ASKPASS"
 export GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0
 trap 'rm -f "$ASKPASS"' EXIT
-# baseline_sha is the commit written on top of the analyzed one, set only when
-# in_place writes one. It differs only in .codeboarding files the fingerprint
-# ignores, so the analysis is published under it too: a pull request opened
-# either side of it still gets an exact hit.
 emit_result() {
-  printf 'files_written=%s\ncommitted=%s\nbaseline_sha=%s\n' "$1" "$2" "${3:-}" >> "$GITHUB_OUTPUT"
+  printf 'files_written=%s\ncommitted=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
 }
 classify_push_failure() {
   local expected="$1" branch="$2" push_output="$3" current
@@ -46,13 +42,7 @@ classify_push_failure() {
 
 # shellcheck source=scripts/action/codeboarding-baseline.sh
 source "$ACTION_PATH/scripts/action/codeboarding-baseline.sh"
-if [ -n "${BASELINE_BRANCH:-}" ]; then
-  # The synced branch is never written from here, so its old copy can only be pointed out.
-  if git ls-files --error-unmatch .codeboarding/analysis.json >/dev/null 2>&1; then
-    echo "::warning::$SYNCED_BRANCH still has an old analysis in .codeboarding/ that sync no longer updates; it is saved to $BASELINE_BRANCH now. You can delete it from $SYNCED_BRANCH, keeping .codeboarding/.codeboardingignore and the health configuration."
-  fi
-  save_to_codeboarding_baseline
-fi
+[ -z "${BASELINE_BRANCH:-}" ] || save_to_codeboarding_baseline
 
 "$ACTION_PATH/scripts/action/install-sync.sh" > "$GENERATED_PATHS"
 stage_paths=()
@@ -93,4 +83,4 @@ push_status=0
 push_output="$(git push "$REMOTE" "HEAD:refs/heads/$SYNCED_BRANCH" 2>&1)" || push_status=$?
 echo "$push_output" >&2
 [ "$push_status" = 0 ] || classify_push_failure "$BASE_SHA" "$SYNCED_BRANCH" "$push_output"
-emit_result "$files_written" true "$(git rev-parse HEAD)"
+emit_result "$files_written" true

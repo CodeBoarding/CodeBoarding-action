@@ -27,32 +27,29 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             root = Path(tmp)
             out = root / "analysis.json"
             out.write_text("ok", encoding="utf-8")
-            payload = json.dumps({"analysis_path": "analysis.json", "requiresFullAnalysis": True})
-            requires_full, path, _ = ar._parse_cli_response(payload, str(root))
-            self.assertTrue(requires_full)
+            payload = json.dumps({"analysis_path": "analysis.json", "requiresFullAnalysis": False, "reuse": "depth"})
+            path, response = ar._parse_cli_response(payload, str(root))
             self.assertEqual(path, out)
+            self.assertEqual(response["reuse"], "depth")
 
-    def test_parse_cli_response_rejects_invalid_bool(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            payload = json.dumps({"analysis_path": "analysis.json", "requiresFullAnalysis": "maybe"})
-            root = Path(tmp)
-            (root / "analysis.json").write_text("x", encoding="utf-8")
-            with self.assertRaises(ar.AnalysisError):
-                ar._parse_cli_response(payload, str(root))
-
-    def test_parse_cli_response_accepts_full_fallback_without_analysis_path(self) -> None:
-        payload = json.dumps({"error": "baseline unavailable", "requiresFullAnalysis": True})
-        requires_full, path, _ = ar._parse_cli_response(payload, "/tmp/output")
-        self.assertTrue(requires_full)
-        self.assertIsNone(path)
+    def test_parse_cli_response_rejects_a_request_for_a_full_run(self) -> None:
+        """With --depth-cap Core settles every difference itself; asking for a full run breaks the contract."""
+        for value in (True, "maybe", None):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "analysis.json").write_text("x", encoding="utf-8")
+                payload = json.dumps({"analysis_path": "analysis.json", "requiresFullAnalysis": value})
+                with self.assertRaises(ar.AnalysisError):
+                    ar._parse_cli_response(payload, str(root))
 
     def test_parse_cli_response_accepts_logs_before_json(self) -> None:
-        raw = "Analyzing repository...\n" + json.dumps(
-            {"error": "baseline unavailable", "requiresFullAnalysis": True}, indent=2
-        )
-        requires_full, path, _ = ar._parse_cli_response(raw, "/tmp/output")
-        self.assertTrue(requires_full)
-        self.assertIsNone(path)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "analysis.json").write_text("x", encoding="utf-8")
+            raw = "Analyzing repository...\n" + json.dumps(
+                {"analysis_path": "analysis.json", "requiresFullAnalysis": False}, indent=2
+            )
+            path, _ = ar._parse_cli_response(raw, tmp)
+            self.assertEqual(path, Path(tmp) / "analysis.json")
 
     def test_run_command_streams_stdout_to_action_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -143,7 +140,7 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             self.assertIn("exit code 1", str(error))
             self.assertFalse(outputs.exists())
 
-    def test_parse_main_incremental_success(self) -> None:
+    def test_incremental_passes_the_depth_and_reports_how_core_reused_the_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             checkout = root / "repo"
@@ -152,50 +149,37 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             out_dir.mkdir()
             analysis_path = out_dir / "analysis.json"
             analysis_path.write_text("ok", encoding="utf-8")
+            seed = out_dir / "static_analysis.pkl"
+            seed.write_text("seed", encoding="utf-8")
+
+            def fake_run(args, _output_dir):
+                self.assertEqual(args[1], "incremental")
+                self.assertEqual(args[args.index("--depth-cap") + 1], "3")
+                self.assertNotIn("--force", args)
+                return json.dumps(
+                    {
+                        "analysis_path": str(analysis_path.relative_to(out_dir.parent)),
+                        "requiresFullAnalysis": False,
+                        "reuse": "regrouped",
+                    }
+                )
 
             stdout = io.StringIO()
-            with unittest.mock.patch("sys.stdout", stdout):
-                with patch.object(
-                    ar,
-                    "_run_command",
-                    return_value=json.dumps(
-                        {
-                            "analysis_path": str(analysis_path.relative_to(out_dir.parent)),
-                            "requiresFullAnalysis": False,
-                        }
-                    ),
-                ) as _mock:
-                    ar.main(
-                        [
-                            "incremental",
-                            "--checkout",
-                            str(checkout),
-                            "--output-dir",
-                            str(out_dir),
-                        ]
-                    )
+            with patch("sys.stdout", stdout), patch.object(ar, "_run_command", side_effect=fake_run):
+                ar.main(["incremental", "--checkout", str(checkout), "--output-dir", str(out_dir), "--depth-cap", "3"])
             lines = dict(line.split("=", 1) for line in stdout.getvalue().splitlines() if "=" in line)
-            self.assertEqual(lines.get("analysis_mode"), "incremental")
-            self.assertEqual(lines.get("requires_full_analysis"), "false")
-            self.assertEqual(lines.get("analysis_path"), str(analysis_path))
+            self.assertEqual(lines, {"analysis_mode": "regrouped", "analysis_path": str(analysis_path)})
+            self.assertTrue(seed.exists(), "an incremental run continues from what the directory holds")
 
-    def test_main_full_fails_without_depth(self) -> None:
+    def test_every_mode_needs_a_depth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             checkout = root / "repo"
-            out_dir = root / "out"
             checkout.mkdir()
-            out_dir.mkdir()
-            with self.assertRaises(SystemExit):
-                ar.main(
-                    [
-                        "full",
-                        "--checkout",
-                        str(checkout),
-                        "--output-dir",
-                        str(out_dir),
-                    ]
-                )
+            for mode in ("incremental", "full"):
+                with self.subTest(mode=mode), patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        ar.main([mode, "--checkout", str(checkout), "--output-dir", str(root / "out")])
 
     def test_main_full_uses_generated_analysis_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,6 +193,7 @@ class AnalyzeRepositoryTests(unittest.TestCase):
 
             def fake_run(_args, output_dir):
                 self.assertIn("--depth-cap", _args)
+                self.assertIn("--force", _args)
                 self.assertNotIn("--depth-level", _args)
                 (output_dir / "analysis.json").write_text("ok", encoding="utf-8")
                 return "human-readable CLI output"
@@ -228,7 +213,8 @@ class AnalyzeRepositoryTests(unittest.TestCase):
                 )
 
             self.assertIn(f"analysis_path={out_dir / 'analysis.json'}", stdout.getvalue())
-            self.assertFalse(stale_artifact.exists())
+            self.assertIn("analysis_mode=full", stdout.getvalue())
+            self.assertFalse(stale_artifact.exists(), "a forced run reuses nothing")
 
     def test_old_depth_input_is_rejected(self) -> None:
         with patch("sys.stderr", io.StringIO()), patch.object(ar, "_run_command") as command:
@@ -253,6 +239,8 @@ class AnalyzeRepositoryTests(unittest.TestCase):
                             str(checkout),
                             "--output-dir",
                             str(out_dir),
+                            "--depth-cap",
+                            "2",
                         ]
                     )
 

@@ -63,13 +63,32 @@ class ActionInputTests(unittest.TestCase):
         self.assertIn("required: true", block)
         self.assertNotIn("default:", block)
 
-    def test_depth_is_wired_to_state_identity_and_both_analysis_modes(self) -> None:
+    def test_depth_and_fresh_analysis_reach_every_analysis(self) -> None:
         self.assertIn("default: '2'", self.inputs["depth_cap"])
         self.assertNotIn("depth_level", self.inputs)
-        for identifier in ("id: state", "id: sync_analyze", "id: review_analyze"):
+        self.assertIn("default: 'false'", self.inputs["fresh_analysis"])
+        for identifier in ("id: sync_analyze", "id: review_baseline", "id: review_analyze"):
             start = ACTION.index(identifier)
             block = ACTION[start : ACTION.index("\n      run:", start)]
             self.assertIn("DEPTH_CAP: ${{ inputs.depth_cap }}", block)
+            self.assertIn("FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}", block)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        for name in ("fresh_analysis", "base_wait_minutes"):
+            self.assertIn(f"| `{name}` |", readme)
+
+    def test_every_store_upload_skips_forks(self) -> None:
+        """A stored analysis is read by later runs' pickle loader, so a fork's run never writes one."""
+        steps = ACTION.split("\n    - name: ")
+        uploads = [
+            step
+            for step in steps
+            if "actions/upload-artifact" in step
+            and "codeboarding-review-" not in step
+            and "codeboarding-preview-" not in step
+        ]
+        self.assertEqual(len(uploads), 4, [step.splitlines()[0] for step in uploads])
+        for step in uploads:
+            self.assertIn("steps.guard.outputs.is_fork != 'true'", step, step.splitlines()[0])
 
     def test_default_workflow_reviews_drafts_on_open_and_new_commits(self) -> None:
         self.assertNotIn("github.event.pull_request.draft", DOGFOOD)

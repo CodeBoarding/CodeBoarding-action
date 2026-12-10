@@ -1,11 +1,11 @@
 # shellcheck shell=bash
 # The analysis branch (codeboarding_analysis_location: codeboarding_branch, BASELINE_BRANCH
 # here, codeboarding/baseline): an orphan branch holding one commit per sync, each with trailers naming the
-# commit it analysed (CodeBoarding-Source), the branch that commit is on
-# (CodeBoarding-Branch) and the configuration it ran under (CodeBoarding-Config).
-# Sync writes it; sync and review read it. Sourced, not run; needs analysis-state.sh.
+# commit it analysed (CodeBoarding-Source) and the branch that commit is on
+# (CodeBoarding-Branch). Sync writes it; sync and review read it. Sourced, not run;
+# needs analysis-state.sh.
 
-# How far below a commit a reader looks for an entry describing it or an ancestor.
+# How far back the synced branch is fetched to tell an older analysis from a newer one.
 CATCHUP_BOUND="${CATCHUP_BOUND:-100}"
 BASELINE_BRANCH_DEPTH="${BASELINE_BRANCH_DEPTH:-100}"
 
@@ -40,56 +40,44 @@ baseline_branch_exists() {
 
 # ---- Reading ----
 
-# Lists the branch's entries as "<branch commit> <source sha> <config>", newest
-# first; an entry without a config has none to compare. Fetched without blobs
-# into a scratch repository: the lookup needs messages, and a hundred pickles
-# would cost more than it saves.
-codeboarding_baseline_index() {
-  local repository="$1" scratch="$RUNNER_TEMP/codeboarding-baseline-index.git" auth
-  rm -rf "$scratch"
-  git init -q --bare "$scratch"
-  auth="$(printf 'x-access-token:%s' "${GIT_TOKEN:-}" | base64 -w0)"
-  git -C "$scratch" -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --filter=blob:none \
-    --depth="$BASELINE_BRANCH_DEPTH" "${GITHUB_SERVER_URL%/}/${repository}.git" "refs/heads/$BASELINE_BRANCH" || return 1
-  git -C "$scratch" log --format='%H %(trailers:key=CodeBoarding-Source,valueonly,separator=%x20) %(trailers:key=CodeBoarding-Config,valueonly,separator=%x20)' FETCH_HEAD |
-    awk 'NF >= 2 {print $1, $2, (NF >= 3 ? $3 : "-")}'
-}
-
-# Seeds $3 from the branch's entry for $2, or for its nearest first-parent
-# ancestor, made under this run's configuration: the trailer pins it the way the
-# name pins a saved artifact, and without a configuration hash no entry is
-# trusted. Keeps checkout $4's user configuration. Sets SEED_SHA to the commit
-# the seed describes.
-from_codeboarding_baseline() {
-  local repository="$1" tip="$2" state="$3" config_from="$4" index commit entry="" scratch="$RUNNER_TEMP/codeboarding-baseline-restore"
-  local status=0
-  [ -n "${BASELINE_BRANCH:-}" ] || return 1
-  [ -n "${CFG_HASH:-}" ] || return 1
+# Fills BASELINE_INDEX, a file, with the branch's entries as "<entry commit>
+# <analysed commit> <branch>", newest first, once per run; empty when there is no
+# analysis branch. Fetched without blobs into a scratch repository: the lookup
+# needs messages, and a hundred pickles would cost more than it saves.
+BASELINE_INDEX="${RUNNER_TEMP:-}/codeboarding-baseline-entries"
+baseline_index() {
+  local repository="$1" scratch="$RUNNER_TEMP/codeboarding-baseline-index.git" auth status=0
+  [ ! -f "$BASELINE_INDEX" ] || return 0
+  : > "$BASELINE_INDEX"
+  [ -n "${BASELINE_BRANCH:-}" ] || return 0
   # A branch that does not exist yet is a miss: the first sync creates it. Any other
   # failure to read it is an error, not a reason to quietly analyze from scratch.
   baseline_branch_exists "$repository" || status=$?
   if [ "$status" = 2 ]; then
     echo "::notice::$BASELINE_BRANCH does not exist yet; the first sync creates it."
-    return 1
+    return 0
   fi
-  index="$(codeboarding_baseline_index "$repository")" ||
+  rm -rf "$scratch"
+  git init -q --bare "$scratch"
+  auth="$(printf 'x-access-token:%s' "${GIT_TOKEN:-}" | base64 -w0)"
+  git -C "$scratch" -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --filter=blob:none \
+    --depth="$BASELINE_BRANCH_DEPTH" "${GITHUB_SERVER_URL%/}/${repository}.git" "refs/heads/$BASELINE_BRANCH" ||
     baseline_fail "Could not fetch $BASELINE_BRANCH from $repository."
-  if [ -z "$index" ]; then
-    # A code branch, as when a review into another branch names the one that holds the analysis.
+  git -C "$scratch" log --format='%H %(trailers:key=CodeBoarding-Source,valueonly,separator=%x20) %(trailers:key=CodeBoarding-Branch,valueonly,separator=%x20)' FETCH_HEAD |
+    awk 'NF == 3' > "$BASELINE_INDEX"
+  # A code branch, as when a review into another branch names the one that holds the analysis.
+  [ -s "$BASELINE_INDEX" ] ||
     echo "::warning::$BASELINE_BRANCH is not a CodeBoarding analysis branch, so its analysis is not read here."
-    return 1
-  fi
-  fetch_commit "$repository" "$tip" "$(( CATCHUP_BOUND + 1 ))" ||
-    baseline_fail "Could not fetch the history of ${tip:0:7} to look for its analysis."
-  for commit in $(git -C "$CHECKOUT_DIR" rev-list --first-parent --max-count=$(( CATCHUP_BOUND + 1 )) "$tip" 2>/dev/null); do
-    entry="$(awk -v source="$commit" -v cfg="$CFG_HASH" '$2 == source && $3 == cfg {print $1; exit}' <<< "$index")"
-    [ -z "$entry" ] || break
-  done
-  if [ -z "$entry" ]; then
-    echo "::notice::$BASELINE_BRANCH has no analysis of ${tip:0:7} or its last $CATCHUP_BOUND ancestors made with this configuration."
-    return 1
-  fi
-  # The entry is known to exist from here on, so failing to read it is an error.
+}
+
+# Seeds $2 from the newest entry whose column $4 (2: the analysed commit, 3: its
+# branch) is $5, keeping checkout $3's user configuration. An entry the index lists
+# but that cannot be read is an error.
+from_codeboarding_baseline() {
+  local repository="$1" state="$2" config_from="$3" entry="" analysed scratch="$RUNNER_TEMP/codeboarding-baseline-restore"
+  baseline_index "$repository"
+  read -r entry analysed < <(awk -v column="$4" -v value="$5" '$column == value {print $1, $2; exit}' "$BASELINE_INDEX") || true
+  [ -n "$entry" ] || return 1
   fetch_commit "$repository" "$entry" ||
     baseline_fail "Could not fetch the analysis ${entry:0:7} from $BASELINE_BRANCH."
   rm -rf "$scratch"
@@ -98,11 +86,8 @@ from_codeboarding_baseline() {
     baseline_fail "Could not extract the analysis ${entry:0:7} from $BASELINE_BRANCH."
   # source.json is provenance, not engine state.
   rm -f "$scratch/.codeboarding/source.json"
-  compatible_state "$scratch/.codeboarding" || return 1
   replace_state "$scratch/.codeboarding" "$state" "$config_from"
-  # shellcheck disable=SC2034 # read by the scripts that source this file
-  SEED_SHA="$commit"
-  echo "::notice::Starting from the analysis of ${commit:0:7} saved on $BASELINE_BRANCH."
+  echo "::notice::Starting from the analysis of ${analysed:0:7} saved on $BASELINE_BRANCH."
 }
 
 # ---- Writing ----
@@ -118,26 +103,21 @@ save_to_codeboarding_baseline() {
   mkdir -p "$tree"
   CHECKOUT_DIR="$tree" "$ACTION_PATH/scripts/action/install-sync.sh" > /dev/null
   files="$(find "$tree/.codeboarding" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-  # Engine output is never edited; which commit it describes, and under which
-  # configuration, lives here and in the commit's trailers only.
+  # Engine output is never edited; which commit it describes lives here and in the
+  # commit's trailers only.
   python3 -c 'import datetime,json,os,sys
 json.dump({
     "schema": 1,
     "synced_branch": os.environ["SYNCED_BRANCH"],
     "source_sha": sys.argv[2],
     "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "engine_version": os.environ.get("ENGINE_VERSION", ""),
-    "config": os.environ.get("CFG_HASH", ""),
 }, open(sys.argv[1], "w"), indent=2)' "$tree/.codeboarding/source.json" "$BASE_SHA"
   GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$tree" -C "$tree" add -A -f .codeboarding
   new_tree="$(GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree)"
   git config user.name 'codeboarding-review[bot]'
   git config user.email 'codeboarding-review[bot]@users.noreply.github.com'
-  # Readers trust only entries made under their own configuration.
-  [ -n "${CFG_HASH:-}" ] || baseline_fail "No configuration hash to record with the analysis."
   local trailers=(-m "CodeBoarding-Source: $BASE_SHA
-CodeBoarding-Branch: $SYNCED_BRANCH
-CodeBoarding-Config: $CFG_HASH")
+CodeBoarding-Branch: $SYNCED_BRANCH")
 
   # Two tries: a concurrent sync that moved the branch for an older commit is
   # built on top of once. A second move means a newer run is handling it.

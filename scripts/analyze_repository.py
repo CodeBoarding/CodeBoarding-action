@@ -27,19 +27,7 @@ class AnalysisError(RuntimeError):
     pass
 
 
-def _parse_bool(value: object, *, field: str) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"true", "1", "yes", "y"}:
-            return True
-        if lowered in {"false", "0", "no", "n"}:
-            return False
-    raise AnalysisError(f"Invalid contract field '{field}': {value!r}")
-
-
-def _parse_cli_response(raw: str, working_dir: str) -> tuple[bool, Path | None, dict]:
+def _parse_cli_response(raw: str, working_dir: str) -> tuple[Path, dict]:
     if not raw.strip():
         raise AnalysisError("CodeBoarding command produced no JSON output")
 
@@ -59,10 +47,9 @@ def _parse_cli_response(raw: str, working_dir: str) -> tuple[bool, Path | None, 
 
     if not isinstance(payload, dict):
         raise AnalysisError("CodeBoarding JSON response is not an object")
-
-    requires_full = _parse_bool(payload.get("requiresFullAnalysis"), field="requiresFullAnalysis")
-    if requires_full and not payload.get("analysis_path"):
-        return True, None, payload
+    # With --depth-cap Core settles every difference itself, so asking for a full run breaks the contract.
+    if payload.get("requiresFullAnalysis") not in (False, "false"):
+        raise AnalysisError(f"Invalid contract field 'requiresFullAnalysis': {payload.get('requiresFullAnalysis')!r}")
 
     path = payload.get("analysis_path")
     if not isinstance(path, str) or not path.strip():
@@ -73,7 +60,7 @@ def _parse_cli_response(raw: str, working_dir: str) -> tuple[bool, Path | None, 
     if not analysis_path.is_file():
         raise AnalysisError(f"analysis_path points to a non-file: {analysis_path}")
 
-    return requires_full, analysis_path, payload
+    return analysis_path, payload
 
 
 def _run_command(args: list[str], output_dir: Path) -> str:
@@ -129,10 +116,14 @@ def _run_command(args: list[str], output_dir: Path) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["incremental", "full"], help="Which CLI command to invoke")
+    parser.add_argument(
+        "mode",
+        choices=["incremental", "full"],
+        help="incremental continues from whatever the output directory holds; full starts from nothing",
+    )
     parser.add_argument("--checkout", required=True, help="Path to repository checkout")
     parser.add_argument("--output-dir", required=True, help="Action-owned output directory")
-    parser.add_argument("--depth-cap", help="Maximum hierarchy depth allowed for full analyses")
+    parser.add_argument("--depth-cap", required=True, help="Maximum hierarchy depth")
 
     args = parser.parse_args(argv)
     checkout = Path(args.checkout)
@@ -140,36 +131,31 @@ def main(argv: list[str] | None = None) -> int:
     if not checkout.is_dir():
         raise SystemExit(f"Missing checkout directory: {checkout}")
 
+    if args.mode == "full":
+        # The one run that reuses nothing, not even a static-analysis cache.
+        shutil.rmtree(output_dir, ignore_errors=True)
     output_dir.mkdir(parents=True, exist_ok=True)
-    if args.mode == "incremental":
-        command = [PROG, "incremental", "--local", str(checkout), "--output-dir", str(output_dir)]
-        requires_full, analysis_path, _ = _parse_cli_response(_run_command(command, output_dir), str(output_dir.parent))
-        print(f"analysis_mode=incremental")
-        print(f"requires_full_analysis={str(requires_full).lower()}")
-        print(f"analysis_path={analysis_path or ''}")
-        return 0
-
-    if not args.depth_cap:
-        raise SystemExit("--depth-cap is required for mode=full")
-    shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True)
     command = [
         PROG,
-        "full",
+        args.mode,
         "--local",
         str(checkout),
         "--output-dir",
         str(output_dir),
         "--depth-cap",
         args.depth_cap,
-        "--force",
     ]
-    _run_command(command, output_dir)
-    analysis_path = output_dir / "analysis.json"
-    if not analysis_path.is_file():
-        raise AnalysisError(f"Full analysis did not produce: {analysis_path}")
-    print(f"analysis_mode=full")
-    print("requires_full_analysis=false")
+    if args.mode == "full":
+        command.append("--force")
+    stdout = _run_command(command, output_dir)
+    if args.mode == "incremental":
+        analysis_path, payload = _parse_cli_response(stdout, str(output_dir.parent))
+        reuse = payload.get("reuse") or "incremental"
+    else:
+        analysis_path, reuse = output_dir / "analysis.json", "full"
+        if not analysis_path.is_file():
+            raise AnalysisError(f"Full analysis did not produce: {analysis_path}")
+    print(f"analysis_mode={reuse}")
     print(f"analysis_path={analysis_path}")
     return 0
 
