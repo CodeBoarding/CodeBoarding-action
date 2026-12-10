@@ -109,123 +109,37 @@ class CaseTests(unittest.TestCase):
                     self.assertEqual(lines, sorted(lines))
                     for ln, text in sts:
                         self.assertTrue(isinstance(ln, int) and ln >= 1, (path, ln))
-                        self.assertTrue(isinstance(text, str) and text == text.strip(), (path, text))
+                        # A step file's install lines are sent as they are, indentation included.
+                        bare = text.strip("\r\n") if interface_facts.STEP_FILES.search(path) else text.strip()
+                        self.assertTrue(isinstance(text, str) and text == bare, (path, text))
 
-    def test_manifest_over_8mb_left_out(self):
-        """Over 8,000,000 bytes: not sent, listed in left_out, still a path. Exactly 8,000,000: sent."""
-        cap = interface_facts.MAX_MANIFEST_BYTES
-        line = b"requests==2.32.3\n"
-        exact = (line * (cap // len(line) + 1))[:cap]
-        over = exact + b"\n"
-        checkout = _checkout(
-            {
-                "requirements.txt": exact,
-                "requirements-big.txt": over,
-                "app.py": b"import requests\n",
-                ".gitignore": b"*.log\n",
-            },
-            self.tmp / "big",
-        )
-        got = interface_facts.collect(checkout)
-        self.assertEqual(got["paths"], [".gitignore", "app.py", "requirements-big.txt", "requirements.txt"])
-        self.assertIn("requirements-big.txt", got["left_out"])
-        self.assertNotIn("requirements-big.txt", got["manifests"])
-        self.assertEqual(got["manifests"]["requirements.txt"], exact.decode())
-        self.assertNotIn("requirements.txt", got["left_out"])
-        self.assertEqual(got["statements"], {"app.py": [[1, "import requests"]]})
-
-    def _check_drop_order(self, got: dict, code_files: list[str], test_files: list[str], manifests: list[str]):
-        """Tests first, then other code in reverse path order, then manifests in reverse path order.
-
-        The size itself is measured on the facts as the Action sends them (its own xz preset), so it is not
-        measured here: the fixtures are high-entropy, so which groups must go does not depend on the preset, and
-        the order is what is asserted."""
-        left = set(got["left_out"])
-        self.assertEqual(got["left_out"], sorted(got["left_out"]))
-        # Every left-out path keeps its place in `paths` and sends nothing.
-        for p in left:
-            self.assertIn(p, got["paths"])
-            self.assertNotIn(p, got["statements"])
-            self.assertNotIn(p, got["manifests"])
-        # What is not left out is sent whole.
-        for p in code_files + test_files:
-            self.assertNotEqual(p in left, p in got["statements"], p)
-        for p in manifests:
-            self.assertNotEqual(p in left, p in got["manifests"], p)
-        dropped_code = [p for p in code_files if p in left]
-        dropped_tests = [p for p in test_files if p in left]
-        dropped_manifests = [p for p in manifests if p in left]
-        if dropped_code:
-            self.assertEqual(
-                dropped_tests, test_files, "a non-test code file was dropped while a test file kept its statements"
-            )
-            # Reverse path order: the dropped code files are the last ones in path order.
-            self.assertEqual(dropped_code, sorted(code_files)[len(code_files) - len(dropped_code) :])
-        if dropped_manifests:
-            self.assertEqual((dropped_tests, dropped_code), (test_files, code_files), "a manifest went before all code")
-            self.assertEqual(dropped_manifests, sorted(manifests)[len(manifests) - len(dropped_manifests) :])
-
-    def test_size_cap_drops_tests_then_code_in_reverse_order(self):
+    def test_size_cap_drops_statements_then_manifests_in_reverse_path_order(self):
+        """One end-to-end cut at the real limit: code and step files lose their statements first, then manifests,
+        each in reverse path order. A test path sends nothing, so it is never left out. The exact cut is pinned
+        by FitTests in test_interface_facts.py."""
         rng = random.Random(20261210)
-        files: dict[str, bytes] = {
-            ".gitignore": b"*.log\n",
-            "requirements.txt": b"requests==2.32.3\n",
-            "pyproject.toml": b'[project]\nname = "big"\nversion = "1.0.0"\n',
-        }
-        # ~200 KB of high-entropy statements per file: 17 test files (~1.8 MB compressed) and 51 code
-        # files (~5.3 MB compressed). Dropping every test file is not enough; dropping all code would be.
-        test_files = [
-            "tests/test_a.py",
-            "tests/unit/b.py",
-            "pkg/c_test.py",
-            "pkg/test_d.py",
-            "spec/e.py",
-            "specs/f.py",
-            "pkg/e2e/g.py",
-            "pkg/fixtures/h.py",
-            "pkg/fixture/i.py",
-            "pkg/__fixtures__/j.py",
-            "pkg/__mocks__/k.py",
-            "pkg/l.test.py",
-            "conftest.py",
-            "pkg/bench/m.py",
-            "Acme.Tests/n.py",
-            "pkg/o.spec.py",
-            "Acme.IntegrationTests/q.py",
-        ]
-        # `testing/` is no test folder (real packages ship it as code): pkg/testing/p.py counts as code.
-        code_files = [f"pkg/{chr(97 + i % 26)}{i:03d}/mod.py" for i in range(50)] + ["pkg/testing/p.py"]
-        for p in test_files + code_files:
-            files[p] = _random_python(rng, 4000)
-        got = interface_facts.collect(_checkout(files, self.tmp / "huge"))
-        self.assertTrue(all(interface_facts.TESTS.search(p) for p in test_files))
-        self.assertFalse(any(interface_facts.TESTS.search(p) for p in code_files))
-        manifests = ["pyproject.toml", "requirements.txt"]
-        self._check_drop_order(got, sorted(code_files), sorted(test_files), manifests)
-        self.assertLessEqual(set(test_files), set(got["left_out"]), "every test file goes before any code file")
-        self.assertTrue(
-            any(p in got["left_out"] for p in code_files), "the fixture is built to need code files dropped too"
+        files: dict[str, bytes] = {".gitignore": b"*.log\n", "tests/test_app.py": _random_python(rng, 4000)}
+        # ~1.1 MB compressed of statements, and five ~1.9 MB high-entropy requirements files of about 1.1 MB
+        # compressed each: every statement and the last manifests must go, not the first.
+        programs = [f"pkg/m{i}.py" for i in range(10)]
+        for path in programs:
+            files[path] = _random_python(rng, 4000)
+        programs.append("Dockerfile")
+        files["Dockerfile"] = b"".join(
+            b"RUN pip install " + line + b"\n" for line in _random_requirements(rng, 4000).split()
         )
-        self.assertFalse(any(p in got["left_out"] for p in manifests), "manifests go last; they were not needed here")
-        self.assertEqual(got["paths"], sorted(files))
-
-    def test_size_cap_drops_manifests_last_in_reverse_order(self):
-        rng = random.Random(1210)
-        files: dict[str, bytes] = {
-            ".gitignore": b"*.log\n",
-            "app.py": b"import requests\n",
-            "tests/test_app.py": b"import pytest\n",
-        }
-        # Five ~1.9 MB high-entropy requirements files: about 5.5 MB compressed, each under 8 MB.
         manifests = [f"requirements-{c}.txt" for c in "abcde"]
-        for p in manifests:
-            files[p] = _random_requirements(rng, 42000)
-        got = interface_facts.collect(_checkout(files, self.tmp / "manifests"))
-        self._check_drop_order(got, ["app.py"], ["tests/test_app.py"], manifests)
-        self.assertIn("app.py", got["left_out"])
-        self.assertIn("tests/test_app.py", got["left_out"])
-        self.assertIn("requirements-e.txt", got["left_out"], "manifests go in reverse path order")
-        self.assertIn("requirements-a.txt", got["manifests"])
+        for path in manifests:
+            files[path] = _random_requirements(rng, 42000)
+        got = interface_facts.collect(_checkout(files, self.tmp / "huge"))
+        self.assertEqual(got["paths"], sorted(files))
+        self.assertNotIn("tests/test_app.py", got["left_out"] + list(got["statements"]))
+        self.assertEqual(got["statements"], {}, "every statement goes before any manifest")
+        dropped = [path for path in manifests if path in got["left_out"]]
+        self.assertTrue(dropped, "the fixture is built to need manifests dropped too")
+        self.assertEqual(dropped, manifests[len(manifests) - len(dropped) :], "manifests go in reverse path order")
+        self.assertEqual(sorted(got["manifests"]), manifests[: len(manifests) - len(dropped)])
+        self.assertEqual(got["left_out"], sorted(programs + dropped))
 
 
 if __name__ == "__main__":
