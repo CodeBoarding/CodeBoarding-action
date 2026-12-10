@@ -9,6 +9,7 @@ import json
 import socket
 import sys
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -281,20 +282,23 @@ class TestOidcRelay(unittest.TestCase):
             self.assertEqual(self._refused(Refusing).code, 429)
 
     def test_concurrent_lines_stay_whole(self):
-        writes = []
-
-        class Recorder(io.StringIO):
+        class SlowStream(io.StringIO):
+            # A stream that, like a real one may, writes a line in two parts and lets
+            # another thread run in between.
             def write(self, text):
-                writes.append(text)
-                return super().write(text)
+                half = len(text) // 2
+                super().write(text[:half])
+                time.sleep(0.001)
+                return super().write(text[half:])
 
-        with contextlib.redirect_stderr(Recorder()):
-            threads = [threading.Thread(target=oidc_relay._log, args=(f"relay: line {n}",)) for n in range(20)]
+        stream = SlowStream()
+        with contextlib.redirect_stderr(stream):
+            threads = [threading.Thread(target=oidc_relay._log, args=(f"relay: line {n:02}",)) for n in range(20)]
             for thread in threads:
                 thread.start()
             for thread in threads:
                 thread.join()
-        self.assertCountEqual(writes, [f"relay: line {n}\n" for n in range(20)])
+        self.assertCountEqual(stream.getvalue().splitlines(), [f"relay: line {n:02}" for n in range(20)])
 
     def test_audience_replaces_an_existing_value(self):
         self.assertEqual(

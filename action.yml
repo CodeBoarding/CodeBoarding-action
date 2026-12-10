@@ -1042,7 +1042,7 @@ runs:
     # A failed run explains itself: the relay's log goes into the job log, and Core's logs,
     # the relay's log and a summary go into an artifact the customer can hand to CodeBoarding,
     # who cannot read the logs of a private repository's run. Every step from here on runs
-    # after a failure or a cancellation (timeout-minutes cancels the job), so each `if:` names
+    # after a failure or a job cancellation (the job's timeout-minutes cancels it), so each `if:` names
     # both: without a status function GitHub adds an implicit success(), which is false by
     # now, and the step is skipped. In a composite action failure() is this action's own
     # result and cancelled() the job's; "Remove analysis credentials" above runs either way.

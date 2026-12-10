@@ -128,7 +128,7 @@ class CollectDiagnosticsTests(unittest.TestCase):
         self.assertTrue((self.runner_temp / "codeboarding-diagnostics" / "failure.json").is_file())
 
     def test_a_cancelled_run_says_so(self) -> None:
-        # timeout-minutes cancels the job; the step running then ends cancelled.
+        # The job's timeout-minutes cancels it; the step running then ends cancelled.
         steps = {"review_analyze": {"outcome": "cancelled"}, "llm": {"outcome": "success"}}
         result = self._run("collect-diagnostics.sh", STEPS=json.dumps(steps), JOB_STATUS="cancelled")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -150,7 +150,7 @@ class DiagnosticsWiringTests(unittest.TestCase):
         self.assertIn("path: ${{ steps.diagnostics.outputs.dir }}", upload)
 
     def test_the_diagnostics_chain_runs_on_failure_and_on_cancellation(self) -> None:
-        # Diagnostics exist only once a step has failed or the job was cancelled (timeout-minutes).
+        # Diagnostics exist only once a step has failed or the job was cancelled (its timeout-minutes).
         # An `if:` without a status function gets an implicit success(), false by then, and a
         # failure()-only one skips a timed-out run.
         steps = _steps()

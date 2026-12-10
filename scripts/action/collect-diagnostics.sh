@@ -50,7 +50,7 @@ except (OSError, ValueError, KeyError):
     action = ""
 json.dump({
     "run_id": sys.argv[2],
-    # The action runs this after a failure or a cancellation, timeout-minutes included.
+    # The action runs this after a failure or a job cancellation, a job timeout included.
     "status": "cancelled" if os.environ.get("JOB_STATUS") == "cancelled" else "failure",
     "repository": os.environ.get("GITHUB_REPOSITORY", ""),
     "event": os.environ.get("GITHUB_EVENT_NAME", ""),
