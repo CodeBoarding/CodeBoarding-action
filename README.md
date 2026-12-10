@@ -238,13 +238,14 @@ and namespace statements of `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`,
 `.kt` and `.cs` files, each with its line, read past comments and strings (minified JS and TypeScript
 declarations are not read). Vendored directories and `dist/` are left out. A test path (in a test,
 fixture or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name)
-sends its path and nothing else, and an example folder's lockfiles are not sent. A file whose statements
-cannot be read is listed as left out rather than failing the request. A repository of 10,000 to 17,000
-files measured 0.6 to 0.8 MB compressed. When the facts do not fit in the 4.3 MB compressed request,
-statements are dropped one file at a time and then manifests, each from the end of path order; the
-request lists every path dropped, so the service can tell a cut interface from a whole one, and the log
-names how many and which. The
-answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
+sends its path and nothing else, and an example folder's lockfiles are not sent. A manifest over 8 MB,
+and a code file or step file over 1 MB, is not read, and a file whose statements cannot be read is not
+sent either; each is listed as left out rather than failing the request. A repository of 10,000 to
+17,000 files measured 0.6 to 0.8 MB compressed. The request as sent must fit both of the service's
+limits, 4.3 MB compressed and 64 MiB of JSON; when it does not, statements are dropped one file at a time
+and then manifests, each from the end of path order. The request lists every path left out, so the
+service can tell a cut interface from a whole one, and the log names how many and which. The answer,
+`interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
 
 - In a review, the head's goes in the artifact as `closed/interface.json` and the merge base's as
   `closed/interface.base.json`. When the base analysis the review used holds the merge base's interface

@@ -155,10 +155,6 @@ MERGE_RISK_UNCHECKED = {
 }
 # The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
 MAX_MARKER_CHARS = 8_000
-# When the analysis beside the facts takes the interface request over MAX_COMPRESSED_BYTES, the facts are
-# fitted again to what the analysis leaves, a tenth less on each try, compressing the request up to
-# INTERFACE_COMPRESSIONS times in all.
-INTERFACE_COMPRESSIONS = 3
 # The service parses and calls no model; past this the run goes on without the interface.
 INTERFACE_TIMEOUT = 180
 # The newest hundred tag names, one page: the service keeps the versions they release for a package it
@@ -919,27 +915,10 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
 # --- Interface ------------------------------------------------------------------------------------
 
 
-def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str, facts: dict) -> tuple[bytes, dict]:
-    """The interface request, and the facts it sends. The facts fit the compressed limit alone; only when
-    the analysis beside them takes the request over it are they fitted again (interface_facts.fit) to what
-    the analysis leaves, a tenth under it on each try, since facts escaped inside the request compress a
-    little worse than alone. It is compressed at the preset the facts are measured at."""
-    body = {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags})}
-    budget = MAX_COMPRESSED_BYTES
-    for compressions in range(1, INTERFACE_COMPRESSIONS + 1):
-        request = {**body, "files": {"analysis.json": analysis, "facts.json": json.dumps(facts, separators=(",", ":"))}}
-        try:
-            return _encode(request, MAX_FEATURE_JSON_BYTES, "request", interface_facts.PRESET), facts
-        except TooLarge as error:
-            if error.fits is None or compressions == INTERFACE_COMPRESSIONS:
-                raise
-            if compressions == 1:
-                rest = json.dumps({**body, "files": {"analysis.json": analysis, "facts.json": ""}}).encode()
-                budget -= len(lzma.compress(rest, preset=interface_facts.PRESET))
-            budget = budget * 9 // 10
-            if budget <= 0 or not (facts["statements"] or facts["manifests"]):
-                raise  # the analysis alone is over, or there is nothing left to drop
-            facts = interface_facts.fit(facts, budget)
+def interface_request(repo: str, sha: str, tags: list[str] | None, analysis: str, facts: dict) -> dict:
+    """The interface request that carries `facts`, before it is encoded."""
+    files = {"analysis.json": analysis, "facts.json": json.dumps(facts, separators=(",", ":"))}
+    return {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags}), "files": files}
 
 
 def repository_tags(env: dict) -> list[str] | None:
@@ -977,8 +956,13 @@ def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: s
         ]
 
     analysis = json.dumps({"components": components(root)})
-    facts = interface_facts.collect(checkout, MAX_COMPRESSED_BYTES)
-    data, facts = interface_request(env["REPOSITORY"], sha, tags, analysis, facts)
+
+    def request(facts: dict) -> dict:
+        return interface_request(env["REPOSITORY"], sha, tags, analysis, facts)
+
+    # The facts are cut until the request as sent fits; when the analysis alone is over, encoding says so.
+    facts = interface_facts.collect(checkout, lambda facts: interface_facts.fits(request(facts)))
+    data = _encode(request(facts), interface_facts.MAX_JSON_BYTES, "request", interface_facts.PRESET)
     if left_out := facts["left_out"]:
         shown = ", ".join(left_out[:5]) + (", ..." if len(left_out) > 5 else "")
         print(

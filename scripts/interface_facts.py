@@ -19,15 +19,17 @@ files measured 0.6 to 0.8 MB of xz.
   (VENDORED).
 - A test path (TESTS) sends its path and nothing else.
 - Manifests are found by name (MANIFESTS). A lockfile in an example folder belongs to no product and is not
-  sent at all; a manifest over MAX_MANIFEST_BYTES is listed in `left_out`.
+  sent at all.
 - Statements are read from code (CODE): Python's with its own parser, and the others with a scanner that
   knows each language's comments and strings, so nothing inside either is ever a statement. Step files
   (STEP_FILES) send their install lines. A statement's line is that of its first character and its text
   runs to its last, exactly as in the file. A line ends at `\r\n`, `\n` or a lone `\r`, as Python's parser
   counts them. A file whose statements cannot be read is listed in `left_out`.
-- The facts, as compact JSON compressed with xz, fit MAX_COMPRESSED_BYTES. When they do not, statements go
-  one file at a time and then manifests, each in reverse path order, and every path that went is listed in
-  `left_out`, so the service can tell a cut interface from a whole one.
+- A manifest over MAX_MANIFEST_BYTES, and a code or step file over MAX_PROGRAM_BYTES, is not read and is
+  listed in `left_out`.
+- The request that carries the facts fits both of the service's limits (fits). When it does not,
+  statements go one file at a time and then manifests, each in reverse path order, and every path that
+  went is listed in `left_out`, so the service can tell a cut interface from a whole one.
 
 Run as `interface_facts.py <checkout>` to print a checkout's facts.
 """
@@ -43,16 +45,22 @@ import subprocess
 import sys
 import warnings
 from bisect import bisect_right
+from collections.abc import Callable
 from pathlib import Path
 
-# The service's limit on a compressed request, the one remote_features.py holds every request to. The facts
-# alone fit it; remote_features.py fits them again when the analysis beside them takes the request over.
+# The service's limits on the request that carries the facts, measured on it as sent: its JSON, and that
+# compressed with xz. The service holds a request to the same two numbers; remote_features.py holds every
+# request to the compressed one.
 MAX_COMPRESSED_BYTES = 4_300_000
+MAX_JSON_BYTES = 67_108_864
+# The xz preset the interface request is measured and compressed at: fast, and never smaller than what a
+# higher preset gives.
+PRESET = 1
 # Lockfiles are often large; one over this is listed in `left_out` instead, and never read whole.
 MAX_MANIFEST_BYTES = 8_000_000
-# The xz preset the facts are measured at and the interface request is compressed at: fast, and never
-# smaller than what a higher preset gives.
-PRESET = 1
+# Code or a step file over this is generated or data, and parsing it could take gigabytes: it is listed in
+# `left_out`, never read whole.
+MAX_PROGRAM_BYTES = 1_000_000
 # Vendored code is never a repository's own interface; built packages repeat the code they come from.
 VENDORED = re.compile(r"(^|/)(node_modules|bower_components|vendor|third_party|\.venv|venv|site-packages|dist)/")
 # What the service's package rules read whole: manifests and lockfiles and TypeScript configs, by file name
@@ -93,8 +101,15 @@ TESTS = re.compile(
 _LINE_END = re.compile(r"\r\n|\r|\n")
 
 
-def collect(checkout: Path, budget: int = MAX_COMPRESSED_BYTES) -> dict:
-    """The facts of the git checkout at `checkout`, fitted to `budget` bytes of xz."""
+def fits(request: dict) -> bool:
+    """Whether `request`, as sent, is within both of the service's limits."""
+    text = json.dumps(request).encode()
+    return len(text) <= MAX_JSON_BYTES and len(lzma.compress(text, preset=PRESET)) <= MAX_COMPRESSED_BYTES
+
+
+def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dict:
+    """The facts of the git checkout at `checkout`, cut until `within` them is true: by default, until a
+    request that carries nothing else fits."""
     listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z"], capture_output=True, check=True).stdout
     names = set()
     for raw in listed.split(b"\0"):
@@ -115,9 +130,10 @@ def collect(checkout: Path, budget: int = MAX_COMPRESSED_BYTES) -> dict:
             continue
         test = bool(TESTS.search(name))
         manifest = not test and bool(MANIFESTS.search(name)) and not (LOCKFILES.search(name) and EXAMPLES.search(name))
-        too_large = manifest and path.stat().st_size > MAX_MANIFEST_BYTES
         program = not test and (bool(STEP_FILES.search(name)) or name.endswith(CODE) and not name.endswith(NOT_CODE))
-        text = _utf8(path, keep=manifest and not too_large or program)
+        cap = MAX_MANIFEST_BYTES if manifest else MAX_PROGRAM_BYTES if program else None
+        too_large = cap is not None and path.stat().st_size > cap
+        text = _utf8(path, keep=cap is not None and not too_large)
         if text is None:
             continue
         paths.append(name)
@@ -125,7 +141,7 @@ def collect(checkout: Path, budget: int = MAX_COMPRESSED_BYTES) -> dict:
             left_out.append(name)
         elif manifest:
             manifests[name] = text
-        if program:
+        elif program:
             try:
                 found = _statements(name, text)
             except Exception:  # RecursionError on a deeply nested file, say: one file never fails the facts
@@ -133,9 +149,8 @@ def collect(checkout: Path, budget: int = MAX_COMPRESSED_BYTES) -> dict:
                 continue
             if found:
                 statements[name] = found
-    return fit(
-        {"version": 1, "paths": paths, "manifests": manifests, "statements": statements, "left_out": left_out}, budget
-    )
+    facts = {"version": 1, "paths": paths, "manifests": manifests, "statements": statements, "left_out": left_out}
+    return fit(facts, within or (lambda candidate: fits({"facts.json": json.dumps(candidate, separators=(",", ":"))})))
 
 
 def _utf8(path: Path, keep: bool) -> str | None:
@@ -155,16 +170,12 @@ def _utf8(path: Path, keep: bool) -> str | None:
     return "".join(parts)
 
 
-def fit(facts: dict, budget: int) -> dict:
-    """`facts`, or when their compact JSON is over `budget` bytes of xz, the fewest drops that bring it under:
-    a file's statements, then a manifest's text, each in reverse path order. Every path dropped joins
-    `left_out`. The cut is found by halving, since every drop makes the facts smaller, so a repository of
-    20,000 files compresses its facts some fifteen times at most."""
-
-    def size(candidate: dict) -> int:
-        return len(lzma.compress(json.dumps(candidate, separators=(",", ":")).encode(), preset=PRESET))
-
-    if size(facts) <= budget:
+def fit(facts: dict, within: Callable[[dict], bool]) -> dict:
+    """`facts`, or when `within` them is false, the fewest drops that make it true: a file's statements, then
+    a manifest's text, each in reverse path order. Every path dropped joins `left_out`. The cut is found by
+    halving, since every drop makes the facts smaller, so a repository of 20,000 files is measured some
+    fifteen times at most. When not even every drop is enough, all of them."""
+    if within(facts):
         return facts
     order = [("statements", path) for path in sorted(facts["statements"], reverse=True)]
     order += [("manifests", path) for path in sorted(facts["manifests"], reverse=True)]
@@ -178,12 +189,12 @@ def fit(facts: dict, budget: int) -> dict:
         left_out = sorted({*facts["left_out"], *(path for _, path in dropped)})
         return {"version": facts["version"], "paths": facts["paths"], **kept, "left_out": left_out}
 
-    low, high = 0, len(order)  # dropping `low` is over the budget; dropping `high` is the most there is
-    if size(without(high)) > budget:
+    low, high = 0, len(order)  # dropping `low` is not within; dropping `high` is the most there is
+    if not within(without(high)):
         return without(high)
     while high - low > 1:
         middle = (low + high) // 2
-        low, high = (low, middle) if size(without(middle)) <= budget else (middle, high)
+        low, high = (low, middle) if within(without(middle)) else (middle, high)
     return without(high)
 
 

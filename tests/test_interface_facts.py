@@ -2,7 +2,6 @@
 the fit to the compressed limit and the same bytes for the same checkout."""
 
 import json
-import lzma
 import random
 import subprocess
 import sys
@@ -80,20 +79,40 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(sorted(facts["manifests"]), sorted(manifests + ["examples/demo/pyproject.toml"]))
         self.assertEqual((facts["version"], facts["left_out"], facts["statements"]), (1, [], {}))
 
-    def test_a_manifest_over_the_limit_is_a_path_left_out_and_never_read_whole(self):
-        root = _checkout({"package-lock.json": "x" * 20, "package.json": "{}"}, self.root)
+    def test_a_manifest_or_program_over_its_limit_is_a_path_left_out_and_never_read_whole(self):
+        big_import = "import " + "x" * 20 + "\n"
+        files = {"package-lock.json": "x" * 20, "package.json": "{}", "big.py": big_import, "small.py": "import y\n"}
+        files |= {"Dockerfile": "RUN pip install " + "x" * 20, "tests/big_test.py": big_import}
+        root = _checkout(files, self.root)
         with (
             mock.patch.object(interface_facts, "MAX_MANIFEST_BYTES", 10),
+            mock.patch.object(interface_facts, "MAX_PROGRAM_BYTES", 10),
             mock.patch.object(interface_facts, "_utf8", wraps=interface_facts._utf8) as read,
         ):
             facts = interface_facts.collect(root)
+        self.assertEqual(facts["paths"], sorted(files))
+        self.assertEqual(facts["left_out"], ["Dockerfile", "big.py", "package-lock.json"], "a test path sends nothing")
         self.assertEqual(
-            (facts["paths"], facts["left_out"]), (["package-lock.json", "package.json"], ["package-lock.json"])
+            (facts["manifests"], facts["statements"]), ({"package.json": "{}"}, {"small.py": [[1, "import y"]]})
         )
-        self.assertEqual(facts["manifests"], {"package.json": "{}"})
-        self.assertEqual(
-            {call.args[0].name: call.kwargs["keep"] for call in read.call_args_list}["package-lock.json"], False
-        )
+        kept = {call.args[0].name: call.kwargs["keep"] for call in read.call_args_list}
+        self.assertEqual([kept[name] for name in ("package-lock.json", "big.py", "Dockerfile")], [False] * 3)
+
+    def test_the_request_fits_both_limits_as_sent_escaping_included(self):
+        # Each quote is two bytes in facts.json and four once facts.json is a string inside the request.
+        facts = {"version": 1, "paths": ["package.json"], "manifests": {"package.json": '"' * 1000}}
+        facts |= {"statements": {}, "left_out": []}
+
+        def within(candidate: dict) -> bool:
+            return interface_facts.fits({"facts.json": json.dumps(candidate, separators=(",", ":"))})
+
+        alone = len(json.dumps(facts, separators=(",", ":")))
+        with mock.patch.object(interface_facts, "MAX_JSON_BYTES", alone + 100):
+            self.assertEqual(interface_facts.fit(facts, within)["left_out"], ["package.json"])
+        with mock.patch.object(interface_facts, "MAX_JSON_BYTES", 2 * alone + 100):
+            self.assertIs(interface_facts.fit(facts, within), facts)
+            with mock.patch.object(interface_facts, "MAX_COMPRESSED_BYTES", 10):
+                self.assertEqual(interface_facts.fit(facts, within)["left_out"], ["package.json"])
 
     def test_a_file_whose_statements_cannot_be_read_is_left_out_and_the_rest_is_sent(self):
         root = _checkout({"A.java": "import a.B;\n", "b.py": "import c\n"}, self.root)
@@ -381,20 +400,22 @@ class FitTests(unittest.TestCase):
             }
 
         def size(candidate: dict) -> int:
-            data = json.dumps(candidate, separators=(",", ":")).encode()
-            return len(lzma.compress(data, preset=interface_facts.PRESET))
+            return len(json.dumps(candidate))
 
-        self.assertIs(interface_facts.fit(facts, size(facts)), facts)
+        def under(budget: int):
+            return lambda candidate: size(candidate) <= budget
+
+        self.assertIs(interface_facts.fit(facts, under(size(facts))), facts)
         seen = set()
         for budget in range(size(facts) - 1, size(without(len(order))), -500):
-            fitted = interface_facts.fit(facts, budget)
+            fitted = interface_facts.fit(facts, under(budget))
             count = len(fitted["left_out"])
             seen.add(count)
             self.assertEqual(fitted, without(count), budget)
             self.assertLessEqual(size(fitted), budget)
             self.assertGreater(size(without(count - 1)), budget, "one drop fewer would not fit")
         self.assertEqual(seen, set(range(1, len(order) + 1)))
-        self.assertEqual(interface_facts.fit(facts, 10), without(len(order)), "as close as it gets")
+        self.assertEqual(interface_facts.fit(facts, under(10)), without(len(order)), "as close as it gets")
 
 
 if __name__ == "__main__":
