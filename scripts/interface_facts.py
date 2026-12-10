@@ -99,6 +99,8 @@ TESTS = re.compile(
 )
 # Where a line ends, in every language: Python's parser counts lines this way too.
 _LINE_END = re.compile(r"\r\n|\r|\n")
+# A line of Python that does not parse is an import when it starts like one.
+_LINE_IMPORT = re.compile(r"import\b|from\b.*\bimport\b")
 
 
 def fits(request: dict) -> bool:
@@ -252,8 +254,10 @@ def _python(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, int]]:
     except Exception:  # SyntaxError, and RecursionError or MemoryError on a deeply nested file
         found = []
         for start, end in lines:
-            if match := re.match(r"[ \t]*((import\b|from\b.*\bimport\b).*?)[ \t]*\Z", text[start:end]):
-                found.append((start + match.start(1), start + match.end(1)))
+            line = text[start:end]
+            if _LINE_IMPORT.match(statement := line.strip()):
+                first = start + len(line) - len(line.lstrip())
+                found.append((first, first + len(statement)))
         return found
 
     def offset(number: int, column: int) -> int:  # the parser counts columns in UTF-8 bytes
@@ -423,15 +427,23 @@ def _regex_starts(text: str, tokens: list) -> bool:
     return kind == "punct" and text[start:end] not in ")]}"
 
 
-def _javascript(text: str, tokens: list) -> list[tuple[int, int]]:
-    """`import ... from "m"`, `import "m"`, `export ... from "m"` and `import x = require("m")`, with import
-    attributes and a trailing `;`, and `require("m")` and `import("m")` calls of one string literal."""
+def _reader(text: str, tokens: list):
+    """`word(j)` and `kind(j)`: the text and the kind of token j, or "" past the last."""
 
     def word(j: int) -> str:
         return text[tokens[j][1] : tokens[j][2]] if j < len(tokens) else ""
 
     def kind(j: int) -> str:
         return tokens[j][0] if j < len(tokens) else ""
+
+    return word, kind
+
+
+def _javascript(text: str, tokens: list) -> list[tuple[int, int]]:
+    """`import ... from "m"`, `import "m"`, `export ... from "m"` and `import x = require("m")`, with import
+    attributes and a trailing `;`, and `require("m")` and `import("m")` calls of one string literal."""
+
+    word, kind = _reader(text, tokens)
 
     def call(j: int) -> int | None:  # `require("m")` or `import("m")` at j: where it ends
         return j + 3 if word(j + 1) == "(" and kind(j + 2) == "str" and word(j + 3) == ")" else None
@@ -501,11 +513,7 @@ def _jvm(text: str, tokens: list, starts: list[int], kotlin: bool) -> list[tuple
     """Java's and Kotlin's `package` declaration and imports (static, wildcard, Kotlin's `as`), with a
     trailing `;`. Kotlin's `import` and `package` are words a name may use, so there they open a line."""
 
-    def word(j: int) -> str:
-        return text[tokens[j][1] : tokens[j][2]] if j < len(tokens) else ""
-
-    def kind(j: int) -> str:
-        return tokens[j][0] if j < len(tokens) else ""
+    word, kind = _reader(text, tokens)
 
     found, i = [], 0
     while i < len(tokens):
@@ -539,11 +547,7 @@ def _csharp(text: str, tokens: list) -> list[tuple[int, int]]:
     `global using X;`, `using static X.Y;` and `using A = X.Y;`. A `using (...)` or `using var` statement
     disposes of something and is no directive."""
 
-    def word(j: int) -> str:
-        return text[tokens[j][1] : tokens[j][2]] if j < len(tokens) else ""
-
-    def kind(j: int) -> str:
-        return tokens[j][0] if j < len(tokens) else ""
+    word, kind = _reader(text, tokens)
 
     def name(j: int) -> int | None:  # a qualified name from j, generic arguments included: where it ends
         if kind(j) != "id":
