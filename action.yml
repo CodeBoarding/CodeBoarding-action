@@ -305,6 +305,21 @@ runs:
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
       run: "$GITHUB_ACTION_PATH/scripts/action/resolve-github-event.sh"
 
+    # With action_run_finished at the end, brackets every run that got past the event check,
+    # including the ones that never reach the engine. See scripts/run_telemetry.py.
+    - name: Report the run started
+      id: telemetry
+      if: "!cancelled() && steps.guard.outputs.skip != 'true'"
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        EVENT_ACTION: ${{ github.event.action }}
+        MODE: ${{ steps.guard.outputs.mode || inputs.mode }}
+        PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+        IS_SETUP_PR: ${{ github.event_name == 'pull_request' && github.head_ref == 'codeboarding/setup-action' }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/run_telemetry.py" started
+
     - name: Acknowledge review command
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.event == 'issue_comment'
       continue-on-error: true
@@ -323,6 +338,7 @@ runs:
     # costs a couple of seconds and still leaves the check ahead of the engine install,
     # which is the part worth failing before.
     - name: Setup Python
+      id: python
       if: steps.guard.outputs.skip != 'true'
       uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
       with:
@@ -396,6 +412,7 @@ runs:
     # install. Checking the outcome as well keeps "credentials are decided before anything
     # expensive happens" true when the deciding itself breaks.
     - name: Stop on LLM configuration failure
+      id: llm_stop
       if: steps.guard.outputs.skip != 'true' && (steps.llm.outputs.error != '' || steps.llm.outcome != 'success')
       shell: bash
       env:
@@ -440,6 +457,7 @@ runs:
           <sub>run [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · attempt ${{ github.run_attempt }}</sub>
 
     - name: Checkout analysis target
+      id: checkout
       if: steps.guard.outputs.skip != 'true'
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
@@ -451,6 +469,7 @@ runs:
         path: .codeboarding-target
 
     - name: Setup Java for CodeBoarding
+      id: java
       if: steps.guard.outputs.skip != 'true'
       uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
       with:
@@ -477,6 +496,7 @@ runs:
     # sync. The analysis target above is the pull request head, whose copy of the workflows may
     # be older than the ones that run.
     - name: Checkout the workflows this run started from
+      id: workflows
       if: steps.guard.outputs.skip != 'true'
       uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       with:
@@ -660,6 +680,7 @@ runs:
       run: python3 "$GITHUB_ACTION_PATH/scripts/problem_history.py"
 
     - name: Write sync summary
+      id: sync_summary
       if: always() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync'
       shell: bash
       env:
@@ -1033,6 +1054,7 @@ runs:
     # before them, and a setup PR's run, which keeps them for its previews. It also stops the
     # relay, whose log the diagnostics below need complete.
     - name: Remove analysis credentials
+      id: clear_auth
       if: always() && steps.guard.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/action/clear-auth.sh"'
@@ -1127,3 +1149,21 @@ runs:
           See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}). Run `gh-${{ github.run_id }}-${{ github.run_attempt }}`.
           ${{ steps.share_diagnostics.outputs.id != '' && format('Its logs were shared with CodeBoarding as `{0}`.', steps.share_diagnostics.outputs.id) || '' }}
           ${{ steps.upload_diagnostics.outcome == 'success' && format('Its logs are attached to the run as the `{0}` artifact: to have CodeBoarding look into it, download it and send it to contact@codeboarding.org.', steps.diagnostics.outputs.name) || '' }}
+
+    # Last, and on failure and cancellation too. Inside a composite action job.status does not
+    # see this action's own failed steps, so the script also reads their conclusions.
+    - name: Report the run finished
+      if: always() && steps.guard.outputs.skip != 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        EVENT_ACTION: ${{ github.event.action }}
+        MODE: ${{ steps.guard.outputs.mode || inputs.mode }}
+        PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+        IS_SETUP_PR: ${{ github.event_name == 'pull_request' && github.head_ref == 'codeboarding/setup-action' }}
+        PREVIEWS: ${{ steps.preview_list.outputs.count }}
+        STARTED_AT: ${{ steps.telemetry.outputs.started_at }}
+        JOB_STATUS: ${{ job.status }}
+        STEPS: ${{ toJSON(steps) }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/run_telemetry.py" finished
