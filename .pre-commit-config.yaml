@@ -8,5 +8,3 @@ repos:
     rev: 25.9.0
     hooks:
       - id: black
-        # Fixture repositories are compared byte for byte (and hold a file that is not Python 3).
-        exclude: ^tests/interface_facts_cases/

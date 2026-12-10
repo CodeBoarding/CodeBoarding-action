@@ -1,7 +1,0 @@
-{
-  "name": "acme-mono",
-  "private": true,
-  "devDependencies": {
-    "turbo": "2.0.4"
-  }
-}

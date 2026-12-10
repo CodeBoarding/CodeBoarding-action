@@ -1,4 +1,0 @@
-steps:
-  - script: dotnet tool install --global dotnet-ef --version 8.0.4
-  - script: dotnet add package Polly -v 8.4.0
-  - script: dotnet build

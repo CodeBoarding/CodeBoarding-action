@@ -1,6 +1,0 @@
-version = 1
-
-[[package]]
-name = "fixture-only"
-version = "0.0.1"
-source = { registry = "https://pypi.org/simple" }

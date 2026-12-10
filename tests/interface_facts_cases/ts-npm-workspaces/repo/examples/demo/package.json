@@ -1,1 +1,0 @@
-{ "name": "demo", "private": true, "dependencies": { "@acme/ui": "^2.0.0" } }

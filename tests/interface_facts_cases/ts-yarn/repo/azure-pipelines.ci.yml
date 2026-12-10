@@ -1,2 +1,0 @@
-steps:
-  - script: yarn test

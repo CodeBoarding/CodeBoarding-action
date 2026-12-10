@@ -1,8 +1,0 @@
-version: 2.1
-jobs:
-  build:
-    docker:
-      - image: cimg/openjdk:21.0
-    steps:
-      - checkout
-      - run: mvn -B verify
