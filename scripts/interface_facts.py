@@ -15,8 +15,8 @@ files measured 0.6 to 0.8 MB of xz.
      "left_out": ["paths whose manifest text or statements were not sent, sorted"]}
 
 - Only what `git ls-files` lists is read. A file that is not UTF-8, a symlink or under a symlinked folder
-  is skipped as if absent, and so is a path that is not normalised and everything under a vendored folder
-  (VENDORED).
+  is skipped as if absent, and so is a path the service would refuse (carried) and everything under a
+  vendored folder (VENDORED).
 - A test path (TESTS) sends its path and nothing else.
 - Manifests are found by name (MANIFESTS). A lockfile in an example folder belongs to no product and is not
   sent at all.
@@ -53,6 +53,8 @@ from pathlib import Path
 # request to the compressed one.
 MAX_COMPRESSED_BYTES = 4_300_000
 MAX_JSON_BYTES = 67_108_864
+# The service refuses a whole request with a longer path, so the facts carry none.
+MAX_PATH_CHARS = 4096
 # The xz preset the interface request is measured and compressed at: fast, and never smaller than what a
 # higher preset gives.
 PRESET = 1
@@ -109,6 +111,12 @@ def fits(request: dict) -> bool:
     return len(text) <= MAX_JSON_BYTES and len(lzma.compress(text, preset=PRESET)) <= MAX_COMPRESSED_BYTES
 
 
+def carried(name: str) -> bool:
+    """Whether the facts can carry this path: relative and normalised, no backslash, and no longer than
+    MAX_PATH_CHARS, since the service refuses the whole request for any other."""
+    return 0 < len(name) <= MAX_PATH_CHARS and "\\" not in name and not {"", ".", ".."} & set(name.split("/"))
+
+
 def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dict:
     """The facts of the git checkout at `checkout`, cut until `within` them is true: by default, until a
     request that carries nothing else fits."""
@@ -116,12 +124,14 @@ def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dic
     names = set()
     for raw in listed.split(b"\0"):
         try:
-            names.add(raw.decode("utf-8"))
+            name = raw.decode("utf-8")
         except UnicodeDecodeError:  # a path JSON could not carry as it is
             continue
+        if carried(name):
+            names.add(name)
     paths, manifests, statements, left_out = [], {}, {}, []
     for name in sorted(names):
-        if not name or "\\" in name or {"", ".", ".."} & set(name.split("/")) or VENDORED.search(name):
+        if VENDORED.search(name):
             continue
         path = checkout
         for part in name.split("/"):

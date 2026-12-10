@@ -236,7 +236,8 @@ TypeScript configs; the install lines (`pip`, `uv`, `npm`, `yarn`, `pnpm`, `dotn
 their `\` continuations) of workflows, Dockerfiles, CI files and shell scripts; and the import, package
 and namespace statements of `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`,
 `.kt` and `.cs` files, each with its line, read past comments and strings (minified JS and TypeScript
-declarations are not read). Vendored directories and `dist/` are left out. A test path (in a test,
+declarations are not read). Vendored directories and `dist/` are left out, and so is a path with a
+backslash or over 4,096 characters, which the service would refuse. A test path (in a test,
 fixture or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name)
 sends its path and nothing else, and an example folder's lockfiles are not sent. A manifest over 8 MB,
 and a code file or step file over 1 MB, is not read, and a file whose statements cannot be read is not
