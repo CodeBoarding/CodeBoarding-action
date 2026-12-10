@@ -50,4 +50,6 @@ PORT="$(cat "$READY")"
 mkdir -p "$AUTH_DIR/env"
 printf '%s' "github-actions-oidc-relay" > "$AUTH_DIR/env/OPENROUTER_API_KEY"
 printf '%s' "http://127.0.0.1:$PORT" > "$AUTH_DIR/env/OPENROUTER_BASE_URL"
+# For sharing a failed run's diagnostics, which authenticates the same way after the relay is gone.
+echo "proxy_url=$HOSTED_PROXY_URL" >> "${GITHUB_OUTPUT:-/dev/null}"
 echo "Using CodeBoarding hosted credentials ($TIER)."

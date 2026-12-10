@@ -180,6 +180,17 @@ inputs:
       fails the run.
     required: false
     default: 'false'
+  share_diagnostics:
+    description: >-
+      Off by default: nothing is sent. When 'true', a run that fails on CodeBoarding's hosted
+      credentials (llm: hosted or license) also sends its diagnostics bundle to CodeBoarding, the
+      same one attached to the run as the codeboarding-diagnostics artifact: Core's log files (file
+      paths, component names, timings and errors; no prompts or credentials), the credential relay's
+      log and a summary of the failed steps and versions. No analysis output. At most 4 MB
+      compressed, keeping the end of the longest log. Sent with the run's OIDC token like every LLM
+      call, so it needs nothing new. It never fails the run.
+    required: false
+    default: 'false'
   github_token:
     description: 'Token used for comments and sync delivery.'
     required: false
@@ -1072,19 +1083,34 @@ runs:
         if-no-files-found: ignore
         retention-days: 14
 
+    # Through CodeBoarding's proxy with the run's own OIDC identity, like every LLM call.
+    - name: Share diagnostics with CodeBoarding
+      id: share_diagnostics
+      if: steps.diagnostics.outputs.dir != '' && inputs.share_diagnostics == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        DIAGNOSTICS_DIR: ${{ steps.diagnostics.outputs.dir }}
+        RUN_ID: ${{ steps.diagnostics.outputs.run_id }}
+        PROXY_URL: ${{ steps.auth.outputs.proxy_url }}
+        LICENSE_KEY: ${{ inputs.license_key }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/share_diagnostics.py"
+
     - name: Point the job summary at the diagnostics
-      if: (failure() || cancelled()) && steps.upload_diagnostics.outcome == 'success'
+      if: steps.upload_diagnostics.outcome == 'success' || steps.share_diagnostics.outputs.id != ''
       continue-on-error: true
       shell: bash
       env:
         RUN_ID: ${{ steps.diagnostics.outputs.run_id }}
         ENDED: ${{ job.status == 'cancelled' && 'was cancelled' || 'failed' }}
-        NAME: ${{ steps.diagnostics.outputs.name }}
+        NAME: ${{ steps.upload_diagnostics.outcome == 'success' && steps.diagnostics.outputs.name || '' }}
+        SHARED_ID: ${{ steps.share_diagnostics.outputs.id }}
       run: |
         {
           echo "### CodeBoarding run \`$RUN_ID\` $ENDED"
           echo
-          echo "Its logs are attached to this run as the \`$NAME\` artifact. To have CodeBoarding look into it, download it from this page and send it to contact@codeboarding.org with the run id."
+          [ -z "$SHARED_ID" ] || echo "Its logs were shared with CodeBoarding as \`$SHARED_ID\`."
+          [ -z "$NAME" ] || echo "Its logs are attached to this run as the \`$NAME\` artifact. To have CodeBoarding look into it, download it from this page and send it to contact@codeboarding.org with the run id."
         } >> "$GITHUB_STEP_SUMMARY"
 
     # Skipped when the run stopped on a credential problem: that path already replaced
@@ -1105,4 +1131,5 @@ runs:
           ${{ steps.depth.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
 
           See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}). Run `gh-${{ github.run_id }}-${{ github.run_attempt }}`.
+          ${{ steps.share_diagnostics.outputs.id != '' && format('Its logs were shared with CodeBoarding as `{0}`.', steps.share_diagnostics.outputs.id) || '' }}
           ${{ steps.upload_diagnostics.outcome == 'success' && format('Its logs are attached to the run as the `{0}` artifact: to have CodeBoarding look into it, download it and send it to contact@codeboarding.org.', steps.diagnostics.outputs.name) || '' }}
