@@ -161,7 +161,9 @@ inputs:
       the third its title, description and changed files, independently; results are stored as
       review_guide.json, closed/architecture.json and closed/merge_risk.json, and the guide's
       request as sent as closed/bundle.json.xz. Merge risk is also summed up in a hidden line of
-      the review comment. Set to an empty string to disable all three.
+      the review comment. A review that would send its pull request's last requests again, to the same
+      URL and as the same caller, reuses that run's answers and sends nothing. Set to an empty string to
+      disable all three.
       Sync's opt-in problem_history calls POST /v1/briefing on the same URL.
     required: false
     default: 'https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/'
@@ -796,6 +798,22 @@ runs:
         ANALYSED_FILES_CHANGED: ${{ steps.review_render.outputs.analysed_files_changed }}
       run: "$GITHUB_ACTION_PATH/scripts/action/build-review-artifact.sh"
 
+    # The answers the last run of this pull request got; best effort, like the fetches above. Never
+    # for a fork's pull request, and fetch-state.sh never reads one a run on a fork's code uploaded.
+    - name: Fetch this pull request's last review-service answers
+      id: fetch_service
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && inputs.review_guide_url != '' && steps.guard.outputs.is_fork != 'true' && steps.guard.outputs.pr_number != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        GH_ENTERPRISE_TOKEN: ${{ inputs.github_token }}
+        GH_HOST: ${{ github.server_url }}
+        REPOSITORY: ${{ github.repository }}
+        ARTIFACT_NAME: codeboarding-service-pr${{ steps.guard.outputs.pr_number }}
+        DEST: ${{ runner.temp }}/cb-state/${{ github.action }}/service
+      run: "$GITHUB_ACTION_PATH/scripts/action/fetch-state.sh"
+
     # After the artifact holds the analysis and before it is uploaded: each feature is one more
     # file in it. Uses production by default; an empty URL disables it. It never fails the run.
     - name: Generate review journeys and run architecture and merge-risk checks
@@ -812,6 +830,9 @@ runs:
         HEAD_ANALYSIS_PATH: ${{ steps.review_analyze.outputs.analysis_path }}
         BASE_ANALYSIS_PATH: ${{ steps.review_baseline.outputs.base_analysis_path }}
         CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        # Only what the fetch above downloaded, never what an earlier use of the action left there.
+        PREVIOUS_RESULTS_DIR: ${{ steps.fetch_service.outputs.artifact_id != '' && format('{0}/cb-state/{1}/service', runner.temp, github.action) || '' }}
+        SAVE_RESULTS_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out/service
         GITHUB_TOKEN: ${{ inputs.github_token }}
         LICENSE_KEY: ${{ inputs.license_key }}
         LLM: ${{ inputs.llm }}
@@ -840,6 +861,19 @@ runs:
         VERCEL_API_KEY: ${{ inputs.vercel_api_key }}
         VERCEL_BASE_URL: ${{ inputs.vercel_base_url }}
       run: python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
+
+    # Staged only when all three answered (keep_results in remote_features.py). Only the next run
+    # of this pull request reads it.
+    - name: Keep the review-service answers for the next run
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && inputs.review_guide_url != '' && steps.guard.outputs.is_fork != 'true' && steps.guard.outputs.pr_number != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: codeboarding-service-pr${{ steps.guard.outputs.pr_number }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/service
+        retention-days: ${{ inputs.warmstart_retention_days }}
+        overwrite: true
+        if-no-files-found: ignore
 
     - name: Upload review artifact
       id: upload_review_artifact_dotcom

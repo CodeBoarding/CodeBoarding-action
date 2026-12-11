@@ -1,16 +1,19 @@
 """Direct endpoint, source and provider contracts for the optional review requests."""
 
+import contextlib
 import importlib.util
 import json
 import lzma
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import metadata
 from pathlib import Path
@@ -22,6 +25,9 @@ _SPEC = importlib.util.spec_from_file_location("remote_features", _SCRIPT)
 remote_features = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = remote_features
 _SPEC.loader.exec_module(remote_features)
+# Run alone, as tests.test_remote_features, the tests directory is not on the path.
+sys.path.insert(0, str(_SCRIPT.parent.parent / "tests"))
+from test_action_state import GH_STUB  # noqa: E402  the artifact store fetch-state.sh reads
 
 INPUTS = {"head.json", "base.json", "metadata.json", "pr.json", "pr-files.json", "files.json"}
 GUIDE = {"version": 1, "changes": [{"id": "u1"}]}
@@ -130,7 +136,7 @@ class BundleTests(unittest.TestCase):
             self.assertIn("/repos/o/r/compare/B...H", [c.args[0] for c in gh.call_args_list])
             self.assertEqual(json.loads(bundle["files.json"]), {"H:app.py": "head content", "B:app.py": "base content"})
             base.assert_called_once_with("o/r", "B", "app.py")
-            self.assertEqual(json.loads(bundle["metadata.json"])["base_sha"], "B")
+            self.assertEqual(json.loads(bundle["metadata.json"]), {"head_sha": "H", "base_sha": "B", "pr_number": "7"})
             self.assertEqual(json.loads(bundle["pr.json"])["commits"], ["Return two"])
             self.assertEqual(set(bundle), INPUTS)
             self.assertEqual(json.loads(bundle["head.json"])["version"], 1)
@@ -144,7 +150,10 @@ class BundleTests(unittest.TestCase):
                 mock.patch.object(remote_features, "call_graph", return_value={"nodes": {}, "edges": []}),
                 mock.patch.object(remote_features, "MAX_FILE_BYTES", 12),
             ):
-                self.assertEqual(json.loads(remote_features.collect(env)["files.json"]), {"H:app.py": "head content"})
+                self.assertEqual(
+                    json.loads(remote_features.collect(env)["files.json"]),
+                    {"H:app.py": "head content"},
+                )
 
     def test_changed_file_symlink_is_not_read(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -856,6 +865,369 @@ class MergeRiskTests(_ServiceCase):
         self.assertEqual(len(compressed), 1)  # only the list without patches
         self.assertLess(compressed[0], 10_000)
         self.assertLess(elapsed, 5)
+
+
+@contextlib.contextmanager
+def _written(path, text):
+    """`path` holding `text` for the duration."""
+    before = path.read_text()
+    path.write_text(text)
+    try:
+        yield
+    finally:
+        path.write_text(before)
+
+
+# Architecture's envelope as the service writes it when it read everything and every check ran.
+SERVED_ENVELOPE = {
+    **{name: value for name, value in ENVELOPE.items() if name != "reason"},
+    "status": "ok",
+    "coverage": {
+        "languages": ["Python"],
+        "files": {"seen": 2, "total": 2},
+        "unread": [],
+        "partlyRead": 0,
+        "skippedFiles": 0,
+        "source": True,
+    },
+}
+
+
+def _complete(path, body):
+    """Every feature answering in full."""
+    if path == "/v1/merge-risk":
+        return 200, RISK_ANSWER
+    return 200, {"guide": GUIDE, "status": "ok", "envelope": SERVED_ENVELOPE}
+
+
+def _served(architecture: dict, merge_risk: dict):
+    """The service answering with these changes to architecture's envelope and merge risk's answer, and the
+    guide in full."""
+
+    def respond(path, body):
+        if path == "/v1/merge-risk":
+            return 200, {**RISK_ANSWER, **merge_risk}
+        return 200, {"guide": GUIDE, "status": "ok", "envelope": {**SERVED_ENVELOPE, **architecture}}
+
+    return respond
+
+
+class ReuseTests(_ServiceCase):
+    """A review that would send the pull request's last requests again takes that run's answers and asks the
+    service nothing; anything else asks it, as before."""
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(
+            remote_features, "merge_risk_pull", return_value=("Add a route", "Adds GET /items.", RISK_FILES)
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.tmp = Path(self.env["RUNNER_TEMP"])
+        self.respond = _complete
+        self.service = _Server(lambda path, body: self.respond(path, body))
+        self.addCleanup(self.service.close)
+        self.env.update(
+            CLOSED_FUNCTIONS_URL=self.service.url + "/",
+            GITHUB_OUTPUT=str(self.tmp / "github_output"),
+            SAVE_RESULTS_DIR=str(self.tmp / "out" / "service"),
+            PREVIOUS_RESULTS_DIR=str(self.tmp / "service"),
+        )
+        sent, _ = self.run_review()
+        self.assertEqual(sorted(r["path"] for r in sent), ["/v1/architecture", "/v1/merge-risk", "/v1/review-guide"])
+        self.answers = self.written()
+        self.next_run()
+
+    def run_review(self):
+        """The requests one review sent and its log."""
+        before = len(self.service.requests)
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(remote_features.main(self.env), 0)
+        return self.service.requests[before:], "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+
+    def written(self):
+        """What the review holds from the service, and the line it hands to the comment."""
+        artifact = Path(self.env["ARTIFACT_DIR"])
+        files = {
+            str(path.relative_to(artifact)): path.read_bytes()
+            for path in artifact.rglob("*")
+            if path.is_file() and path.name != "metadata.json"
+        }
+        return files, Path(self.env["GITHUB_OUTPUT"]).read_text()
+
+    def next_run(self):
+        """The next run of the pull request: the kept answers fetched, none of this review's files."""
+        previous = Path(self.env["PREVIOUS_RESULTS_DIR"])
+        shutil.rmtree(previous, ignore_errors=True)
+        if Path(self.env["SAVE_RESULTS_DIR"]).exists():
+            shutil.copytree(self.env["SAVE_RESULTS_DIR"], previous)
+        artifact = Path(self.env["ARTIFACT_DIR"])
+        shutil.rmtree(artifact / "closed", ignore_errors=True)
+        (artifact / "review_guide.json").unlink(missing_ok=True)
+        Path(self.env["GITHUB_OUTPUT"]).unlink(missing_ok=True)
+
+    def assert_asked(self, parts=None):
+        sent, log = self.run_review()
+        self.assertEqual(len(sent), 3, log)
+        if parts:
+            self.assertIn(f"other inputs ({parts}).", log)
+        else:  # the same inputs answered afresh
+            self.assertEqual(self.written(), self.answers)
+
+    def test_the_same_requests_take_the_last_answers_and_send_nothing(self):
+        # How this run was seeded is not sent, so it does not stand in the way.
+        metadata = Path(self.env["ARTIFACT_DIR"]) / "metadata.json"
+        run_fields = {"mode": "incremental", "seed_source": "pr-chain", "chain_depth": "2", "base_artifact_id": "9"}
+        for _ in range(2):  # kept again, so a third run reuses too
+            sent, log = self.run_review()
+            self.assertEqual(sent, [])
+            self.assertIn("Reused the review service's answers", log)
+            self.assertEqual(self.written(), self.answers)
+            self.next_run()
+            metadata.write_text(json.dumps({**json.loads(metadata.read_text()), **run_fields}))
+
+    def test_each_input_a_request_sends_asks_again(self):
+        checkout = Path(self.env["CHECKOUT_DIR"]) / "app.py"
+        metadata = Path(self.env["ARTIFACT_DIR"]) / "metadata.json"
+        node = {"file": "app.py", "start": 1, "end": 2, "cb": False}
+        graphs = {"head": {"nodes": {"app.main": node}, "edges": []}, "base": {"nodes": {}, "edges": []}}
+        edited = lambda path: {"title": "Two", "body": "Edited"} if path.endswith("/pulls/7") else _github_json(path)
+        licensed = {"LICENSE_KEY": "lic", "ACTIONS_ID_TOKEN_REQUEST_URL": "u", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "t"}
+        changes = {
+            "head.json": mock.patch.object(
+                remote_features, "call_graph", side_effect=lambda path: graphs[path.parent.name]
+            ),
+            "files.json, metadata.json": _written(
+                metadata, json.dumps({"head_sha": "H", "base_sha": "TIP", "merge_base_sha": "B2"})
+            ),
+            "files.json, source.json": _written(checkout, "edited head content"),
+            "pr.json": mock.patch.object(remote_features, "_github_json", side_effect=edited),
+            # Merge risk sends neither the description nor the patches then.
+            "merge-risk, source.json": mock.patch.dict(self.env, CLOSED_FEATURES_SOURCE="false"),
+            "merge-risk": mock.patch.object(
+                remote_features, "merge_risk_pull", return_value=("Add a route", "Edited.", RISK_FILES)
+            ),
+            "caller, model": mock.patch.dict(self.env, LLM="openai", OPENAI_API_KEY="sk-test", MODEL="gpt-x"),
+            "caller": mock.patch.dict(self.env, licensed),
+        }
+        for parts, change in changes.items():
+            with self.subTest(parts), mock.patch.object(remote_features, "_bearer", return_value={}):
+                with change:
+                    self.assert_asked(parts)
+                self.next_run()
+                # Back as it was: the kept answers are the changed run's now.
+                self.assert_asked(parts)
+                self.next_run()
+
+    def test_what_merge_risk_does_not_send_does_not_ask_again(self):
+        with mock.patch.dict(self.env, CLOSED_FEATURES_SOURCE="false"):
+            self.assert_asked("merge-risk, source.json")
+            self.answers = self.written()
+            self.next_run()
+            # With source off neither the description nor the patches go.
+            unsent = [{**RISK_FILES[0], "patch": "@@ -0,0 +1 @@\n+y"}]
+            with mock.patch.object(remote_features, "merge_risk_pull", return_value=("Add a route", "Edited.", unsent)):
+                sent, log = self.run_review()
+            self.assertEqual(sent, [], log)
+
+    def test_merge_risk_goes_before_the_analysis_when_its_request_changed(self):
+        asked, waited, bodies = threading.Event(), [], remote_features.feature_bodies
+
+        def respond(path, body):
+            if path == "/v1/merge-risk":
+                asked.set()
+            return _complete(path, body)
+
+        def after_merge_risk(ctx, env):
+            waited.append(asked.wait(10))
+            return bodies(ctx, env)
+
+        self.respond = respond
+        with (
+            mock.patch.object(remote_features, "feature_bodies", side_effect=after_merge_risk),
+            mock.patch.object(remote_features, "merge_risk_pull", return_value=("Add a route", "Edited.", RISK_FILES)),
+        ):
+            sent, log = self.run_review()
+        self.assertEqual(waited, [True])
+        self.assertEqual(len(sent), 3, log)
+
+    def test_missing_or_unreadable_answers_ask_again(self):
+        previous = Path(self.env["PREVIOUS_RESULTS_DIR"])
+        breaks = {
+            "nothing fetched": lambda: shutil.rmtree(previous),
+            "no key": lambda: (previous / "metadata.json").unlink(),
+            "corrupt key": lambda: (previous / "metadata.json").write_text("{"),
+            "another kind": lambda: (previous / "metadata.json").write_text('{"kind": "warmstart"}'),
+            "no guide": lambda: (previous / "review_guide.json").unlink(),
+            "corrupt merge risk": lambda: (previous / "closed" / "merge_risk.json").write_text("{}"),
+            "failed architecture": lambda: (previous / "closed" / "architecture.json").write_text(
+                json.dumps({**ENVELOPE, "status": "failed"})
+            ),
+            "partial architecture": lambda: (previous / "closed" / "architecture.json").write_text(
+                json.dumps({**SERVED_ENVELOPE, "status": "partial", "undecided": "timeout"})
+            ),
+            "partial merge risk": lambda: (previous / "closed" / "merge_risk.json").write_text(
+                json.dumps(
+                    {
+                        **json.loads((previous / "closed" / "merge_risk.json").read_text()),
+                        "status": "partial",
+                        "unchecked": "quota",
+                    }
+                )
+            ),
+        }
+        for name, damage in breaks.items():
+            with self.subTest(name):
+                damage()
+                self.assert_asked()
+                self.next_run()
+
+    def test_answers_that_cannot_all_be_read_leave_nothing_behind(self):
+        unreadable = Path(self.env["PREVIOUS_RESULTS_DIR"]) / "closed" / "bundle.json.xz"
+        unreadable.chmod(0)
+        self.addCleanup(unreadable.chmod, 0o644)
+        self.respond = lambda path, body: (500, {})
+        sent, log = self.run_review()
+        self.assertEqual(len(sent), 3, log)
+        artifact = Path(self.env["ARTIFACT_DIR"])
+        # Nothing of the last run's answers stands beside answers that failed.
+        self.assertFalse((artifact / "review_guide.json").exists())
+        self.assertFalse((artifact / "closed" / "merge_risk.json").exists())
+
+    def test_answers_that_are_not_all_complete_are_not_kept(self):
+        partial = {
+            "/v1/merge-risk": {**RISK_ANSWER, "status": "partial", "unchecked": "timeout", "checklist": None},
+            "/v1/review-guide": {"guide": GUIDE, "status": "partial"},
+            "/v1/architecture": {"envelope": {**SERVED_ENVELOPE, "status": "partial", "unreviewed": "model_error"}},
+        }
+        cases = [(path, (500, {})) for path in partial] + [(path, (200, answer)) for path, answer in partial.items()]
+        for failing, answer in cases:
+            with self.subTest(failing=failing, status=answer[0]):
+                self.respond = lambda path, body: answer if path == failing else _complete(path, body)
+                shutil.rmtree(self.env["PREVIOUS_RESULTS_DIR"])
+                self.assertEqual(len(self.run_review()[0]), 3)
+                self.assertFalse(Path(self.env["SAVE_RESULTS_DIR"]).exists())
+                self.next_run()
+                self.respond = _complete
+                self.assert_asked()
+                self.next_run()
+
+    def test_partial_answers_kept_only_when_the_request_decided_them(self):
+        """Each case is what the service answers for these settings (licensing-aws handler.py and its
+        warnings engine): a step that falls back names why, and only a reason of the request is kept."""
+        own = {"LLM": "openai", "OPENAI_API_KEY": "sk-test"}
+        unreachable = {"LLM": "litellm", "LITELLM_API_KEY": "secret"}
+        source_off = {"CLOSED_FEATURES_SOURCE": "false"}
+        partial = {"status": "partial"}
+        # Merge risk with no line to read, or no model to read it: facts only.
+        unchecked = {**partial, "checklist": None, "reasons": [RISK_ANSWER["reasons"][1]], "sensitive": []}
+        no_source = {
+            **partial,
+            "coverage": {**SERVED_ENVELOPE["coverage"], "source": False},
+            "reason": "Whole-repository checks did not run: source is off for this workflow.",
+        }
+        own_risk = {**partial, "unhinted": "own_model", "checklist": {**RISK_CHECKLIST, "model": None}}
+        cases = {
+            # The run's own model decides, and the specialists are skipped for it every time.
+            "own provider": (own, {**partial, "unhinted": "own_model"}, own_risk, True),
+            "own provider, review timed out": (
+                own,
+                {**partial, "unhinted": "own_model", "unreviewed": "timeout"},
+                own_risk,
+                False,
+            ),
+            # No patches go, so merge risk has no line to read; whole-repository checks have no source.
+            "source off": (source_off, no_source, {**unchecked, "unchecked": "no_patches"}, True),
+            "source off, own provider": (
+                {**source_off, **own},
+                {**no_source, "unhinted": "own_model"},
+                {**unchecked, "unchecked": "no_patches"},
+                True,
+            ),
+            # No model the service can call: no guide, and nothing judges the diff.
+            "unreachable provider": (
+                unreachable,
+                {**partial, "unchecked": "no_model"},
+                {**unchecked, "unchecked": "no_model"},
+                True,
+            ),
+            # More than the warnings read in one run, which another run reads no more of.
+            "large pull request": (
+                {},
+                {
+                    **partial,
+                    "coverage": {**SERVED_ENVELOPE["coverage"], "files": {"seen": 1, "total": 2}, "unread": ["b.py"]},
+                    "reason": "This pull request is larger than the warnings read in one run.",
+                },
+                {},
+                True,
+            ),
+            # The hosted model out of reach, out of quota or failing this once: asking again may reach it.
+            "hosted no_model": (
+                {},
+                {**partial, "unchecked": "no_model"},
+                {**unchecked, "unchecked": "no_model"},
+                False,
+            ),
+            "hosted quota": ({}, {}, {**unchecked, "unchecked": "quota"}, False),
+            "specialists' key unread": ({}, {**partial, "unhinted": "model_error"}, {}, False),
+        }
+        for name, (settings, architecture, risk, kept) in cases.items():
+            requests = 2 if settings is unreachable else 3
+            with self.subTest(name), mock.patch.dict(self.env, settings):
+                self.respond = _served(architecture, risk)
+                self.next_run()  # nothing of the case before, and nothing kept yet
+                shutil.rmtree(self.env["PREVIOUS_RESULTS_DIR"], ignore_errors=True)
+                self.assertEqual(len(self.run_review()[0]), requests)
+                self.assertEqual(Path(self.env["SAVE_RESULTS_DIR"]).exists(), kept)
+                self.next_run()
+                sent, log = self.run_review()
+                self.assertEqual(len(sent), 0 if kept else requests, log)
+                guide = Path(self.env["ARTIFACT_DIR"]) / "review_guide.json"
+                self.assertEqual(guide.exists(), settings is not unreachable)
+
+    def test_answers_from_a_run_on_a_fork_are_never_read(self):
+        bundle = self.tmp / "service.zip"
+        with zipfile.ZipFile(bundle, "w") as archive:
+            for path in Path(self.env["PREVIOUS_RESULTS_DIR"]).rglob("*"):
+                if path.is_file():
+                    archive.write(path, path.relative_to(self.env["PREVIOUS_RESULTS_DIR"]))
+        bin_dir = self.tmp / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(GH_STUB)
+        (bin_dir / "gh").chmod(0o755)
+        for fork, calls in ((True, 3), (False, 0)):
+            with self.subTest(fork=fork):
+                config = self.tmp / "gh.json"
+                artifact = {
+                    "id": 1,
+                    "name": "codeboarding-service-pr7",
+                    "expired": False,
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "expires_at": "2026-12-06T00:00:00Z",
+                    "workflow_run": {"id": 1, "repository_id": 1, "head_repository_id": 2 if fork else 1},
+                }
+                config.write_text(json.dumps({"artifacts": [artifact], "zips": {"1": str(bundle)}}))
+                subprocess.run(
+                    [str(Path(__file__).resolve().parent.parent / "scripts" / "action" / "fetch-state.sh")],
+                    env={
+                        **os.environ,
+                        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                        "CB_GH_CONFIG": str(config),
+                        "CB_GH_LOG": str(self.tmp / "gh.log"),
+                        "ARTIFACT_NAME": artifact["name"],
+                        "DEST": self.env["PREVIOUS_RESULTS_DIR"],
+                        "REPOSITORY": "o/r",
+                        "GH_HOST": "github.com",
+                        "RUNNER_TEMP": str(self.tmp),
+                    },
+                    check=True,
+                    capture_output=True,
+                )
+                sent, log = self.run_review()
+                self.assertEqual(len(sent), calls, log)
+                self.assertEqual(self.written(), self.answers)
+                self.next_run()
 
 
 class MergeRiskPullTests(unittest.TestCase):

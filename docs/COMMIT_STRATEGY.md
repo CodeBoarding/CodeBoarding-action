@@ -40,6 +40,7 @@ Core to compare, and it brings any analysis it is handed up to date.
 | `codeboarding-warmstart-pr<N>` | the head's `metadata.json` only: a pointer to its newest head analysis | `warmstart_retention_days` | that pull request's next run |
 | `codeboarding-base-<commit>-<tree>-partial` | the static analysis of a sync or review base that failed, timed out or was cancelled, no graph | 3 days | the next run that builds that commit from scratch |
 | `codeboarding-building-<commit>` | a claim: this run is building that commit's base | 1 day | reviews and syncs that need the same base |
+| `codeboarding-service-pr<N>` | the review service's answers and the key of the requests they answered, when all three answered as fully as asking again could make them; with them the guide's request, `closed/bundle.json.xz` (up to 4.3 MB), so a review that reuses them is as complete as one that asked, and each reuse stores them again | `warmstart_retention_days` | that pull request's next run, which reuses them on an equal key |
 
 Stored analyses carry analysis state, not the engine's scratch: run logs and lock
 files are stripped, since no reader inflates them and every fetch pays for them.
@@ -50,6 +51,7 @@ accepts no other kind for a base graph), `commit`, `tree`, `updated_from` (the
 digest of the `analysis.json` it was updated from, empty when built from
 scratch), and for a head `base_digest` (the digest of the base graph it grew from)
 and `pr_number`. The review artifact's own `metadata.json` says `kind: "review"`.
+The review service's answers carry `kind: "service"` and the key they answered.
 
 A run stores an analysis whenever it produced one that differs from what is
 stored under that name, or the stored one is about to expire while a review
