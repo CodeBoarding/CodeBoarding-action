@@ -13,8 +13,24 @@ source "$HERE/codeboarding-baseline.sh"
 
 # Downloads stored artifact $1 into $2 through fetch-state.sh, true when it arrived.
 fetch_stored() {
-  GITHUB_OUTPUT="" ARTIFACT_NAME="$1" DEST="$2" "$HERE/fetch-state.sh" >&2
+  GITHUB_OUTPUT="" ARTIFACT_NAME="$1" DEST="$2" "$HERE/fetch-state.sh" >&2 ||
+    fail "Could not read the stored analysis $1 from $REPOSITORY. Re-run the job."
   [ -d "$2" ]
+}
+
+# The names of the stored analyses in the newest two listing pages, newest first.
+stored_analyses() {
+  local listing
+  listing="$(list_artifacts "" 2)" || fail "Could not list the stored analyses in $REPOSITORY. Re-run the job."
+  awk '{print $3}' <<< "$listing" | grep -E '^codeboarding-base-[0-9a-f]{40}-[0-9a-f]{40}$' || true
+}
+
+# The analysis BASE_NAME another run is building, waited for (wait-for-base.sh) into
+# $1: true when it arrived, false when this run is to build it. Exits when the wait
+# failed, as when that run failed.
+from_claimant() {
+  DEST="$1" "$HERE/wait-for-base.sh" >&2 || exit 1
+  [ -f "$1/analysis.json" ]
 }
 
 # The analysis in_place sync committed under .codeboarding/ on the branch itself.
@@ -31,12 +47,12 @@ from_committed_baseline() {
 # compared (fetch_trees). Keeps checkout $5's user configuration.
 from_nearest() {
   local repository="$1" target="$2" branch="$3" state="$4" config_from="$5" candidates ranked
-  local commit kind locator count found="$RUNNER_TEMP/codeboarding-nearest"
+  local commit kind locator count stored="" behind status found="$RUNNER_TEMP/codeboarding-nearest"
   baseline_index "$repository"
+  [ -z "${BASE_NAME:-}" ] || stored="$(stored_analyses)" || exit 1
   candidates="$({
     awk -v branch="$branch" '$3 == branch {print $2, "entry", $2}' "$BASELINE_INDEX" | head -n 10
-    [ -z "${BASE_NAME:-}" ] || list_artifacts "" 2 | awk '{print $3}' |
-      sed -nE 's/^codeboarding-base-([0-9a-f]{40})-[0-9a-f]{40}$/\1 artifact &/p' | head -n 20
+    sed -nE 's/^codeboarding-base-([0-9a-f]{40})-.*/\1 artifact &/p' <<< "$stored" | head -n 20
   } | awk '!seen[$1]++')"
   [ -n "$candidates" ] || return 1
   # shellcheck disable=SC2046 # one commit per word
@@ -56,7 +72,11 @@ from_nearest() {
         # request's head, which holds work the branch never took even when its
         # merge commit is on the branch. Checked from the best down, so only what
         # is ranked above the winner is downloaded.
-        [ "$(api "repos/$repository/compare/$commit...$branch" --jq .behind_by 2>/dev/null)" = 0 ] || continue
+        behind="$RUNNER_TEMP/codeboarding-behind" status=0
+        api_to "$behind" "repos/$repository/compare/$commit...$branch" --jq .behind_by || status=$?
+        # A commit GitHub no longer has (404) is no seed; any other error is no reason to build from scratch.
+        [ "$status" = 0 ] || [ "$status" = 3 ] || fail "Could not compare ${commit:0:7} with $branch in $repository. Re-run the job."
+        [ "$status" = 0 ] && [ "$(cat "$behind")" = 0 ] || continue
         fetch_stored "$locator" "$found" && [ -f "$found/analysis.json" ] && [ -f "$found/metadata.json" ] &&
           [ -z "$(json_field "$found/metadata.json" pr_number)" ] || continue
         replace_state "$found" "$state" "$config_from"

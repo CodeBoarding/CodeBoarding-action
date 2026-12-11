@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Downloads the newest stored artifact named ARTIFACT_NAME into DEST. Best effort:
-# a miss, an expired artifact or a token without actions:read all leave DEST absent,
-# and the caller looks elsewhere. Outputs artifact_id, and renew when RENEW_WITHIN_DAYS
-# is set.
+# Downloads the newest stored artifact named ARTIFACT_NAME into DEST. A miss, an
+# expired artifact or a token without actions:read leave DEST absent, and the caller
+# looks elsewhere; an API error that persists fails, since looking elsewhere can end
+# in a paid analysis from scratch. Outputs artifact_id, and renew when
+# RENEW_WITHIN_DAYS is set.
 set -euo pipefail
 # shellcheck source=scripts/action/analysis-state.sh
 source "$(dirname "$0")/analysis-state.sh"
@@ -12,7 +13,8 @@ source "$(dirname "$0")/analysis-state.sh"
 rm -rf "${DEST:?}"
 [ -n "${ARTIFACT_NAME:-}" ] || exit 0
 
-read -r _ selected _ expires _ < <(list_artifacts "$ARTIFACT_NAME" 10) || true
+listing="$(list_artifacts "$ARTIFACT_NAME" 10)" || fail "Could not list the stored analyses in $REPOSITORY. Re-run the job."
+read -r _ selected _ expires _ <<< "$listing" || true
 if [ -z "${selected:-}" ]; then
   echo "::notice::No stored $ARTIFACT_NAME to reuse."
   exit 0
@@ -29,9 +31,13 @@ print("true" if expires < horizon else "false")' "$expires" "$RENEW_WITHIN_DAYS"
 fi
 
 archive="$RUNNER_TEMP/$ARTIFACT_NAME.zip"
-if ! api "repos/$REPOSITORY/actions/artifacts/$selected/zip" > "$archive" 2>/dev/null; then
-  echo "::warning::Could not download $ARTIFACT_NAME. Grant 'actions: read' to reuse stored analyses."
+status=0
+api_to "$archive" "repos/$REPOSITORY/actions/artifacts/$selected/zip" || status=$?
+if [ "$status" != 0 ]; then
   rm -f "$archive"
+  # Listed a moment ago, so a denial is the artifact expiring or being deleted since.
+  [ "$status" = 3 ] || fail "Could not download $ARTIFACT_NAME from $REPOSITORY. Re-run the job."
+  echo "::warning::$ARTIFACT_NAME is gone since it was listed."
   exit 0
 fi
 

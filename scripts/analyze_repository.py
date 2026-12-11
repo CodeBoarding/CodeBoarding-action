@@ -156,12 +156,17 @@ def main(argv: list[str] | None = None) -> int:
     stdout = _run_command(command, output_dir)
     if args.mode == "incremental":
         analysis_path, payload = _parse_cli_response(stdout, str(output_dir.parent))
-        reuse = payload.get("reuse") or "incremental"
+        mode = payload.get("mode", "incremental")
+        if mode not in ("full", "incremental"):
+            raise AnalysisError(f"Invalid contract field 'mode': {mode!r}")
+        # How much of the directory Core reused, finer than the mode: unchanged, resaved, depth...
+        reuse = payload.get("reuse") or mode
     else:
-        analysis_path, reuse = output_dir / "analysis.json", "full"
+        analysis_path, mode, reuse = output_dir / "analysis.json", "full", "full"
         if not analysis_path.is_file():
             raise AnalysisError(f"Full analysis did not produce: {analysis_path}")
-    print(f"analysis_mode={reuse}")
+    print(f"analysis_mode={mode}")
+    print(f"reuse={reuse}")
     print(f"analysis_path={analysis_path}")
     return 0
 

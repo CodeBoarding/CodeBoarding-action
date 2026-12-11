@@ -13,7 +13,7 @@ state="$work/head-state" found="$work/head-found" pointer="$work/head-pointer"
 rm -rf "$state"
 BASE_DIGEST="$(analysis_digest "$BASE_ANALYSIS_PATH")"
 export BASE_DIGEST
-grown_from_base() { [ "$(json_field "$1/metadata.json" base_digest)" = "$BASE_DIGEST" ]; }
+grown_from_base() { [ -n "$BASE_DIGEST" ] && [ "$(json_field "$1/metadata.json" base_digest)" = "$BASE_DIGEST" ]; }
 
 seed_source=base exact=false
 if [ "${FRESH_ANALYSIS:-false}" != true ] && [ -n "${HEAD_NAME:-}" ]; then
@@ -35,7 +35,7 @@ fi
 label "$state" head "${HEAD_NAME:-}"
 unset GIT_TOKEN
 result="$("$ACTION_PATH/scripts/action/analyze.sh" head "$CHECKOUT_DIR" "$state")"
-if [ "$exact" = true ] && grep -qx analysis_mode=unchanged <<< "$result"; then
+if [ "$exact" = true ] && grep -qx reuse=unchanged <<< "$result"; then
   echo current=true >> "$GITHUB_OUTPUT"
 fi
 {

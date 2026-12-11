@@ -6,8 +6,8 @@
 # name components alike, and would diff as changes.
 #
 # Usage: analyze.sh base|head|sync <checkout> <state>
-# Prints analysis_mode= (how Core reused the directory) and analysis_path= on stdout;
-# everything else goes to stderr.
+# Prints analysis_mode= (full or incremental), reuse= (how much of the directory Core
+# reused, as unchanged) and analysis_path= on stdout; everything else goes to stderr.
 set -euo pipefail
 # shellcheck source=scripts/action/analysis-state.sh
 source "$(dirname "$0")/analysis-state.sh"

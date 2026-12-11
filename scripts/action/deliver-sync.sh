@@ -33,13 +33,15 @@ classify_push_failure() {
   if refused_by_rule "$push_output"; then
     # Only the default branch's analysis can live on codeboarding/baseline.
     if [ "$branch" = "${DEFAULT_BRANCH:-}" ]; then
-      baseline_fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Remove \`codeboarding_analysis_location: in_place\` from both CodeBoarding jobs, and sync saves the analysis to \`codeboarding/baseline\`, a branch of its own: https://github.com/CodeBoarding/CodeBoarding-action#keep-the-baseline-current"
+      fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Remove \`codeboarding_analysis_location: in_place\` from both CodeBoarding jobs, and sync saves the analysis to \`codeboarding/baseline\`, a branch of its own: https://github.com/CodeBoarding/CodeBoarding-action#keep-the-baseline-current"
     fi
-    baseline_fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Add GitHub Actions (or the CodeBoarding app, if github_token is its token) as a bypass actor: https://github.com/CodeBoarding/CodeBoarding-action#keep-the-analysis-on-the-code-branch"
+    fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Add GitHub Actions (or the CodeBoarding app, if github_token is its token) as a bypass actor: https://github.com/CodeBoarding/CodeBoarding-action#keep-the-analysis-on-the-code-branch"
   fi
-  baseline_fail "Could not push the CodeBoarding baseline to $branch."
+  fail "Could not push the CodeBoarding baseline to $branch."
 }
 
+# shellcheck source=scripts/action/analysis-state.sh
+source "$ACTION_PATH/scripts/action/analysis-state.sh"
 # shellcheck source=scripts/action/codeboarding-baseline.sh
 source "$ACTION_PATH/scripts/action/codeboarding-baseline.sh"
 [ -z "${BASELINE_BRANCH:-}" ] || save_to_codeboarding_baseline

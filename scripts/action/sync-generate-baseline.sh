@@ -11,9 +11,13 @@
 #      one is being built, else what a review base starts from
 #      (review-generate-baseline.sh)
 #
-# fresh_analysis reads none of them. Outputs analysis_mode=, analysis_path=,
-# analysis_dir=, analyzed_sha=, and current=true when the stored analysis of this
-# commit needs no storing again.
+# A failed sync costs the next one nothing extra: it starts from the branch's newest
+# entry on the analysis branch, whichever commit that is, and Core works out what
+# changed since from the fingerprint.
+#
+# fresh_analysis reads none of them. Outputs analysis_mode=, reuse=, analysis_path=,
+# analysis_dir=, and current=true when the stored analysis of this commit needs no
+# storing again.
 set -euo pipefail
 # shellcheck source=scripts/action/seed-sources.sh
 source "$(dirname "$0")/seed-sources.sh"
@@ -35,11 +39,11 @@ fi
 # another lineage out, such as a pull request's head that a fast-forward made this
 # commit.
 from_lineage() {
-  local digest name tree="${BASE_NAME##*-}"
+  local digest name stored tree="${BASE_NAME##*-}"
   digest="$(analysis_digest "$latest/analysis.json")"
   [ -n "$digest" ] || return 1
-  for name in "$BASE_NAME" $(list_artifacts "" 2 | awk '{print $3}' |
-    grep -E "^codeboarding-base-[0-9a-f]{40}-$tree\$" | grep -vx "$BASE_NAME" | head -n 3); do
+  stored="$(stored_analyses)" || exit 1
+  for name in "$BASE_NAME" $(grep -e "-$tree\$" <<< "$stored" | grep -vx "$BASE_NAME" | head -n 3); do
     fetch_stored "$name" "$found" && [ -f "$found/analysis.json" ] || continue
     case "$digest" in
       "$(analysis_digest "$found/analysis.json")" | "$(json_field "$found/metadata.json" base_digest)" | \
@@ -64,7 +68,7 @@ elif [ -n "${BASE_NAME:-}" ] && fetch_stored "$BASE_NAME" "$found" && [ -f "$fou
   replace_state "$found" "$state" "$CHECKOUT_DIR"
   exact=true
   echo "::notice::Starting from the stored analysis of ${head_sha:0:7}."
-elif [ -n "${BASE_NAME:-}" ] && GITHUB_OUTPUT="" DEST="$found" "$HERE/wait-for-base.sh" >&2 && [ -f "$found/analysis.json" ]; then
+elif [ -n "${BASE_NAME:-}" ] && from_claimant "$found"; then
   replace_state "$found" "$state" "$CHECKOUT_DIR"
 elif ! from_nearest "$REPOSITORY" "$head_sha" "$SYNCED_BRANCH" "$state" "$CHECKOUT_DIR"; then
   from_partial "${BASE_NAME:-}" "$state" "$CHECKOUT_DIR"
@@ -74,11 +78,10 @@ label "$state" base "${BASE_NAME:-}"
 # Core never sees the token.
 unset GIT_TOKEN
 result="$("$ACTION_PATH/scripts/action/analyze.sh" sync "$CHECKOUT_DIR" "$state")"
-if [ "$exact" = true ] && grep -qx analysis_mode=unchanged <<< "$result"; then
+if [ "$exact" = true ] && grep -qx reuse=unchanged <<< "$result"; then
   echo current=true >> "$GITHUB_OUTPUT"
 fi
 {
   echo "$result"
   echo "analysis_dir=$state"
-  echo "analyzed_sha=$head_sha"
 } >> "$GITHUB_OUTPUT"
