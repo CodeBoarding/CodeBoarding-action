@@ -27,32 +27,29 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             root = Path(tmp)
             out = root / "analysis.json"
             out.write_text("ok", encoding="utf-8")
-            payload = json.dumps({"analysis_path": "analysis.json", "requiresFullAnalysis": True})
-            requires_full, path, _ = ar._parse_cli_response(payload, str(root))
-            self.assertTrue(requires_full)
+            payload = json.dumps({"analysis_path": "analysis.json", "requiresFullAnalysis": False, "reuse": "depth"})
+            path, response = ar._parse_cli_response(payload, str(root))
             self.assertEqual(path, out)
+            self.assertEqual(response["reuse"], "depth")
 
-    def test_parse_cli_response_rejects_invalid_bool(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            payload = json.dumps({"analysis_path": "analysis.json", "requiresFullAnalysis": "maybe"})
-            root = Path(tmp)
-            (root / "analysis.json").write_text("x", encoding="utf-8")
-            with self.assertRaises(ar.AnalysisError):
-                ar._parse_cli_response(payload, str(root))
-
-    def test_parse_cli_response_accepts_full_fallback_without_analysis_path(self) -> None:
-        payload = json.dumps({"error": "baseline unavailable", "requiresFullAnalysis": True})
-        requires_full, path, _ = ar._parse_cli_response(payload, "/tmp/output")
-        self.assertTrue(requires_full)
-        self.assertIsNone(path)
+    def test_parse_cli_response_rejects_a_request_for_a_full_run(self) -> None:
+        """With --depth-cap Core settles every difference itself; asking for a full run breaks the contract."""
+        for value in (True, "maybe", None):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "analysis.json").write_text("x", encoding="utf-8")
+                payload = json.dumps({"analysis_path": "analysis.json", "requiresFullAnalysis": value})
+                with self.assertRaises(ar.AnalysisError):
+                    ar._parse_cli_response(payload, str(root))
 
     def test_parse_cli_response_accepts_logs_before_json(self) -> None:
-        raw = "Analyzing repository...\n" + json.dumps(
-            {"error": "baseline unavailable", "requiresFullAnalysis": True}, indent=2
-        )
-        requires_full, path, _ = ar._parse_cli_response(raw, "/tmp/output")
-        self.assertTrue(requires_full)
-        self.assertIsNone(path)
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "analysis.json").write_text("x", encoding="utf-8")
+            raw = "Analyzing repository...\n" + json.dumps(
+                {"analysis_path": "analysis.json", "requiresFullAnalysis": False}, indent=2
+            )
+            path, _ = ar._parse_cli_response(raw, tmp)
+            self.assertEqual(path, Path(tmp) / "analysis.json")
 
     def test_run_command_streams_stdout_to_action_logs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -128,11 +125,34 @@ class AnalyzeRepositoryTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception), message)
                 self.assertEqual(outputs.read_text(), f"failure_reason={message}\n")
 
-    def test_run_command_names_a_rejected_key(self) -> None:
+    def test_a_refused_call_is_not_taken_for_a_rejected_key(self) -> None:
+        # argparse exits 2 too: an older Core than the pin refuses --depth-cap.
         with tempfile.TemporaryDirectory() as tmp:
-            error = self._fail_with(2, Path(tmp) / "github_output")
+            outputs = Path(tmp) / "github_output"
+            program = "import sys; print('codeboarding: error: unrecognized arguments: --depth-cap 2', file=sys.stderr); sys.exit(2)"
+            with patch.dict("os.environ", {"GITHUB_OUTPUT": str(outputs)}), patch("sys.stderr", io.StringIO()):
+                with self.assertRaises(ar.AnalysisError) as caught:
+                    ar._run_command([sys.executable, "-c", program], Path(tmp) / "out")
 
-            self.assertIn("rejected the API key", str(error))
+            message = "The CodeBoarding CLI refused the call (exit code 2): codeboarding: error: unrecognized arguments: --depth-cap 2"
+            self.assertEqual(str(caught.exception), message)
+            self.assertEqual(outputs.read_text(), f"failure_reason={message}\n")
+
+    def test_a_refusal_in_the_payload_says_what_core_said(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            outputs = Path(tmp) / "github_output"
+            payload = json.dumps(
+                {"mode": "incremental", "error": "OPENAI_API_KEY is not set", "kind": "api_key_missing"}
+            )
+            with (
+                patch.dict("os.environ", {"GITHUB_OUTPUT": str(outputs)}),
+                self.assertRaises(ar.AnalysisError) as caught,
+            ):
+                ar._parse_cli_response(payload, tmp)
+
+            message = "CodeBoarding could not analyze (api_key_missing): OPENAI_API_KEY is not set"
+            self.assertEqual(str(caught.exception), message)
+            self.assertEqual(outputs.read_text(), f"failure_reason={message}\n")
 
     def test_run_command_leaves_other_failures_unnamed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -143,7 +163,7 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             self.assertIn("exit code 1", str(error))
             self.assertFalse(outputs.exists())
 
-    def test_parse_main_incremental_success(self) -> None:
+    def test_incremental_passes_the_depth_and_reports_how_core_reused_the_directory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             checkout = root / "repo"
@@ -152,50 +172,64 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             out_dir.mkdir()
             analysis_path = out_dir / "analysis.json"
             analysis_path.write_text("ok", encoding="utf-8")
+            seed = out_dir / "static_analysis.pkl"
+            seed.write_text("seed", encoding="utf-8")
+
+            def fake_run(args, _output_dir):
+                self.assertEqual(args[1], "incremental")
+                self.assertEqual(args[args.index("--depth-cap") + 1], "3")
+                self.assertNotIn("--force", args)
+                return json.dumps(
+                    {
+                        "analysis_path": str(analysis_path.relative_to(out_dir.parent)),
+                        "requiresFullAnalysis": False,
+                        "mode": "full",
+                        "reuse": "regrouped",
+                    }
+                )
 
             stdout = io.StringIO()
-            with unittest.mock.patch("sys.stdout", stdout):
-                with patch.object(
-                    ar,
-                    "_run_command",
-                    return_value=json.dumps(
-                        {
-                            "analysis_path": str(analysis_path.relative_to(out_dir.parent)),
-                            "requiresFullAnalysis": False,
-                        }
-                    ),
-                ) as _mock:
+            with patch("sys.stdout", stdout), patch.object(ar, "_run_command", side_effect=fake_run):
+                ar.main(["incremental", "--checkout", str(checkout), "--output-dir", str(out_dir), "--depth-cap", "3"])
+            lines = dict(line.split("=", 1) for line in stdout.getvalue().splitlines() if "=" in line)
+            # analysis_mode stays the public full/incremental; reuse is the detail the action branches on.
+            self.assertEqual(
+                lines, {"analysis_mode": "full", "reuse": "regrouped", "analysis_path": str(analysis_path)}
+            )
+            self.assertTrue(seed.exists(), "an incremental run continues from what the directory holds")
+
+    def test_an_unknown_mode_breaks_the_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            (Path(tmp) / "repo").mkdir()
+            out_dir.mkdir()
+            (out_dir / "analysis.json").write_text("ok", encoding="utf-8")
+            response = json.dumps(
+                {"analysis_path": "out/analysis.json", "requiresFullAnalysis": False, "mode": "depth"}
+            )
+            with patch("sys.stdout", io.StringIO()), patch.object(ar, "_run_command", return_value=response):
+                with self.assertRaisesRegex(ar.AnalysisError, "'mode'"):
                     ar.main(
                         [
                             "incremental",
                             "--checkout",
-                            str(checkout),
+                            str(Path(tmp) / "repo"),
                             "--output-dir",
                             str(out_dir),
+                            "--depth-cap",
+                            "2",
                         ]
                     )
-            lines = dict(line.split("=", 1) for line in stdout.getvalue().splitlines() if "=" in line)
-            self.assertEqual(lines.get("analysis_mode"), "incremental")
-            self.assertEqual(lines.get("requires_full_analysis"), "false")
-            self.assertEqual(lines.get("analysis_path"), str(analysis_path))
 
-    def test_main_full_fails_without_depth(self) -> None:
+    def test_every_mode_needs_a_depth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             checkout = root / "repo"
-            out_dir = root / "out"
             checkout.mkdir()
-            out_dir.mkdir()
-            with self.assertRaises(SystemExit):
-                ar.main(
-                    [
-                        "full",
-                        "--checkout",
-                        str(checkout),
-                        "--output-dir",
-                        str(out_dir),
-                    ]
-                )
+            for mode in ("incremental", "full"):
+                with self.subTest(mode=mode), patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        ar.main([mode, "--checkout", str(checkout), "--output-dir", str(root / "out")])
 
     def test_main_full_uses_generated_analysis_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -204,11 +238,13 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             out_dir = root / "out"
             checkout.mkdir()
             out_dir.mkdir()
-            stale_artifact = out_dir / "fingerprint.json"
-            stale_artifact.write_text("stale", encoding="utf-8")
+            # fresh_analysis: the action cleared the directory and copied the user's configuration in.
+            config = out_dir / ".codeboardingignore"
+            config.write_text("build/\n", encoding="utf-8")
 
             def fake_run(_args, output_dir):
                 self.assertIn("--depth-cap", _args)
+                self.assertIn("--force", _args)
                 self.assertNotIn("--depth-level", _args)
                 (output_dir / "analysis.json").write_text("ok", encoding="utf-8")
                 return "human-readable CLI output"
@@ -228,7 +264,8 @@ class AnalyzeRepositoryTests(unittest.TestCase):
                 )
 
             self.assertIn(f"analysis_path={out_dir / 'analysis.json'}", stdout.getvalue())
-            self.assertFalse(stale_artifact.exists())
+            self.assertIn("analysis_mode=full\nreuse=full\n", stdout.getvalue())
+            self.assertTrue(config.exists(), "--force is Core's to honour; the configuration stays")
 
     def test_old_depth_input_is_rejected(self) -> None:
         with patch("sys.stderr", io.StringIO()), patch.object(ar, "_run_command") as command:
@@ -253,6 +290,8 @@ class AnalyzeRepositoryTests(unittest.TestCase):
                             str(checkout),
                             "--output-dir",
                             str(out_dir),
+                            "--depth-cap",
+                            "2",
                         ]
                     )
 

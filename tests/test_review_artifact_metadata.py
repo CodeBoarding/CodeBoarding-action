@@ -36,7 +36,6 @@ def _build(root: Path, **extra: str) -> tuple[dict, dict]:
             "HEAD_SHA": "head-sha",
             "PR_NUMBER": "81",
             "SEED_SOURCE": "pr-chain",
-            "CHAIN_DEPTH": "2",
             **extra,
         },
         capture_output=True,

@@ -37,7 +37,6 @@ jq -n \
   --arg head_sha "$HEAD_SHA" \
   --arg pr_number "$PR_NUMBER" \
   --arg seed_source "$SEED_SOURCE" \
-  --arg chain_depth "$CHAIN_DEPTH" \
   --arg base_artifact "$BASE_ARTIFACT_NAME" \
   --arg base_artifact_id "$BASE_ARTIFACT_ID" \
   --arg analysed_files_changed "${ANALYSED_FILES_CHANGED:-unknown}" \
@@ -45,7 +44,7 @@ jq -n \
   --arg setup_pr "${SETUP_PR:-}" \
   '{kind: $kind, mode: $mode, base_sha: $base_sha, merge_base_sha: $merge_base_sha, pr_base_sha: $merge_base_sha,
     merge_base_resolved: $merge_base_resolved, head_sha: $head_sha,
-    pr_number: $pr_number, seed_source: $seed_source, chain_depth: $chain_depth,
+    pr_number: $pr_number, seed_source: $seed_source,
     base_artifact: $base_artifact, base_artifact_id: $base_artifact_id,
     analysed_files_changed: $analysed_files_changed}
    + (if $basis == "" then {} else {basis: $basis, setup_pr: $setup_pr} end)' \

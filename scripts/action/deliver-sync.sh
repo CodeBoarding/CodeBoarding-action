@@ -18,12 +18,8 @@ SH
 chmod 700 "$ASKPASS"
 export GIT_ASKPASS="$ASKPASS" GIT_TERMINAL_PROMPT=0
 trap 'rm -f "$ASKPASS"' EXIT
-# baseline_sha is the commit written on top of the analyzed one, set only when
-# in_place writes one. It differs only in .codeboarding files the fingerprint
-# ignores, so the analysis is published under it too: a pull request opened
-# either side of it still gets an exact hit.
 emit_result() {
-  printf 'files_written=%s\ncommitted=%s\nbaseline_sha=%s\n' "$1" "$2" "${3:-}" >> "$GITHUB_OUTPUT"
+  printf 'files_written=%s\ncommitted=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
 }
 classify_push_failure() {
   local expected="$1" branch="$2" push_output="$3" current
@@ -37,13 +33,15 @@ classify_push_failure() {
   if refused_by_rule "$push_output"; then
     # Only the default branch's analysis can live on codeboarding/baseline.
     if [ "$branch" = "${DEFAULT_BRANCH:-}" ]; then
-      baseline_fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Remove \`codeboarding_analysis_location: in_place\` from both CodeBoarding jobs, and sync saves the analysis to \`codeboarding/baseline\`, a branch of its own: https://github.com/CodeBoarding/CodeBoarding-action#keep-the-baseline-current"
+      fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Remove \`codeboarding_analysis_location: in_place\` from both CodeBoarding jobs, and sync saves the analysis to \`codeboarding/baseline\`, a branch of its own: https://github.com/CodeBoarding/CodeBoarding-action#keep-the-baseline-current"
     fi
-    baseline_fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Add GitHub Actions (or the CodeBoarding app, if github_token is its token) as a bypass actor: https://github.com/CodeBoarding/CodeBoarding-action#keep-the-analysis-on-the-code-branch"
+    fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Add GitHub Actions (or the CodeBoarding app, if github_token is its token) as a bypass actor: https://github.com/CodeBoarding/CodeBoarding-action#keep-the-analysis-on-the-code-branch"
   fi
-  baseline_fail "Could not push the CodeBoarding baseline to $branch."
+  fail "Could not push the CodeBoarding baseline to $branch."
 }
 
+# shellcheck source=scripts/action/analysis-state.sh
+source "$ACTION_PATH/scripts/action/analysis-state.sh"
 # shellcheck source=scripts/action/codeboarding-baseline.sh
 source "$ACTION_PATH/scripts/action/codeboarding-baseline.sh"
 if [ -n "${BASELINE_BRANCH:-}" ]; then
@@ -93,4 +91,4 @@ push_status=0
 push_output="$(git push "$REMOTE" "HEAD:refs/heads/$SYNCED_BRANCH" 2>&1)" || push_status=$?
 echo "$push_output" >&2
 [ "$push_status" = 0 ] || classify_push_failure "$BASE_SHA" "$SYNCED_BRANCH" "$push_output"
-emit_result "$files_written" true "$(git rev-parse HEAD)"
+emit_result "$files_written" true

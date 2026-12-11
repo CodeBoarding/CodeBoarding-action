@@ -141,12 +141,19 @@ inputs:
     default: ''
   depth_cap:
     description: >-
-      Positive integer analysis depth cap, used for both review and sync, including full
-      fallbacks. Write it as a positive whole number, the same on every CodeBoarding step in the
-      repository (or on none): a review starts from what sync saved only at the same depth,
-      so the action refuses to run when two steps differ.
+      Positive integer analysis depth cap, used for both review and sync. Write it as a positive
+      whole number, the same on every CodeBoarding step in the repository (or on none): an
+      analysis stored at another depth is re-analysed to this one, so the action refuses to run
+      when two steps differ.
     required: false
     default: '2'
+  fresh_analysis:
+    description: >-
+      When 'true', this run reuses nothing stored: every analysis, its static analysis included,
+      is built from scratch, and the result is stored as usual. Off by default, so a run continues
+      from the nearest stored analysis.
+    required: false
+    default: 'false'
   review_guide_url:
     description: >-
       Experimental. Service base URL for POST /v1/review-guide, POST /v1/architecture and
@@ -196,7 +203,7 @@ inputs:
     required: false
     default: 'codeboarding_branch'
   warmstart_retention_days:
-    description: 'Days to keep the reusable analysis. Only the next run reads it; a pull request idle for longer re-derives from the base.'
+    description: "Days to keep a pull request head's analysis. Only the pull request's next runs read it; one idle for longer starts again from the base."
     required: false
     default: '5'
   # Deprecated inputs. scripts/action/old_api_migrator.sh is the only reader.
@@ -238,7 +245,7 @@ outputs:
     description: 'URL of the uploaded review analysis artifact.'
     value: ${{ steps.upload_review_artifact_dotcom.outputs.artifact-url }}
   seed_source:
-    description: 'Which state the review head analysis grew from: pr-chain or base.'
+    description: "Which analysis the review head grew from: pr-chain (this pull request's earlier one) or base."
     value: ${{ steps.review_analyze.outputs.seed_source }}
   merge_base_sha:
     description: 'Merge base used as the review comparison baseline.'
@@ -501,29 +508,28 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
       run: "$GITHUB_ACTION_PATH/scripts/action/configure-auth.sh"
 
-    - name: Resolve analysis cache keys
+    - name: Resolve stored analysis names
       id: state
       if: steps.guard.outputs.skip != 'true'
       shell: bash
       env:
+        STORE: ${{ github.server_url == 'https://github.com' }}
         CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
         MERGE_BASE_SHA: ${{ steps.guard.outputs.merge_base_sha }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         IS_FORK: ${{ steps.guard.outputs.is_fork }}
-        LLM_PROVIDER: ${{ steps.llm.outputs.provider }}
-        BACKEND_ID: ${{ steps.llm.outputs.backend_id }}
-        DEPTH_CAP: ${{ inputs.depth_cap }}
-        MODEL: ${{ inputs.model }}
-        AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
-        PARSING_MODEL_INPUT: ${{ inputs.parsing_model }}
+        REPOSITORY: ${{ github.repository }}
+        GIT_TOKEN: ${{ inputs.github_token }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        JOB_ID: ${{ job.check_run_id }}
       run: "$GITHUB_ACTION_PATH/scripts/action/resolve-cache-keys.sh"
 
-    # Both lookups are best effort. Without them the run derives the base from
-    # the committed baseline and the head from the base, which is what every run
-    # did before any of this existed.
-    - name: Fetch published base analysis
+    # Without it the review base continues from the nearest analysis, whose own lookups
+    # fail the run if the API error that failed this step persists.
+    - name: Fetch the stored analysis of the merge base
       id: fetch_base
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.state.outputs.base_name != '' && github.server_url == 'https://github.com'
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.state.outputs.base_name != '' && inputs.fresh_analysis != 'true' && github.server_url == 'https://github.com'
       continue-on-error: true
       shell: bash
       env:
@@ -538,18 +544,20 @@ runs:
         RENEW_WITHIN_DAYS: '14'
       run: "$GITHUB_ACTION_PATH/scripts/action/fetch-state.sh"
 
-    - name: Fetch this pull request's last analysis
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'
+    # One build per base: a review without a stored base says it is building it, and
+    # one that would build it from scratch waits while an earlier claimant does
+    # (wait-for-base.sh). Only a run that would store the base claims it.
+    - name: Claim the base analysis
+      if: steps.fetch_base.outcome == 'success' && steps.fetch_base.outputs.artifact_id == '' && steps.guard.outputs.is_fork != 'true'
       continue-on-error: true
-      shell: bash
-      env:
-        GH_TOKEN: ${{ inputs.github_token }}
-        GH_ENTERPRISE_TOKEN: ${{ inputs.github_token }}
-        GH_HOST: ${{ github.server_url }}
-        REPOSITORY: ${{ github.repository }}
-        ARTIFACT_NAME: ${{ steps.state.outputs.warmstart_name }}
-        DEST: ${{ runner.temp }}/cb-state/${{ github.action }}/warmstart
-      run: "$GITHUB_ACTION_PATH/scripts/action/fetch-state.sh"
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.state.outputs.claim_name }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/claim
+        retention-days: 1
+        # A re-run attempt claims again, after any newer claim.
+        overwrite: true
+        if-no-files-found: ignore
 
     - name: Generate sync baseline
       id: sync_analyze
@@ -560,9 +568,10 @@ runs:
         CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
         STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
         BASELINE_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
-        CFG_HASH: ${{ steps.state.outputs.cfg_hash }}
-        # Lets a branch without a usable committed baseline catch up from a saved analysis.
-        ANCESTOR_LOOKUP: ${{ github.server_url == 'https://github.com' && steps.state.outputs.cfg_hash != '' }}
+        SYNCED_BRANCH: ${{ steps.guard.outputs.synced_branch }}
+        BASE_NAME: ${{ steps.state.outputs.base_name }}
+        CLAIM_NAME: ${{ steps.state.outputs.claim_name }}
+        FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}
         GIT_TOKEN: ${{ inputs.github_token }}
         REPOSITORY: ${{ github.repository }}
         GH_HOST: ${{ github.server_url }}
@@ -572,6 +581,75 @@ runs:
         AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
         PARSING_MODEL_INPUT: ${{ inputs.parsing_model }}
       run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/sync-generate-baseline.sh"'
+
+    - name: Generate review baseline
+      id: review_baseline
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        REVIEW_BASE_SHA: ${{ steps.guard.outputs.merge_base_sha }}
+        REVIEW_BASE_REPO: ${{ steps.guard.outputs.base_repo }}
+        BASE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/base
+        RENEW_BASE: ${{ steps.fetch_base.outputs.renew }}
+        BASELINE_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
+        BASE_NAME: ${{ steps.state.outputs.base_name }}
+        CLAIM_NAME: ${{ steps.state.outputs.claim_name }}
+        FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}
+        # For the progress comment while a base is built from scratch.
+        PROGRESS_HEADER: ${{ steps.guard.outputs.comment_id }}
+        PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+        BASE_REF: ${{ steps.guard.outputs.base_ref }}
+        REPOSITORY: ${{ github.repository }}
+        GH_HOST: ${{ github.server_url }}
+        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
+        GIT_TOKEN: ${{ inputs.github_token }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        DEPTH_CAP: ${{ inputs.depth_cap }}
+        MODEL: ${{ inputs.model }}
+        AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
+        PARSING_MODEL_INPUT: ${{ inputs.parsing_model }}
+        # The head step below analyzes with the same credentials, and removes them.
+        KEEP_AUTH: 'true'
+      run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/review-generate-baseline.sh"'
+
+    # Sync's analysis, or a review's base, stored before a review analyzes its head:
+    # a run that then fails does not leave the next one to build it again. Staged in
+    # a step of its own that runs whatever happened before it, a timeout or a cancel
+    # included, so a failed run still keeps the static analysis Core wrote, as
+    # <name>-partial, briefly. Never a fork's: every run that reads this name would
+    # hand its bytes to a pickle loader.
+    - name: Stage the analysis
+      id: stage_base
+      if: always() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.is_fork != 'true' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      shell: bash
+      env:
+        STATE_DIR: ${{ runner.temp }}/${{ steps.guard.outputs.mode == 'sync' && 'codeboarding-sync/analysis' || 'codeboarding-review/base-state' }}
+        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
+        KIND: base
+        NAME: ${{ steps.state.outputs.base_name }}
+        OK: ${{ steps.sync_analyze.outcome == 'success' || steps.review_baseline.outcome == 'success' }}
+        CURRENT: ${{ steps.sync_analyze.outputs.current || steps.review_baseline.outputs.current }}
+      run: "$GITHUB_ACTION_PATH/scripts/action/stage-analysis.sh"
+
+    # The full analysis is kept longer than a review's 14 days on purpose: a review
+    # references its base by id, and the renewal check republishes any base with
+    # less than that left, while this margin decides how often that fires.
+    - name: Store the analysis
+      id: publish_base
+      if: always() && steps.guard.outputs.is_fork != 'true' && steps.stage_base.outputs.store_name != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.stage_base.outputs.store_name }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/base
+        retention-days: ${{ endsWith(steps.stage_base.outputs.store_name, '-partial') && 3 || 30 }}
+        # A re-run attempt stores nothing under a name attempt 1 stored: other reviews may
+        # already name that base by id. Its own review then carries the base inline.
+        overwrite: false
+        if-no-files-found: ignore
 
     - name: Deliver baseline
       id: sync_commit
@@ -584,50 +662,10 @@ runs:
         SYNCED_BRANCH: ${{ steps.guard.outputs.synced_branch }}
         DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         BASELINE_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
-        ENGINE_VERSION: ${{ steps.state.outputs.engine_version }}
-        # Recorded with each baseline-branch commit, so a reader can tell which configuration made it.
-        CFG_HASH: ${{ steps.state.outputs.cfg_hash }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         GITHUB_SERVER_URL: ${{ github.server_url }}
         REPOSITORY: ${{ github.repository }}
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
-
-    # Named for the commit pull requests branch from, so a review that forks there
-    # finds this graph and skips analyzing the base entirely. Published whatever the
-    # delivery did, so a refused push does not throw the analysis away.
-    - name: Publish baseline analysis for the analyzed commit
-      if: "!cancelled() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.sync_analyze.outcome == 'success' && steps.state.outputs.cfg_hash != '' && github.server_url == 'https://github.com'"
-      continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-      with:
-        name: codeboarding-base-${{ steps.state.outputs.cfg_hash }}-${{ steps.sync_analyze.outputs.analyzed_sha }}
-        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/base
-        # Longer than a review's 14 days on purpose, and the margin is the whole
-        # point: correctness comes from the renewal check, which republishes any
-        # base with less than a review's lifetime left, while this surplus
-        # decides how often that fires. Equal lifetimes renew on every run and
-        # publish a base per run rather than per merge base — more storage, not
-        # less. 30 leaves a 16-day reuse window.
-        retention-days: 30
-        if-no-files-found: ignore
-
-    # Also under the commit in_place writes on top of the analyzed one: a pull request
-    # opened either side of that commit has a different merge base.
-    - name: Publish baseline analysis for the baseline commit
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.sync_commit.outputs.baseline_sha != '' && steps.state.outputs.cfg_hash != '' && github.server_url == 'https://github.com'
-      continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-      with:
-        name: codeboarding-base-${{ steps.state.outputs.cfg_hash }}-${{ steps.sync_commit.outputs.baseline_sha }}
-        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/base
-        # Longer than a review's 14 days on purpose, and the margin is the whole
-        # point: correctness comes from the renewal check, which republishes any
-        # base with less than a review's lifetime left, while this surplus
-        # decides how often that fires. Equal lifetimes renew on every run and
-        # publish a base per run rather than per merge base — more storage, not
-        # less. 30 leaves a 16-day reuse window.
-        retention-days: 30
-        if-no-files-found: ignore
 
     # Opt-in; never fails the run. A composite step cannot set timeout-minutes (the runner rejects
     # the key), so the script stops itself after 10 minutes.
@@ -658,61 +696,6 @@ runs:
         FAILURE_REASON: ${{ steps.guard.outputs.failure_reason || steps.analysis_check.outputs.failure_reason || steps.depth.outputs.failure_reason || steps.state.outputs.failure_reason || steps.sync_analyze.outputs.failure_reason || steps.sync_commit.outputs.failure_reason }}
       run: "$GITHUB_ACTION_PATH/scripts/action/sync-summary.sh"
 
-    - name: Generate review baseline
-      id: review_baseline
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
-      shell: bash
-      env:
-        ACTION_PATH: ${{ github.action_path }}
-        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
-        REVIEW_BASE_SHA: ${{ steps.guard.outputs.merge_base_sha }}
-        REVIEW_BASE_REPO: ${{ steps.guard.outputs.base_repo }}
-        BASE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/base
-        RENEW_BASE: ${{ steps.fetch_base.outputs.renew }}
-        BASELINE_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
-        # Lets a merge base without a saved analysis catch up from an ancestor's.
-        ANCESTOR_LOOKUP: ${{ github.server_url == 'https://github.com' && steps.state.outputs.cfg_hash != '' }}
-        # For the progress comment while a base is built from scratch.
-        PROGRESS_HEADER: ${{ steps.guard.outputs.comment_id }}
-        PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
-        BASE_REF: ${{ steps.guard.outputs.base_ref }}
-        REPOSITORY: ${{ github.repository }}
-        GH_HOST: ${{ github.server_url }}
-        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
-        ENGINE_VERSION: ${{ steps.state.outputs.engine_version }}
-        CFG_HASH: ${{ steps.state.outputs.cfg_hash }}
-        GIT_TOKEN: ${{ inputs.github_token }}
-        GITHUB_SERVER_URL: ${{ github.server_url }}
-        DEPTH_CAP: ${{ inputs.depth_cap }}
-        MODEL: ${{ inputs.model }}
-        AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
-        PARSING_MODEL_INPUT: ${{ inputs.parsing_model }}
-        # The head step below analyzes with the same credentials, and removes them.
-        KEEP_AUTH: 'true'
-      run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/review-generate-baseline.sh"'
-
-    # Published before the head is analyzed, so a run that then fails or times out
-    # does not leave the next review to build the base again.
-    # Only a trusted run publishes a base graph: it is named for a commit, so
-    # every pull request forking there would read it, and a fork's analysis must
-    # never be what they read.
-    - name: Publish base analysis
-      id: publish_base
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.review_baseline.outputs.publish_base == 'true' && steps.guard.outputs.is_fork != 'true' && steps.state.outputs.base_name != '' && github.server_url == 'https://github.com'
-      continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-      with:
-        name: ${{ steps.state.outputs.base_name }}
-        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/base
-        # Longer than a review's 14 days on purpose, and the margin is the whole
-        # point: correctness comes from the renewal check, which republishes any
-        # base with less than a review's lifetime left, while this surplus
-        # decides how often that fires. Equal lifetimes renew on every run and
-        # publish a base per run rather than per merge base — more storage, not
-        # less. 30 leaves a 16-day reuse window.
-        retention-days: 30
-        if-no-files-found: ignore
-
     - name: Analyze pull request
       id: review_analyze
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
@@ -721,13 +704,14 @@ runs:
         ACTION_PATH: ${{ github.action_path }}
         CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
         BASE_ANALYSIS_PATH: ${{ steps.review_baseline.outputs.base_analysis_path }}
-        WARMSTART_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/warmstart
-        REVIEW_BASE_SHA: ${{ steps.guard.outputs.merge_base_sha }}
-        REVIEW_HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
+        HEAD_NAME: ${{ steps.state.outputs.head_name }}
+        WARMSTART_NAME: ${{ steps.state.outputs.warmstart_name }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
-        ENGINE_VERSION: ${{ steps.state.outputs.engine_version }}
-        CFG_HASH: ${{ steps.state.outputs.cfg_hash }}
+        REPOSITORY: ${{ github.repository }}
+        GIT_TOKEN: ${{ inputs.github_token }}
+        GH_HOST: ${{ github.server_url }}
+        FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}
         DEPTH_CAP: ${{ inputs.depth_cap }}
         MODEL: ${{ inputs.model }}
         AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
@@ -737,17 +721,47 @@ runs:
         KEEP_AUTH: ${{ github.event_name == 'pull_request' && github.head_ref == 'codeboarding/setup-action' }}
       run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/review-analyze-head.sh"'
 
-    # Published before the review is rendered: the analysis is the expensive part,
-    # so a later rendering or posting failure must not throw it away. Only the
-    # next run reads this, hence the short retention.
-    - name: Publish this analysis for the next run
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'
+    # Stored before the review is rendered: the analysis is the expensive part, so a
+    # later rendering or posting failure must not throw it away. Only this pull
+    # request's next runs read it, hence the short retention; the pointer tells them
+    # which head analysis is the newest.
+    # Only a finished head: no run builds a head from scratch, so its static analysis
+    # alone would never be read.
+    - name: Stage the head analysis
+      id: stage_head
+      if: steps.review_analyze.outcome == 'success' && steps.guard.outputs.is_fork != 'true' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      shell: bash
+      env:
+        STATE_DIR: ${{ runner.temp }}/codeboarding-review/head-state
+        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
+        KIND: head
+        NAME: ${{ steps.state.outputs.head_name }}
+        OK: 'true'
+        CURRENT: ${{ steps.review_analyze.outputs.current }}
+      run: "$GITHUB_ACTION_PATH/scripts/action/stage-analysis.sh"
+
+    - name: Store the head analysis
+      if: steps.guard.outputs.is_fork != 'true' && steps.stage_head.outputs.store_name != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.stage_head.outputs.store_name }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/head
+        retention-days: ${{ inputs.warmstart_retention_days }}
+        # A re-run attempt stores under the same name.
+        overwrite: true
+        if-no-files-found: ignore
+
+    - name: Point this pull request's next run at it
+      if: steps.guard.outputs.is_fork != 'true' && steps.stage_head.outputs.store_name != '' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
         name: ${{ steps.state.outputs.warmstart_name }}
-        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/warmstart
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/head/metadata.json
         retention-days: ${{ inputs.warmstart_retention_days }}
+        overwrite: true
         if-no-files-found: ignore
 
     - name: Render review diagram
@@ -767,9 +781,11 @@ runs:
       env:
         ANALYSIS_PATH: ${{ steps.review_analyze.outputs.analysis_path }}
         BASE_ARTIFACT_NAME: ${{ steps.state.outputs.base_name }}
-        BASE_ARTIFACT_ID: ${{ steps.publish_base.outputs.artifact-id || steps.fetch_base.outputs.artifact_id }}
+        # The stored base this review compared against: the one it took, if Core left it
+        # as it was, else the one it stored. With neither, the base travels inline.
+        BASE_ARTIFACT_ID: ${{ steps.publish_base.outputs.artifact-id || (steps.review_baseline.outputs.current == 'true' && (steps.fetch_base.outputs.artifact_id || steps.review_baseline.outputs.artifact_id)) || '' }}
         BASE_ANALYSIS_PATH: ${{ steps.review_baseline.outputs.base_analysis_path }}
-        INLINE_BASE: ${{ steps.publish_base.outputs.artifact-id == '' && steps.fetch_base.outputs.artifact_id == '' }}
+        INLINE_BASE: ${{ steps.publish_base.outputs.artifact-id == '' && (steps.review_baseline.outputs.current != 'true' || (steps.fetch_base.outputs.artifact_id == '' && steps.review_baseline.outputs.artifact_id == '')) }}
         ANALYSIS_MODE: ${{ steps.review_analyze.outputs.analysis_mode }}
         BASE_SHA: ${{ steps.guard.outputs.base_sha }}
         MERGE_BASE_SHA: ${{ steps.guard.outputs.merge_base_sha }}
@@ -777,7 +793,6 @@ runs:
         HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         SEED_SOURCE: ${{ steps.review_analyze.outputs.seed_source }}
-        CHAIN_DEPTH: ${{ steps.review_analyze.outputs.chain_depth }}
         ANALYSED_FILES_CHANGED: ${{ steps.review_render.outputs.analysed_files_changed }}
       run: "$GITHUB_ACTION_PATH/scripts/action/build-review-artifact.sh"
 
@@ -907,8 +922,6 @@ runs:
         BASE_ANALYSIS_PATH: ${{ steps.review_baseline.outputs.base_analysis_path }}
         # The setup PR's own review artifact already records where the base graph lives.
         REVIEW_ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
-        ENGINE_VERSION: ${{ steps.state.outputs.engine_version }}
-        CFG_HASH: ${{ steps.state.outputs.cfg_hash }}
         DEPTH_CAP: ${{ inputs.depth_cap }}
         MODEL: ${{ inputs.model }}
         AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
@@ -962,8 +975,6 @@ runs:
         BASE_ANALYSIS_PATH: ${{ steps.review_baseline.outputs.base_analysis_path }}
         # The setup PR's own review artifact already records where the base graph lives.
         REVIEW_ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
-        ENGINE_VERSION: ${{ steps.state.outputs.engine_version }}
-        CFG_HASH: ${{ steps.state.outputs.cfg_hash }}
         DEPTH_CAP: ${{ inputs.depth_cap }}
         MODEL: ${{ inputs.model }}
         AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
@@ -997,8 +1008,6 @@ runs:
         BASE_ANALYSIS_PATH: ${{ steps.review_baseline.outputs.base_analysis_path }}
         # The setup PR's own review artifact already records where the base graph lives.
         REVIEW_ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
-        ENGINE_VERSION: ${{ steps.state.outputs.engine_version }}
-        CFG_HASH: ${{ steps.state.outputs.cfg_hash }}
         DEPTH_CAP: ${{ inputs.depth_cap }}
         MODEL: ${{ inputs.model }}
         AGENT_MODEL_INPUT: ${{ inputs.agent_model }}

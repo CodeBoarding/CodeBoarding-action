@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -16,30 +15,22 @@ PROG = "codeboarding"
 # Shared with CodeBoarding/codeboarding_cli/main.py; keep the prefix in sync.
 ENGINE_ERROR_PREFIX = "CodeBoarding: "
 
-# Fallback guidance for engine refusals without a recovery message.
-ENGINE_REFUSALS = {
-    2: "The LLM provider rejected the API key. Check the key's secret and re-run.",
-    3: "The LLM provider's token or credit quota is exhausted. Add credits or raise the quota, then re-run.",
-}
+QUOTA_EXHAUSTED = "The LLM provider's token or credit quota is exhausted. Add credits or raise the quota, then re-run."
 
 
 class AnalysisError(RuntimeError):
     pass
 
 
-def _parse_bool(value: object, *, field: str) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"true", "1", "yes", "y"}:
-            return True
-        if lowered in {"false", "0", "no", "n"}:
-            return False
-    raise AnalysisError(f"Invalid contract field '{field}': {value!r}")
+def _refused(reason: str) -> AnalysisError:
+    """Names why Core refused the run in the step's outputs, which the review comment and sync summary show."""
+    # Written straight to the outputs: the shell never sees this script's stdout on failure.
+    with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a", encoding="utf-8") as outputs:
+        outputs.write(f"failure_reason={reason}\n")
+    return AnalysisError(reason)
 
 
-def _parse_cli_response(raw: str, working_dir: str) -> tuple[bool, Path | None, dict]:
+def _parse_cli_response(raw: str, working_dir: str) -> tuple[Path, dict]:
     if not raw.strip():
         raise AnalysisError("CodeBoarding command produced no JSON output")
 
@@ -59,10 +50,12 @@ def _parse_cli_response(raw: str, working_dir: str) -> tuple[bool, Path | None, 
 
     if not isinstance(payload, dict):
         raise AnalysisError("CodeBoarding JSON response is not an object")
-
-    requires_full = _parse_bool(payload.get("requiresFullAnalysis"), field="requiresFullAnalysis")
-    if requires_full and not payload.get("analysis_path"):
-        return True, None, payload
+    # Core reports some refusals, such as a missing API key, in the payload of a successful exit.
+    if payload.get("error"):
+        raise _refused(f"CodeBoarding could not analyze ({payload.get('kind') or 'error'}): {payload['error']}")
+    # With --depth-cap Core settles every difference itself, so asking for a full run breaks the contract.
+    if payload.get("requiresFullAnalysis") not in (False, "false"):
+        raise AnalysisError(f"Invalid contract field 'requiresFullAnalysis': {payload.get('requiresFullAnalysis')!r}")
 
     path = payload.get("analysis_path")
     if not isinstance(path, str) or not path.strip():
@@ -73,7 +66,7 @@ def _parse_cli_response(raw: str, working_dir: str) -> tuple[bool, Path | None, 
     if not analysis_path.is_file():
         raise AnalysisError(f"analysis_path points to a non-file: {analysis_path}")
 
-    return requires_full, analysis_path, payload
+    return analysis_path, payload
 
 
 def _run_command(args: list[str], output_dir: Path) -> str:
@@ -110,17 +103,20 @@ def _run_command(args: list[str], output_dir: Path) -> str:
         process.stderr.close()
     stdout = "".join(stdout_lines)
     if return_code != 0:
-        reason = ENGINE_REFUSALS.get(return_code)
-        if return_code in ENGINE_REFUSALS:
-            for line in reversed(stderr_lines):
-                if ENGINE_ERROR_PREFIX in line:
-                    reason = line.partition(ENGINE_ERROR_PREFIX)[2].strip() or reason
-                    break
-        if reason:
-            # Written straight to the step's outputs: the shell never sees this script's stdout on failure.
-            with open(os.environ.get("GITHUB_OUTPUT", os.devnull), "a", encoding="utf-8") as outputs:
-                outputs.write(f"failure_reason={reason}\n")
-            raise AnalysisError(reason)
+        # Exit 2 is Core refusing a key and also argparse refusing the call, as an older Core does
+        # --depth-cap: only Core's own message tells them apart, so without one the last line says.
+        last = next((line.strip() for line in reversed(stderr_lines) if line.strip()), "no message")
+        fallback = {2: f"The CodeBoarding CLI refused the call (exit code 2): {last}", 3: QUOTA_EXHAUSTED}
+        if return_code in fallback:
+            said = next(
+                (
+                    line.partition(ENGINE_ERROR_PREFIX)[2].strip()
+                    for line in reversed(stderr_lines)
+                    if ENGINE_ERROR_PREFIX in line
+                ),
+                "",
+            )
+            raise _refused(said or fallback[return_code])
         details = stdout.strip() or f"exit code {return_code}; see command logs above"
         raise AnalysisError(f"Command failed ({' '.join(args)}): {details}")
 
@@ -129,10 +125,14 @@ def _run_command(args: list[str], output_dir: Path) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["incremental", "full"], help="Which CLI command to invoke")
+    parser.add_argument(
+        "mode",
+        choices=["incremental", "full"],
+        help="incremental continues from whatever the output directory holds; full starts from nothing",
+    )
     parser.add_argument("--checkout", required=True, help="Path to repository checkout")
     parser.add_argument("--output-dir", required=True, help="Action-owned output directory")
-    parser.add_argument("--depth-cap", help="Maximum hierarchy depth allowed for full analyses")
+    parser.add_argument("--depth-cap", required=True, help="Maximum hierarchy depth")
 
     args = parser.parse_args(argv)
     checkout = Path(args.checkout)
@@ -141,35 +141,32 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"Missing checkout directory: {checkout}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    if args.mode == "incremental":
-        command = [PROG, "incremental", "--local", str(checkout), "--output-dir", str(output_dir)]
-        requires_full, analysis_path, _ = _parse_cli_response(_run_command(command, output_dir), str(output_dir.parent))
-        print(f"analysis_mode=incremental")
-        print(f"requires_full_analysis={str(requires_full).lower()}")
-        print(f"analysis_path={analysis_path or ''}")
-        return 0
-
-    if not args.depth_cap:
-        raise SystemExit("--depth-cap is required for mode=full")
-    shutil.rmtree(output_dir)
-    output_dir.mkdir(parents=True)
     command = [
         PROG,
-        "full",
+        args.mode,
         "--local",
         str(checkout),
         "--output-dir",
         str(output_dir),
         "--depth-cap",
         args.depth_cap,
-        "--force",
     ]
-    _run_command(command, output_dir)
-    analysis_path = output_dir / "analysis.json"
-    if not analysis_path.is_file():
-        raise AnalysisError(f"Full analysis did not produce: {analysis_path}")
-    print(f"analysis_mode=full")
-    print("requires_full_analysis=false")
+    if args.mode == "full":
+        command.append("--force")
+    stdout = _run_command(command, output_dir)
+    if args.mode == "incremental":
+        analysis_path, payload = _parse_cli_response(stdout, str(output_dir.parent))
+        mode = payload.get("mode", "incremental")
+        if mode not in ("full", "incremental"):
+            raise AnalysisError(f"Invalid contract field 'mode': {mode!r}")
+        # How much of the directory Core reused, finer than the mode: unchanged, resaved, depth...
+        reuse = payload.get("reuse") or mode
+    else:
+        analysis_path, mode, reuse = output_dir / "analysis.json", "full", "full"
+        if not analysis_path.is_file():
+            raise AnalysisError(f"Full analysis did not produce: {analysis_path}")
+    print(f"analysis_mode={mode}")
+    print(f"reuse={reuse}")
     print(f"analysis_path={analysis_path}")
     return 0
 

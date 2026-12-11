@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Every CodeBoarding step in the repository runs at one depth_cap, or the run fails.
 
-The depth is part of every stored analysis's name (resolve-cache-keys.sh), so a review starts
-from what sync saved only when both ran at the same depth. Two jobs at different depths still
-go green, while every review silently analyses its base from scratch. This reads the workflows
+Core replays a stored analysis to the depth a run asks for, so a review continues from what sync
+saved at any depth, but not for free: two jobs at different depths still go green, while every
+review re-analyses its base to its own depth and every sync back to the other. This reads the workflows
 GitHub started this run from (github.sha) and refuses to run unless every step that uses this
 action writes the same depth_cap, as a positive whole number, and it is the depth this run was given. An
 expression is refused, because it can resolve differently in each job.
