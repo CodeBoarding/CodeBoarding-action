@@ -101,6 +101,8 @@ with open(os.environ["CB_ENGINE_LOG"], "a") as log:
         "config": sorted(f for f in (".codeboardingignore", "health/health_config.json", "health/.healthignore")
                          if os.path.isfile(os.path.join(output, f))),
     }) + "\\n")
+if role in os.environ.get("CB_REFUSE", "").split(","):
+    sys.exit(2)  # refused before doing anything, as argparse refuses an unknown flag
 with open(static, "w") as handle:
     handle.write(f"static of the {role}")
 if role in os.environ.get("CB_FAIL", "").split(","):
@@ -441,6 +443,15 @@ class ReviewTests(StoreTestCase):
                 )
                 subprocess.run([str(SCRIPTS / "fetch-state.sh")], env={**env, "GITHUB_OUTPUT": str(output)}, check=True)
                 self.assertEqual(read_outputs(output), {"renew": renew, "artifact_id": "1"})
+
+    def test_a_core_that_never_ran_stores_no_partial(self) -> None:
+        # The static analysis there is the seed's, not one of this commit.
+        self.fetched_base()
+
+        values = self.review(expect=1, CB_REFUSE="base")
+
+        self.assertFalse((self.stage_dir / "base").exists())
+        self.assertNotIn("base_store_name", values)
 
     def test_scratch_files_are_not_stored(self) -> None:
         self.fetched_base()

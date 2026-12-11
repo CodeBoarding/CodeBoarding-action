@@ -147,7 +147,8 @@ list_artifacts() {
 }
 
 # Writes the label of the analysis about to grow in state $1, as kind $2 under name
-# $3, for stage-analysis.sh to put on it. Written before Core runs, so a run that
+# $3, for stage-analysis.sh to put on it, and the digest of the static analysis it
+# starts with. Written before Core runs, so a run that
 # times out still stores what it got to, and outside the state, so an analysis never
 # inherits the label of the one it grew from. kind "base" is what the webview
 # accepts as a base graph; a head also records the base graph it grew from, so the
@@ -167,4 +168,6 @@ json.dump({
     "base_digest": os.environ.get("BASE_DIGEST", "") if head else "",
     "pr_number": os.environ.get("PR_NUMBER", "") if head else "",
 }, open(sys.argv[1], "w"), indent=2)' "$STAGE_DIR/$kind-metadata.json" "$name" "$kind" "$(analysis_digest "$state/analysis.json")"
+  # The seed's static analysis, so a failed run stores one only when Core wrote it.
+  analysis_digest "$state/static_analysis.pkl" > "$STAGE_DIR/$kind-static"
 }
