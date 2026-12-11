@@ -224,6 +224,19 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         (only,) = self._branch_log()
         self.assertEqual(len(only.split()), 1, "a recreated branch starts a new history")
 
+    def test_an_old_analysis_left_on_the_synced_branch_is_pointed_out(self) -> None:
+        # The synced branch is never written from here, so its old copy can only be pointed out.
+        board = self.checkout / ".codeboarding"
+        board.mkdir()
+        (board / "analysis.json").write_text("{}\n", encoding="utf-8")
+        self._push_code("committed-baseline")
+
+        result, values = self._deliver()
+
+        self.assertEqual(values["committed"], "true")
+        self.assertIn("main still has an old analysis in .codeboarding/", result.stdout)
+        self.assertIn("keeping .codeboarding/.codeboardingignore", result.stdout)
+
     def test_an_existing_branch_that_is_not_a_baseline_branch_is_never_written(self) -> None:
         # A code branch that happens to have the analysis branch's name: building on it would
         # leave it holding nothing but .codeboarding/.
