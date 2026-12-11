@@ -3,7 +3,10 @@
 # claim, CLAIM_NAME, from its job; a sync with no analysis to continue from only
 # waits. The lowest claim, by artifact id, whose job is still going builds it; every
 # other run waits for as long as that job runs, its own timeout the bound, checking
-# its status about every POLL_SECONDS. Once the job has ended:
+# its status every POLL_SECONDS for the first FAST_POLL_SECONDS, then every
+# SLOW_POLL_SECONDS. Why slow down: GITHUB_TOKEN gets 1,000 API calls an hour per
+# repository, shared with the claimant and every other workflow, and a long base
+# build polled every 10s by a few waiters would spend them all. Once the job has ended:
 #
 #   - BASE_NAME stored, which a review does before it analyzes its head: downloaded
 #     into DEST, with fetch-state.sh's outputs;
@@ -18,7 +21,8 @@ set -euo pipefail
 # shellcheck source=scripts/action/analysis-state.sh
 source "$(dirname "$0")/analysis-state.sh"
 : "${REPOSITORY:?}" "${BASE_NAME:?}" "${CLAIM_NAME:?}" "${DEST:?}" "${GITHUB_RUN_ID:?}"
-poll="${POLL_SECONDS:-10}" tick="${PROGRESS_SECONDS:-30}" outage="${API_OUTAGE_SECONDS:-300}"
+poll="${POLL_SECONDS:-10}" fast="${FAST_POLL_SECONDS:-300}" slow="${SLOW_POLL_SECONDS:-60}"
+tick="${PROGRESS_SECONDS:-30}" outage="${API_OUTAGE_SECONDS:-300}"
 server="${GITHUB_SERVER_URL:-https://github.com}"
 
 # Downloads BASE_NAME and exits when it is stored.
@@ -90,6 +94,6 @@ while [ "$run" != "$GITHUB_RUN_ID" ]; do
     echo "Waiting for run $run ($link) to store $BASE_NAME: $(( waited / 60 ))m$(( waited % 60 ))s so far."
     next_tick=$(( SECONDS + tick ))
   fi
-  sleep "$poll"
+  if [ $(( SECONDS - start )) -lt "$fast" ]; then sleep "$poll"; else sleep "$slow"; fi
 done
 echo "::notice::No other run is building $BASE_NAME; building it here."

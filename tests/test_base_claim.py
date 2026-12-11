@@ -138,6 +138,7 @@ class BaseClaimTests(unittest.TestCase):
                 "GITHUB_RUN_ID": str(ME),
                 "CLAIM_SETTLE_SECONDS": "0",
                 "POLL_SECONDS": "0",
+                "SLOW_POLL_SECONDS": "0",
                 "PROGRESS_SECONDS": "0",
                 "API_RETRY_SECONDS": "0",
                 **extra,
@@ -173,6 +174,19 @@ class BaseClaimTests(unittest.TestCase):
         self.assertIn(f"Waiting for run 200 (https://github.com/owner/repo/actions/runs/200) to store {BASE}", self.log)
         # Before waiting, once the job ended, and to download it: never while the job ran.
         self.assertEqual(self._lookups(f"name={BASE}"), 3)
+
+    def test_a_long_wait_polls_at_the_slow_interval(self) -> None:
+        """Why: GITHUB_TOKEN gets 1,000 API calls an hour per repository; a few waiters polling every 10s through a
+        long base build would spend them all. Fast polls of 30s would outlast the harness timeout here."""
+        self._wait(
+            [_artifact(5, 200), _artifact(9, ME)],
+            runs={"200": [3, "success"]},
+            base_after=1,
+            POLL_SECONDS="30",
+            FAST_POLL_SECONDS="0",
+        )
+
+        self.assertFalse(self._builds())
 
     def test_an_analysis_stored_before_the_wait_is_taken_at_once(self) -> None:
         self._wait([_artifact(5, 200), _artifact(9, ME)], base_after=0)
