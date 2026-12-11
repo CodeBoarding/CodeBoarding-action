@@ -164,8 +164,8 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result, values = self._deliver(expect_ok=False)
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"GitHub refused the push to {BRANCH}", result.stdout)
-        self.assertIn("bypass actor", result.stdout)
+        self.assertIn(f"GitHub refused the push to {BRANCH}", result.stderr)
+        self.assertIn("bypass actor", result.stderr)
         # The sync summary repeats it, so it says why without opening the log.
         self.assertIn("a ruleset or branch protection covers it", values["failure_reason"])
         self.assertIn("COMMIT_STRATEGY.md#the-baseline-branch", values["failure_reason"])
@@ -202,7 +202,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result = self._check("main")
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("has a branch named codeboarding, so git cannot create codeboarding/baseline", result.stdout)
+        self.assertIn("has a branch named codeboarding, so git cannot create codeboarding/baseline", result.stderr)
 
     def test_the_check_before_the_install_refuses_a_code_branch_with_the_name(self) -> None:
         git(self.checkout, "push", "-q", "origin", f"main:refs/heads/{BRANCH}")
@@ -210,7 +210,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result = self._check("main")
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{BRANCH} already exists and is not a CodeBoarding analysis branch", result.stdout)
+        self.assertIn(f"{BRANCH} already exists and is not a CodeBoarding analysis branch", result.stderr)
         reason = (self.root / "check-output").read_text(encoding="utf-8")
         self.assertIn(f"failure_reason={BRANCH} already exists", reason, "for the job summary")
 
@@ -233,8 +233,8 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result, values = self._deliver(expect_ok=False)
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{BRANCH} already exists and is not a CodeBoarding baseline branch", result.stdout)
-        self.assertIn("codeboarding_analysis_location: in_place", result.stdout)
+        self.assertIn(f"{BRANCH} already exists and is not a CodeBoarding baseline branch", result.stderr)
+        self.assertIn("codeboarding_analysis_location: in_place", result.stderr)
         self.assertEqual(git(self.remote, "rev-parse", BRANCH), before)
         self.assertEqual(values.get("committed", "false"), "false")
 
@@ -431,11 +431,9 @@ class BaselineBranchReadTests(unittest.TestCase):
         self.assertEqual(self._seeds()[0], self.shas[3])
 
     def test_sync_continues_from_the_branchs_newest_entry(self) -> None:
-        values = self._analyze(ANALYSIS_KIND="sync")
+        self._analyze(ANALYSIS_KIND="sync")
 
         self.assertEqual(self._seeds(), [self.shas[3]])
-        # Named before delivery, so the analysis is stored even when delivery fails.
-        self.assertEqual(values["analyzed_sha"], git(self.checkout, "rev-parse", "HEAD"))
 
     def test_sync_replaces_the_committed_state_with_the_branch_tip(self) -> None:
         # Switching from in_place: the checkout still holds the old committed baseline.

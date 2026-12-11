@@ -183,6 +183,7 @@ class AnalyzeRepositoryTests(unittest.TestCase):
                     {
                         "analysis_path": str(analysis_path.relative_to(out_dir.parent)),
                         "requiresFullAnalysis": False,
+                        "mode": "full",
                         "reuse": "regrouped",
                     }
                 )
@@ -191,8 +192,34 @@ class AnalyzeRepositoryTests(unittest.TestCase):
             with patch("sys.stdout", stdout), patch.object(ar, "_run_command", side_effect=fake_run):
                 ar.main(["incremental", "--checkout", str(checkout), "--output-dir", str(out_dir), "--depth-cap", "3"])
             lines = dict(line.split("=", 1) for line in stdout.getvalue().splitlines() if "=" in line)
-            self.assertEqual(lines, {"analysis_mode": "regrouped", "analysis_path": str(analysis_path)})
+            # analysis_mode stays the public full/incremental; reuse is the detail the action branches on.
+            self.assertEqual(
+                lines, {"analysis_mode": "full", "reuse": "regrouped", "analysis_path": str(analysis_path)}
+            )
             self.assertTrue(seed.exists(), "an incremental run continues from what the directory holds")
+
+    def test_an_unknown_mode_breaks_the_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            (Path(tmp) / "repo").mkdir()
+            out_dir.mkdir()
+            (out_dir / "analysis.json").write_text("ok", encoding="utf-8")
+            response = json.dumps(
+                {"analysis_path": "out/analysis.json", "requiresFullAnalysis": False, "mode": "depth"}
+            )
+            with patch("sys.stdout", io.StringIO()), patch.object(ar, "_run_command", return_value=response):
+                with self.assertRaisesRegex(ar.AnalysisError, "'mode'"):
+                    ar.main(
+                        [
+                            "incremental",
+                            "--checkout",
+                            str(Path(tmp) / "repo"),
+                            "--output-dir",
+                            str(out_dir),
+                            "--depth-cap",
+                            "2",
+                        ]
+                    )
 
     def test_every_mode_needs_a_depth(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -237,7 +264,7 @@ class AnalyzeRepositoryTests(unittest.TestCase):
                 )
 
             self.assertIn(f"analysis_path={out_dir / 'analysis.json'}", stdout.getvalue())
-            self.assertIn("analysis_mode=full", stdout.getvalue())
+            self.assertIn("analysis_mode=full\nreuse=full\n", stdout.getvalue())
             self.assertTrue(config.exists(), "--force is Core's to honour; the configuration stays")
 
     def test_old_depth_input_is_rejected(self) -> None:

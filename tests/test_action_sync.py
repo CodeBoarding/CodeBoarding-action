@@ -427,7 +427,7 @@ class SyncDeliveryTests(unittest.TestCase):
         reason = values["failure_reason"]
         self.assertIn("Remove `codeboarding_analysis_location: in_place`", reason)
         self.assertIn("#keep-the-baseline-current", reason)
-        self.assertIn(f"::error::{reason}", result.stdout)
+        self.assertIn(f"::error::{reason}", result.stderr)
 
     def test_a_protected_branch_other_than_the_default_names_the_bypass(self) -> None:
         # codeboarding/baseline holds only the default branch's analysis, so moving there fails too.

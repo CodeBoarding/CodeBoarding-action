@@ -154,12 +154,6 @@ inputs:
       from the nearest stored analysis.
     required: false
     default: 'false'
-  base_wait_minutes:
-    description: >-
-      When another run is already building, from scratch, the analysis this one needs, the minutes
-      to wait for it before building it here. 0 never waits. Waiting needs actions: read.
-    required: false
-    default: '30'
   review_guide_url:
     description: >-
       Experimental. Service base URL for POST /v1/review-guide, POST /v1/architecture and
@@ -259,7 +253,7 @@ outputs:
     description: 'Merge base used as the review comparison baseline.'
     value: ${{ steps.guard.outputs.merge_base_sha }}
   analysis_mode:
-    description: "How sync reused the analysis it started from, as Core reports it: unchanged, resaved, incremental, depth, regrouped or full."
+    description: 'Whether sync used incremental or full analysis.'
     value: ${{ steps.sync_analyze.outputs.analysis_mode }}
   files_written:
     description: 'Number of persisted analysis artifacts produced by sync.'
@@ -533,7 +527,8 @@ runs:
         JOB_ID: ${{ job.check_run_id }}
       run: "$GITHUB_ACTION_PATH/scripts/action/resolve-cache-keys.sh"
 
-    # Best effort: without it the review base continues from the nearest analysis.
+    # Without it the review base continues from the nearest analysis, whose own lookups
+    # fail the run if the API error that failed this step persists.
     - name: Fetch the stored analysis of the merge base
       id: fetch_base
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.state.outputs.base_name != '' && inputs.fresh_analysis != 'true' && github.server_url == 'https://github.com'
@@ -578,7 +573,6 @@ runs:
         SYNCED_BRANCH: ${{ steps.guard.outputs.synced_branch }}
         BASE_NAME: ${{ steps.state.outputs.base_name }}
         CLAIM_NAME: ${{ steps.state.outputs.claim_name }}
-        BASE_WAIT_MINUTES: ${{ inputs.base_wait_minutes }}
         FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}
         GIT_TOKEN: ${{ inputs.github_token }}
         REPOSITORY: ${{ github.repository }}
@@ -604,7 +598,6 @@ runs:
         BASELINE_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
         BASE_NAME: ${{ steps.state.outputs.base_name }}
         CLAIM_NAME: ${{ steps.state.outputs.claim_name }}
-        BASE_WAIT_MINUTES: ${{ inputs.base_wait_minutes }}
         FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}
         # For the progress comment while a base is built from scratch.
         PROGRESS_HEADER: ${{ steps.guard.outputs.comment_id }}
@@ -655,8 +648,9 @@ runs:
         name: ${{ steps.stage_base.outputs.store_name }}
         path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/base
         retention-days: ${{ endsWith(steps.stage_base.outputs.store_name, '-partial') && 3 || 30 }}
-        # A re-run attempt stores under the same name.
-        overwrite: true
+        # A re-run attempt stores nothing under a name attempt 1 stored: other reviews may
+        # already name that base by id. Its own review then carries the base inline.
+        overwrite: false
         if-no-files-found: ignore
 
     - name: Deliver baseline

@@ -73,8 +73,7 @@ class ActionInputTests(unittest.TestCase):
             self.assertIn("DEPTH_CAP: ${{ inputs.depth_cap }}", block)
             self.assertIn("FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}", block)
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
-        for name in ("fresh_analysis", "base_wait_minutes"):
-            self.assertIn(f"| `{name}` |", readme)
+        self.assertIn("| `fresh_analysis` |", readme)
 
     def test_every_store_upload_skips_forks(self) -> None:
         """A stored analysis is read by later runs' pickle loader, and stored service answers end up in their
@@ -90,8 +89,10 @@ class ActionInputTests(unittest.TestCase):
         self.assertEqual(len(uploads), 5, [step.splitlines()[0] for step in uploads])
         for step in uploads:
             self.assertIn("steps.guard.outputs.is_fork != 'true'", step, step.splitlines()[0])
-            # A re-run attempt stores under the same names, which a plain upload refuses.
-            self.assertIn("overwrite: true", step, step.splitlines()[0])
+            # A re-run attempt stores under the same names, which a plain upload refuses, except
+            # the analysis: other reviews may name attempt 1's by id, so attempt 2's is refused.
+            overwrite = "overwrite: false" if step.startswith("Store the analysis") else "overwrite: true"
+            self.assertIn(overwrite, step, step.splitlines()[0])
 
     def test_the_analysis_is_staged_and_stored_whatever_happened_before(self) -> None:
         """A timed-out or cancelled analysis still stores the static analysis Core wrote."""

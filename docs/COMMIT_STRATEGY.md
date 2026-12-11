@@ -59,9 +59,10 @@ artifact still points at it. A review's base is stored before the head is
 analyzed: building a base from scratch can take most of a job's time limit, and a
 run that then fails on the head still keeps it. Staging runs in a step of its own
 that runs whatever happened before it, so a timeout or a cancel still stores the
-static analysis Core wrote. A rerun attempt overwrites what the first stored under
-the same name. When no artifact holds the base,
-because the upload failed or because a fork review stores nothing, or when Core
+static analysis Core wrote. A rerun attempt stores no analysis under a name the
+first attempt stored: other reviews may already name that one by id. When no
+artifact holds the base, because the upload failed, as it does on a rerun, or
+because a fork review stores nothing, or when Core
 changed the stored one and storing the new one failed, the review
 artifact carries the graph inline and leaves `base_artifact` empty: a reader
 should prefer an inline `base_analysis.json` and fall back to the named artifact.
@@ -85,7 +86,7 @@ never fires.
 | `base_sha` | string | the base branch tip when the event fired — *not* what was compared against |
 | `kind` | string | always `review`, so a reader can tell this artifact from a stored analysis |
 | `analysed_files_changed` | string | analysed files whose content hash differs between base and head; `unknown` when the analyses cannot say |
-| `pr_number`, `mode`, `seed_source` | string | provenance; nothing rendering a diagram needs them. `mode` is how Core reused what the head grew from (`unchanged`, `resaved`, `incremental`, `depth`, `regrouped` or `full`) |
+| `pr_number`, `mode`, `seed_source` | string | provenance; nothing rendering a diagram needs them. `mode` is the head's engine mode, `incremental` or `full` |
 
 **A sync run** stores its analysis under the commit it analyzed whether or not
 delivering it succeeds, so a push the remote refuses does not throw it away.
@@ -129,8 +130,10 @@ nothing stored.
    entries, which win ties, and the stored analyses in the newest two listing
    pages, each checked to be on the base branch with the compare API, so a pull
    request's head is never taken for it;
-4. the analysis another review is building under a claim, once it is stored,
-   waiting up to `base_wait_minutes`;
+4. the analysis another review is building under a claim, taken once that
+   review's job ends, for as long as the job runs; when the job failed without
+   storing it, this run fails too, and only a cancelled or timed-out one leaves
+   it to the next claimant;
 5. a failed run's `-partial` static analysis, or nothing: built from scratch.
 
 Only trees are compared: the commits are fetched without file contents into a

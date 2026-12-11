@@ -9,13 +9,6 @@
 CATCHUP_BOUND="${CATCHUP_BOUND:-100}"
 BASELINE_BRANCH_DEPTH="${BASELINE_BRANCH_DEPTH:-100}"
 
-# Fails the run with a reason the review comment and the sync summary repeat.
-baseline_fail() {
-  echo "::error::$1"
-  echo "failure_reason=$1" >> "$GITHUB_OUTPUT"
-  exit 1
-}
-
 # True when git push output $1 is GitHub refusing a branch rule: GH006 is classic
 # branch protection, GH013 a ruleset.
 refused_by_rule() { grep -qiE 'protected branch|GH006|GH013|rule violation' <<< "$1"; }
@@ -24,18 +17,17 @@ refused_by_rule() { grep -qiE 'protected branch|GH006|GH013|rule violation' <<< 
 # 2 when it does not. Any other failure is retried once, so one network blip does
 # not fail the run.
 baseline_branch_exists() {
-  local repository="$1" branch="${2:-$BASELINE_BRANCH}" auth status
-  auth="$(printf 'x-access-token:%s' "${GIT_TOKEN:-}" | base64 -w0)"
+  local repository="$1" branch="${2:-$BASELINE_BRANCH}" status
   for attempt in 1 2; do
     status=0
-    git -c "http.extraheader=AUTHORIZATION: basic $auth" ls-remote --exit-code \
+    git -c "$(git_auth)" ls-remote --exit-code \
       "${GITHUB_SERVER_URL%/}/${repository}.git" "refs/heads/$branch" >/dev/null || status=$?
     case "$status" in
       0 | 2) return "$status" ;;
     esac
     [ "$attempt" = 2 ] || sleep "${BASELINE_RETRY_DELAY:-2}"
   done
-  baseline_fail "Could not read $branch from $repository. Check that github_token can read the repository."
+  fail "Could not read $branch from $repository. Check that github_token can read the repository."
 }
 
 # ---- Reading ----
@@ -46,7 +38,7 @@ baseline_branch_exists() {
 # needs messages, and a hundred pickles would cost more than it saves.
 BASELINE_INDEX="${RUNNER_TEMP:-}/codeboarding-baseline-entries"
 baseline_index() {
-  local repository="$1" scratch="$RUNNER_TEMP/codeboarding-baseline-index.git" auth status=0
+  local repository="$1" scratch="$RUNNER_TEMP/codeboarding-baseline-index.git" status=0
   [ ! -f "$BASELINE_INDEX" ] || return 0
   : > "$BASELINE_INDEX"
   [ -n "${BASELINE_BRANCH:-}" ] || return 0
@@ -59,10 +51,9 @@ baseline_index() {
   fi
   rm -rf "$scratch"
   git init -q --bare "$scratch"
-  auth="$(printf 'x-access-token:%s' "${GIT_TOKEN:-}" | base64 -w0)"
-  git -C "$scratch" -c "http.extraheader=AUTHORIZATION: basic $auth" fetch -q --filter=blob:none \
+  git -C "$scratch" -c "$(git_auth)" fetch -q --filter=blob:none \
     --depth="$BASELINE_BRANCH_DEPTH" "${GITHUB_SERVER_URL%/}/${repository}.git" "refs/heads/$BASELINE_BRANCH" ||
-    baseline_fail "Could not fetch $BASELINE_BRANCH from $repository."
+    fail "Could not fetch $BASELINE_BRANCH from $repository."
   git -C "$scratch" log --format='%H %(trailers:key=CodeBoarding-Source,valueonly,separator=%x20) %(trailers:key=CodeBoarding-Branch,valueonly,separator=%x20)' FETCH_HEAD |
     awk 'NF == 3' > "$BASELINE_INDEX"
   # A code branch, as when a review into another branch names the one that holds the analysis.
@@ -79,11 +70,11 @@ from_codeboarding_baseline() {
   read -r entry analysed < <(awk -v column="$4" -v value="$5" '$column == value {print $1, $2; exit}' "$BASELINE_INDEX") || true
   [ -n "$entry" ] || return 1
   fetch_commit "$repository" "$entry" ||
-    baseline_fail "Could not fetch the analysis ${entry:0:7} from $BASELINE_BRANCH."
+    fail "Could not fetch the analysis ${entry:0:7} from $BASELINE_BRANCH."
   rm -rf "$scratch"
   mkdir -p "$scratch"
   git -C "$CHECKOUT_DIR" archive "$entry" .codeboarding | tar -x -C "$scratch" ||
-    baseline_fail "Could not extract the analysis ${entry:0:7} from $BASELINE_BRANCH."
+    fail "Could not extract the analysis ${entry:0:7} from $BASELINE_BRANCH."
   # source.json is provenance, not engine state.
   rm -f "$scratch/.codeboarding/source.json"
   replace_state "$scratch/.codeboarding" "$state" "$config_from"
@@ -133,7 +124,7 @@ CodeBoarding-Branch: $SYNCED_BRANCH")
       tip_source="$(git log -1 --format='%(trailers:key=CodeBoarding-Source,valueonly)' "$tip" | tr -d '[:space:]')"
       # Building on any other branch would leave it holding nothing but .codeboarding/.
       if [ -z "$tip_source" ] || [ "$(git ls-tree --name-only "$tip")" != .codeboarding ]; then
-        baseline_fail "$branch already exists and is not a CodeBoarding baseline branch, so sync will not write to it. Rename that branch, or set codeboarding_analysis_location: in_place."
+        fail "$branch already exists and is not a CodeBoarding baseline branch, so sync will not write to it. Rename that branch, or set codeboarding_analysis_location: in_place."
       fi
       parent=(-p "$tip")
       if [ "$tip_source" = "$BASE_SHA" ] &&
@@ -161,11 +152,11 @@ CodeBoarding-Branch: $SYNCED_BRANCH")
     fi
     echo "$push_output" >&2
     if refused_by_rule "$push_output"; then
-      baseline_fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Add GitHub Actions (or the CodeBoarding app, if github_token is its token) as a bypass actor: https://github.com/CodeBoarding/CodeBoarding-action/blob/main/docs/COMMIT_STRATEGY.md#the-baseline-branch"
+      fail "GitHub refused the push to $branch: a ruleset or branch protection covers it. Add GitHub Actions (or the CodeBoarding app, if github_token is its token) as a bypass actor: https://github.com/CodeBoarding/CodeBoarding-action/blob/main/docs/COMMIT_STRATEGY.md#the-baseline-branch"
     fi
     now="$(git ls-remote "$REMOTE" "refs/heads/$branch" | awk '{print $1; exit}')"
     if [ "$now" = "$tip" ]; then
-      baseline_fail "GitHub refused the push to $branch. Check that github_token may push to it and that no branch rule covers it."
+      fail "GitHub refused the push to $branch. Check that github_token may push to it and that no branch rule covers it."
     fi
   done
   emit_result "$files" false

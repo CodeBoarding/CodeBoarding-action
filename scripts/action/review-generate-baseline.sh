@@ -6,7 +6,8 @@
 #   2. the analysis branch's entry for the merge base, or, in place, the analysis
 #      committed there
 #   3. the stored analysis of the base branch fewest files away from it
-#   4. the analysis another review is building under the claim, once it is stored
+#   4. the analysis another review is building under the claim, once its job ends;
+#      when that job failed, this run fails too
 #   5. a failed run's static analysis of it, or nothing: built from scratch
 #
 # Whichever it is, Core brings it up to date. fresh_analysis reads none of them.
@@ -40,7 +41,7 @@ elif ! from_codeboarding_baseline "$REVIEW_BASE_REPO" "$state" "$checkout" 2 "$R
   ! from_nearest "$REVIEW_BASE_REPO" "$REVIEW_BASE_SHA" "${BASE_REF:-}" "$state" "$checkout"; then
   # Its outputs are this step's: a base another review stored is the one the
   # review artifact names.
-  if [ -n "${CLAIM_NAME:-}" ] && DEST="$BASE_DIR" "$HERE/wait-for-base.sh" >&2 && [ -f "$BASE_DIR/analysis.json" ]; then
+  if [ -n "${CLAIM_NAME:-}" ] && from_claimant "$BASE_DIR"; then
     replace_state "$BASE_DIR" "$state" "$checkout"
     exact=true
   else
@@ -57,7 +58,7 @@ result="$("$ACTION_PATH/scripts/action/analyze.sh" base "$checkout" "$state")"
 [ "$scratch" != true ] || progress head
 # The stored base is current when Core left it as it was, unless it is about to
 # expire: a review artifact references it by id for its whole retention.
-if [ "$exact" = true ] && grep -qx analysis_mode=unchanged <<< "$result" && [ "${RENEW_BASE:-false}" != true ]; then
+if [ "$exact" = true ] && grep -qx reuse=unchanged <<< "$result" && [ "${RENEW_BASE:-false}" != true ]; then
   echo current=true >> "$GITHUB_OUTPUT"
 fi
 printf 'base_analysis_path=%s\n' "$state/analysis.json" >> "$GITHUB_OUTPUT"

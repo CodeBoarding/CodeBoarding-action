@@ -111,7 +111,8 @@ reuse = "full" if seed is None else os.environ.get("CB_REUSE", "incremental")
 if reuse != "unchanged":
     with open(analysis, "w") as handle:
         json.dump({"id": f"{role} analysis", "metadata": {"depth_cap": int(argv[argv.index("--depth-cap") + 1])}}, handle)
-print(json.dumps({"requiresFullAnalysis": False, "analysis_path": analysis, "reuse": reuse}))
+mode = "full" if reuse in ("full", "regrouped") else "incremental"
+print(json.dumps({"requiresFullAnalysis": False, "analysis_path": analysis, "mode": mode, "reuse": reuse}))
 '''
 
 GH_STUB = '''#!/usr/bin/env python3
@@ -122,10 +123,14 @@ from urllib.parse import parse_qs, urlparse
 argv = sys.argv[1:]
 config = json.load(open(os.environ["CB_GH_CONFIG"]))
 with open(os.environ["CB_GH_LOG"], "a") as log:
-    log.write(" ".join(argv) + "\\n")
+    log.write(f"token={os.environ.get('GH_TOKEN', '')} " + " ".join(argv) + "\\n")
 path = next(a for a in argv if a.startswith("repos/"))
 url = urlparse(path)
 query = parse_qs(url.query)
+if any(part in path for part in config.get("fail", [])):
+    sys.exit("gh: Server Error (HTTP 502)")
+if any(part in path for part in config.get("deny", [])):
+    sys.exit("gh: Resource not accessible by integration (HTTP 403)")
 if url.path.endswith("/zip"):
     sys.stdout.buffer.write(open(config["zips"][url.path.split("/")[-2]], "rb").read())
     sys.exit(0)
@@ -245,7 +250,8 @@ class StoreTestCase(unittest.TestCase):
             "GIT_TOKEN": "token",
             "STAGE_DIR": str(self.stage_dir),
             "BASE_DIR": str(self.base_dir),
-            "BASE_WAIT_MINUTES": "0",
+            "CLAIM_SETTLE_SECONDS": "0",
+            "API_RETRY_SECONDS": "0",
             **extra,
         }
 
@@ -413,13 +419,42 @@ class ReviewTests(StoreTestCase):
 
     def test_a_failed_run_stores_only_its_static_analysis(self) -> None:
         self.fetched_base()
+        # The seed's caches, for another commit, and what a killed write leaves.
+        (self.base_dir / "incremental_cache.json").write_text("{}", encoding="utf-8")
+        (self.base_dir / "static_analysis.pkl.tmp").write_text("half a pickle", encoding="utf-8")
 
         values = self.review(expect=1, CB_FAIL="base")
 
         self.assertEqual(values["base_store_name"], f"{self.names_['base_name']}-partial")
         partial = self.stage_dir / "base"
-        self.assertFalse((partial / "analysis.json").exists(), "the analysis there is its seed's, not this commit's")
         self.assertEqual((partial / "static_analysis.pkl").read_text(encoding="utf-8"), "static of the base")
+        self.assertEqual(
+            sorted(path.name for path in partial.rglob("*") if path.is_file()),
+            ["metadata.json", "static_analysis.pkl"],
+        )
+
+    def test_an_api_error_fails_the_run_instead_of_building_from_scratch(self) -> None:
+        self.gh["fail"] = ["/actions/artifacts?"]
+
+        values = self.review(expect=1)
+
+        self.assertEqual(self.calls(), [], "no paid analysis")
+        self.assertIn("Could not list the stored analyses in owner/repo", values["failure_reason"])
+
+    def test_a_token_that_may_not_list_artifacts_analyzes_from_scratch_with_a_warning(self) -> None:
+        self.gh["deny"] = ["/actions/artifacts?"]
+
+        self.review()
+
+        self.assertIn("Add 'actions: read'", self.log)
+        self.assertEqual(self.calls()[0]["seed"], None)
+
+    def test_github_token_wins_over_a_token_the_workflow_exports(self) -> None:
+        self.review(GH_TOKEN="exported")
+
+        calls = self.gh_log.read_text(encoding="utf-8")
+        self.assertIn("token=token api", calls)
+        self.assertNotIn("token=exported", calls)
 
     def test_a_failed_head_stores_nothing(self) -> None:
         # No run builds a head from scratch, so its static analysis alone is never read.
@@ -660,7 +695,7 @@ class SyncTests(StoreTestCase):
         values = self.sync(CB_REUSE="unchanged")
 
         self.assertEqual(self.calls()[0]["seed"], "stored")
-        self.assertEqual(values["analysis_mode"], "unchanged")
+        self.assertEqual((values["analysis_mode"], values["reuse"]), ("incremental", "unchanged"))
         self.assertNotIn("base_store_name", values)
 
     def test_the_stored_analysis_of_the_commit_off_the_latest_lineage_is_passed_over(self) -> None:
