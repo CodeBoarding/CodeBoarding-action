@@ -156,6 +156,7 @@ inputs:
       request as sent as closed/bundle.json.xz. Merge risk is also summed up in a hidden line of
       the review comment. Set to an empty string to disable all three.
       Sync's opt-in problem_history calls POST /v1/briefing on the same URL.
+      For staging reviews only, 'staging' selects the pre-production closed-functions service.
     required: false
     default: 'https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/'
   closed_features_source:
@@ -789,7 +790,7 @@ runs:
       continue-on-error: true
       shell: bash
       env:
-        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
+        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url == 'staging' && 'https://grui7mcfjbptmq5e5ymwsxji4e0bplap.lambda-url.us-east-1.on.aws/' || inputs.review_guide_url }}
         CLOSED_FEATURES_SOURCE: ${{ inputs.closed_features_source }}
         REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
