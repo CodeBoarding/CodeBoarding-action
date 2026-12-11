@@ -25,6 +25,9 @@ _SPEC = importlib.util.spec_from_file_location("remote_features", _SCRIPT)
 remote_features = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = remote_features
 _SPEC.loader.exec_module(remote_features)
+# Run alone, as tests.test_remote_features, the tests directory is not on the path.
+sys.path.insert(0, str(_SCRIPT.parent.parent / "tests"))
+from test_action_state import GH_STUB  # noqa: E402  the artifact store fetch-state.sh reads
 
 INPUTS = {"head.json", "base.json", "metadata.json", "pr.json", "pr-files.json", "files.json"}
 GUIDE = {"version": 1, "changes": [{"id": "u1"}]}
@@ -875,23 +878,38 @@ def _written(path, text):
         path.write_text(before)
 
 
-# Serves the artifact listing and the zip that scripts/action/fetch-state.sh asks gh for.
-GH_STUB = """#!/usr/bin/env python3
-import json, os, sys
-config = json.load(open(os.environ["CB_GH_CONFIG"]))
-path = next(a for a in sys.argv[1:] if a.startswith("repos/"))
-if path.endswith("/zip"):
-    sys.stdout.buffer.write(open(config["zip"], "rb").read())
-else:
-    print(json.dumps({"artifacts": config["artifacts"] if "page=1" in path else []}))
-"""
+# Architecture's envelope as the service writes it when it read everything and every check ran.
+SERVED_ENVELOPE = {
+    **{name: value for name, value in ENVELOPE.items() if name != "reason"},
+    "status": "ok",
+    "coverage": {
+        "languages": ["Python"],
+        "files": {"seen": 2, "total": 2},
+        "unread": [],
+        "partlyRead": 0,
+        "skippedFiles": 0,
+        "source": True,
+    },
+}
 
 
 def _complete(path, body):
-    """Every feature answering in full, which is all a later run may reuse."""
+    """Every feature answering in full."""
     if path == "/v1/merge-risk":
         return 200, RISK_ANSWER
-    return 200, {"guide": GUIDE, "status": "ok", "envelope": {**ENVELOPE, "status": "ok"}}
+    return 200, {"guide": GUIDE, "status": "ok", "envelope": SERVED_ENVELOPE}
+
+
+def _served(architecture: dict, merge_risk: dict):
+    """The service answering with these changes to architecture's envelope and merge risk's answer, and the
+    guide in full."""
+
+    def respond(path, body):
+        if path == "/v1/merge-risk":
+            return 200, {**RISK_ANSWER, **merge_risk}
+        return 200, {"guide": GUIDE, "status": "ok", "envelope": {**SERVED_ENVELOPE, **architecture}}
+
+    return respond
 
 
 class ReuseTests(_ServiceCase):
@@ -984,7 +1002,8 @@ class ReuseTests(_ServiceCase):
             ),
             "files.json, source.json": _written(checkout, "edited head content"),
             "pr.json": mock.patch.object(remote_features, "_github_json", side_effect=edited),
-            "source.json": mock.patch.dict(self.env, CLOSED_FEATURES_SOURCE="false"),
+            # Merge risk sends neither the description nor the patches then.
+            "merge-risk, source.json": mock.patch.dict(self.env, CLOSED_FEATURES_SOURCE="false"),
             "merge-risk": mock.patch.object(
                 remote_features, "merge_risk_pull", return_value=("Add a route", "Edited.", RISK_FILES)
             ),
@@ -1000,6 +1019,38 @@ class ReuseTests(_ServiceCase):
                 self.assert_asked(parts)
                 self.next_run()
 
+    def test_what_merge_risk_does_not_send_does_not_ask_again(self):
+        with mock.patch.dict(self.env, CLOSED_FEATURES_SOURCE="false"):
+            self.assert_asked("merge-risk, source.json")
+            self.answers = self.written()
+            self.next_run()
+            # With source off neither the description nor the patches go.
+            unsent = [{**RISK_FILES[0], "patch": "@@ -0,0 +1 @@\n+y"}]
+            with mock.patch.object(remote_features, "merge_risk_pull", return_value=("Add a route", "Edited.", unsent)):
+                sent, log = self.run_review()
+            self.assertEqual(sent, [], log)
+
+    def test_merge_risk_goes_before_the_analysis_when_its_request_changed(self):
+        asked, waited, bodies = threading.Event(), [], remote_features.feature_bodies
+
+        def respond(path, body):
+            if path == "/v1/merge-risk":
+                asked.set()
+            return _complete(path, body)
+
+        def after_merge_risk(ctx, env):
+            waited.append(asked.wait(10))
+            return bodies(ctx, env)
+
+        self.respond = respond
+        with (
+            mock.patch.object(remote_features, "feature_bodies", side_effect=after_merge_risk),
+            mock.patch.object(remote_features, "merge_risk_pull", return_value=("Add a route", "Edited.", RISK_FILES)),
+        ):
+            sent, log = self.run_review()
+        self.assertEqual(waited, [True])
+        self.assertEqual(len(sent), 3, log)
+
     def test_missing_or_unreadable_answers_ask_again(self):
         previous = Path(self.env["PREVIOUS_RESULTS_DIR"])
         breaks = {
@@ -1013,10 +1064,16 @@ class ReuseTests(_ServiceCase):
                 json.dumps({**ENVELOPE, "status": "failed"})
             ),
             "partial architecture": lambda: (previous / "closed" / "architecture.json").write_text(
-                json.dumps(ENVELOPE)
+                json.dumps({**SERVED_ENVELOPE, "status": "partial", "undecided": "timeout"})
             ),
             "partial merge risk": lambda: (previous / "closed" / "merge_risk.json").write_text(
-                json.dumps({**json.loads((previous / "closed" / "merge_risk.json").read_text()), "status": "partial"})
+                json.dumps(
+                    {
+                        **json.loads((previous / "closed" / "merge_risk.json").read_text()),
+                        "status": "partial",
+                        "unchecked": "quota",
+                    }
+                )
             ),
         }
         for name, damage in breaks.items():
@@ -1025,11 +1082,23 @@ class ReuseTests(_ServiceCase):
                 self.assert_asked()
                 self.next_run()
 
+    def test_answers_that_cannot_all_be_read_leave_nothing_behind(self):
+        unreadable = Path(self.env["PREVIOUS_RESULTS_DIR"]) / "closed" / "bundle.json.xz"
+        unreadable.chmod(0)
+        self.addCleanup(unreadable.chmod, 0o644)
+        self.respond = lambda path, body: (500, {})
+        sent, log = self.run_review()
+        self.assertEqual(len(sent), 3, log)
+        artifact = Path(self.env["ARTIFACT_DIR"])
+        # Nothing of the last run's answers stands beside answers that failed.
+        self.assertFalse((artifact / "review_guide.json").exists())
+        self.assertFalse((artifact / "closed" / "merge_risk.json").exists())
+
     def test_answers_that_are_not_all_complete_are_not_kept(self):
         partial = {
             "/v1/merge-risk": {**RISK_ANSWER, "status": "partial", "unchecked": "timeout", "checklist": None},
             "/v1/review-guide": {"guide": GUIDE, "status": "partial"},
-            "/v1/architecture": {"envelope": ENVELOPE},
+            "/v1/architecture": {"envelope": {**SERVED_ENVELOPE, "status": "partial", "unreviewed": "model_error"}},
         }
         cases = [(path, (500, {})) for path in partial] + [(path, (200, answer)) for path, answer in partial.items()]
         for failing, answer in cases:
@@ -1043,36 +1112,79 @@ class ReuseTests(_ServiceCase):
                 self.assert_asked()
                 self.next_run()
 
-    def test_answers_this_runs_settings_cannot_better_are_kept_and_reused(self):
-        settled = {"status": "partial", "checklist": None, "facts": {**RISK_ANSWER["facts"], "patches": "none"}}
-        no_model = {"LLM": "litellm", "LITELLM_API_KEY": "secret"}
-        cases = [
-            # Source off: merge risk reads no patches, so its checklist cannot run.
-            ({"CLOSED_FEATURES_SOURCE": "false"}, {**settled, "unchecked": "no_patches"}, True, 3),
-            # A provider the service cannot call: no guide and no checklist, however often it is asked.
-            (no_model, {**settled, "unchecked": "no_model"}, True, 2),
-            # The same provider, but a checklist that timed out: asking again may finish it.
-            (no_model, {**settled, "unchecked": "timeout"}, False, 2),
-            # The hosted model out of reach this once: asking again may reach it.
-            ({}, {**settled, "unchecked": "no_model"}, False, 3),
-        ]
-        for settings, risk, kept, requests in cases:
-            with self.subTest(settings=settings, unchecked=risk["unchecked"]), mock.patch.dict(self.env, settings):
-                self.respond = lambda path, body: (
-                    (200, {**RISK_ANSWER, **risk}) if path.endswith("merge-risk") else (_complete(path, body))
-                )
-                shutil.rmtree(self.env["PREVIOUS_RESULTS_DIR"], ignore_errors=True)  # nothing kept yet
+    def test_partial_answers_kept_only_when_the_request_decided_them(self):
+        """Each case is what the service answers for these settings (licensing-aws handler.py and its
+        warnings engine): a step that falls back names why, and only a reason of the request is kept."""
+        own = {"LLM": "openai", "OPENAI_API_KEY": "sk-test"}
+        unreachable = {"LLM": "litellm", "LITELLM_API_KEY": "secret"}
+        source_off = {"CLOSED_FEATURES_SOURCE": "false"}
+        partial = {"status": "partial"}
+        # Merge risk with no line to read, or no model to read it: facts only.
+        unchecked = {**partial, "checklist": None, "reasons": [RISK_ANSWER["reasons"][1]], "sensitive": []}
+        no_source = {
+            **partial,
+            "coverage": {**SERVED_ENVELOPE["coverage"], "source": False},
+            "reason": "Whole-repository checks did not run: source is off for this workflow.",
+        }
+        own_risk = {**partial, "unhinted": "own_model", "checklist": {**RISK_CHECKLIST, "model": None}}
+        cases = {
+            # The run's own model decides, and the specialists are skipped for it every time.
+            "own provider": (own, {**partial, "unhinted": "own_model"}, own_risk, True),
+            "own provider, review timed out": (
+                own,
+                {**partial, "unhinted": "own_model", "unreviewed": "timeout"},
+                own_risk,
+                False,
+            ),
+            # No patches go, so merge risk has no line to read; whole-repository checks have no source.
+            "source off": (source_off, no_source, {**unchecked, "unchecked": "no_patches"}, True),
+            "source off, own provider": (
+                {**source_off, **own},
+                {**no_source, "unhinted": "own_model"},
+                {**unchecked, "unchecked": "no_patches"},
+                True,
+            ),
+            # No model the service can call: no guide, and nothing judges the diff.
+            "unreachable provider": (
+                unreachable,
+                {**partial, "unchecked": "no_model"},
+                {**unchecked, "unchecked": "no_model"},
+                True,
+            ),
+            # More than the warnings read in one run, which another run reads no more of.
+            "large pull request": (
+                {},
+                {
+                    **partial,
+                    "coverage": {**SERVED_ENVELOPE["coverage"], "files": {"seen": 1, "total": 2}, "unread": ["b.py"]},
+                    "reason": "This pull request is larger than the warnings read in one run.",
+                },
+                {},
+                True,
+            ),
+            # The hosted model out of reach, out of quota or failing this once: asking again may reach it.
+            "hosted no_model": (
+                {},
+                {**partial, "unchecked": "no_model"},
+                {**unchecked, "unchecked": "no_model"},
+                False,
+            ),
+            "hosted quota": ({}, {}, {**unchecked, "unchecked": "quota"}, False),
+            "specialists' key unread": ({}, {**partial, "unhinted": "model_error"}, {}, False),
+        }
+        for name, (settings, architecture, risk, kept) in cases.items():
+            requests = 2 if settings is unreachable else 3
+            with self.subTest(name), mock.patch.dict(self.env, settings):
+                self.respond = _served(architecture, risk)
+                self.next_run()  # nothing of the case before, and nothing kept yet
+                shutil.rmtree(self.env["PREVIOUS_RESULTS_DIR"], ignore_errors=True)
                 self.assertEqual(len(self.run_review()[0]), requests)
                 self.assertEqual(Path(self.env["SAVE_RESULTS_DIR"]).exists(), kept)
                 self.next_run()
                 sent, log = self.run_review()
                 self.assertEqual(len(sent), 0 if kept else requests, log)
                 guide = Path(self.env["ARTIFACT_DIR"]) / "review_guide.json"
-                self.assertEqual(guide.exists(), "LLM" not in settings)
-                self.next_run()
-            self.respond = _complete
-            self.assert_asked()
-            self.next_run()
+                self.assertEqual(guide.exists(), settings is not unreachable)
 
     def test_answers_from_a_run_on_a_fork_are_never_read(self):
         bundle = self.tmp / "service.zip"
@@ -1095,13 +1207,14 @@ class ReuseTests(_ServiceCase):
                     "expires_at": "2026-12-06T00:00:00Z",
                     "workflow_run": {"id": 1, "repository_id": 1, "head_repository_id": 2 if fork else 1},
                 }
-                config.write_text(json.dumps({"artifacts": [artifact], "zip": str(bundle)}))
+                config.write_text(json.dumps({"artifacts": [artifact], "zips": {"1": str(bundle)}}))
                 subprocess.run(
                     [str(Path(__file__).resolve().parent.parent / "scripts" / "action" / "fetch-state.sh")],
                     env={
                         **os.environ,
                         "PATH": f"{bin_dir}:{os.environ['PATH']}",
                         "CB_GH_CONFIG": str(config),
+                        "CB_GH_LOG": str(self.tmp / "gh.log"),
                         "ARTIFACT_NAME": artifact["name"],
                         "DEST": self.env["PREVIOUS_RESULTS_DIR"],
                         "REPOSITORY": "o/r",

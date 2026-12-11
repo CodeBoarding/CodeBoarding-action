@@ -30,7 +30,7 @@ fi
 
 archive="$RUNNER_TEMP/$ARTIFACT_NAME.zip"
 if ! api "repos/$REPOSITORY/actions/artifacts/$selected/zip" > "$archive" 2>/dev/null; then
-  echo "::warning::Could not download $ARTIFACT_NAME. Grant 'actions: read' to reuse stored analyses."
+  echo "::warning::Could not download $ARTIFACT_NAME. Grant 'actions: read' to reuse it."
   rm -f "$archive"
   exit 0
 fi
