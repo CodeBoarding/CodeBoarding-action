@@ -1331,7 +1331,8 @@ class InterfaceSyncTests(unittest.TestCase):
         first, second = self.written()
         self.assertEqual(first, second)
         document = json.loads(first)
-        self.assertEqual(list(document), ["repo", "sha", "error", "detail"])
+        family = ["family"] if document["error"] == "too_many_entries" else []
+        self.assertEqual(list(document), ["repo", "sha", "error", *family, "detail"], "family for too_many_entries")
         self.assertEqual((document["repo"], document["sha"]), ("o/r", self.sha))
         return document
 
@@ -1389,6 +1390,7 @@ class InterfaceSyncTests(unittest.TestCase):
                 _service, printed = self.run_sync(respond, "failed")
                 document = self.error_document()
                 self.assertEqual(document["error"], code)
+                self.assertEqual(document.get("family"), "npm" if code == "too_many_entries" else None)
                 self.assertTrue(document["detail"].startswith(detail), document)
                 self.assertNotIn("\n", document["detail"])
                 self.assertEqual(len(printed), 1, printed)
@@ -1533,9 +1535,11 @@ class InterfaceReviewTests(unittest.TestCase):
         _service, printed = self.run_interface(lambda p, b: too_many)
         detail = "too many maven entries to read (the service answered 422)"
         for name, sha in (("interface.json", self.head), ("interface.base.json", self.base)):
+            stored = self.stored(name)
             self.assertEqual(
-                self.stored(name), {"repo": "o/r", "sha": sha, "error": "too_many_entries", "detail": detail}
+                stored, {"repo": "o/r", "sha": sha, "error": "too_many_entries", "family": "maven", "detail": detail}
             )
+            self.assertEqual(list(stored), ["repo", "sha", "error", "family", "detail"], "family after error")
         self.assertEqual(len(printed), 2, "one line each")
         self.assertTrue(all(line.startswith("::notice::Interface of") for line in printed), printed)
 

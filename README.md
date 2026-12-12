@@ -269,11 +269,11 @@ When the service gives no interface, an error document is saved in its place, wh
 would have been, so a reader can tell a failed read from none:
 
 ```json
-{"repo": "owner/name", "sha": "<commit>", "error": "too_many_entries", "detail": "too many npm entries to read (the service answered 422)"}
+{"repo": "owner/name", "sha": "<commit>", "error": "too_many_entries", "family": "npm", "detail": "too many npm entries to read (the service answered 422)"}
 ```
 
-`error` is the code the service's answer named (`too_many_entries`, which `detail` names the family of,
-`over_budget` and so on), and `request_failed` for anything else: another error answer, a refused caller
+`error` is the code the service's answer named (`too_many_entries`, the only one that also carries the
+service's `family`, `over_budget` and so on), and `request_failed` for anything else: another error answer, a refused caller
 (401, 402 or 403), a missing `/v1/interface` route (404), no answer within 3 minutes, an answer that is no
 interface of the commit asked about, a request too large to send, or in sync a missing `id-token: write`.
 Each is one line in the log, a notice unless the caller was refused or the request was too large; none
