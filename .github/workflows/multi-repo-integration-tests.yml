@@ -22,6 +22,6 @@ jobs:
       - name: Install the pinned CodeBoarding release
         run: python -m pip install --disable-pip-version-check "$(sed -n "s/.*'\(codeboarding==[^']*\)'.*/\1/p" action.yml)"
       # The setups and expected requests, at a pinned commit: bump it to take new expectations.
-      - uses: CodeBoarding/multi-repo-integration-tests@3b6558c324b911d128f776db333ce357292eced9
+      - uses: CodeBoarding/multi-repo-integration-tests@558058a59b99c6059426924847d86856aa0f0f1d
         with:
           stage: request
