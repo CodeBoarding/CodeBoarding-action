@@ -671,6 +671,52 @@ def _encode(body: dict, max_json_bytes: int, what: str = "bundle", preset: int =
     return data
 
 
+def _guide_context(ctx, inputs, env):
+    state = Path(env["GUIDE_STATE"])
+    head = ctx["head"]
+    base = json.loads(inputs["metadata.json"])["base_sha"]
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", env["CHECKOUT_DIR"], *args], stderr=subprocess.DEVNULL)
+
+    counts = {}
+    for sha, side in ((head, "head.json"), (base, "base.json")):
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ValueError("Invalid revision")
+        # The base analysis may have come from an artifact without a local base checkout.
+        try:
+            lengths = git("grep", "-I", "-c", "^", sha, "--")
+        except subprocess.CalledProcessError:
+            print(f"::notice::No local line counts for {side}")
+            continue
+        indexed = {path for path, _ in json.loads(inputs[side])["files"]} if side in inputs else None
+        for line in lengths.decode(errors="replace").splitlines():
+            path, count = line.rsplit(":", 1)
+            if indexed is None or path.partition(":")[2] in indexed:
+                counts[path] = int(count)
+    result = {"lineCounts": counts}
+    if not (state / "review_guide.json").exists():
+        return result
+    origin = json.loads((state / "origin.json").read_text())
+    guide = json.loads((state / "review_guide.json").read_text())
+    old = origin["head_sha"]
+    source = guide.get("provenance", {})
+    if (
+        not re.fullmatch(r"[0-9a-f]{40}", old)
+        or old == head
+        or guide.get("headSha") != old
+        or guide.get("version") != 3
+        or origin["pr_number"] != str(ctx["pr"])
+        or source.get("repo") != ctx["repo"]
+        or source.get("pr") != ctx["pr"]
+        or source.get("baseSha") != origin["merge_base_sha"]
+    ):
+        return result
+    delta = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--stat", "-p", "-U2", old, head, "--")
+    result["previous"] = {"from": old, "to": head, "guide": guide, "delta": delta.decode(errors="replace")[:18000]}
+    return result
+
+
 def _requests(ctx: dict, inputs: dict[str, str], env: dict) -> tuple[bytes, bytes]:
     """The review guide's request and architecture's, compressed one after the other. Both can send the
     body without source, so it is compressed once; it says why source is missing, which only architecture
@@ -683,12 +729,26 @@ def _requests(ctx: dict, inputs: dict[str, str], env: dict) -> tuple[bytes, byte
     body = {"version": 1, "repo": ctx["repo"], "pr": ctx["pr"], "files": inputs}
     missing = (why or "the source was not collected") if source is None else "the repository is too large to send"
     shared = _encode({**body, "omitted": {"source.json": missing}}, MAX_FEATURE_JSON_BYTES)
+    guide = shared
+    if env.get("GUIDE_STATE"):
+        try:
+            guide = _encode({**body, **_guide_context(ctx, inputs, env)}, MAX_FEATURE_JSON_BYTES)
+        except (
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            OSError,
+            subprocess.CalledProcessError,
+            TooLarge,
+        ) as error:
+            print(f"::notice::Guide context unavailable ({type(error).__name__}); requesting a fresh guide")
     if source is None:
-        return shared, shared
+        return guide, shared
     try:
-        return shared, _encode({**body, "files": {**inputs, "source.json": source}}, MAX_FEATURE_JSON_BYTES)
+        return guide, _encode({**body, "files": {**inputs, "source.json": source}}, MAX_FEATURE_JSON_BYTES)
     except TooLarge:
-        return shared, shared
+        return guide, shared
 
 
 def _no_architecture(ctx: dict, status: str, reason: str) -> dict:

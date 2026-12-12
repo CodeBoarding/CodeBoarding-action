@@ -113,6 +113,36 @@ def _read(env, name):
 
 
 class BundleTests(unittest.TestCase):
+    def test_only_the_guide_receives_the_previous_head_and_direct_push_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", tmp, *args], text=True).strip()
+
+            git("init", "-q")
+            heads = []
+            for text in ("base", "previous", "current"):
+                (state / "a.py").write_text(text + "\n")
+                git("add", "a.py")
+                git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", text)
+                heads.append(git("rev-parse", "HEAD"))
+            base, previous, head = heads
+            origin = dict(pr_number="3", head_sha=previous, merge_base_sha=base)
+            guide = dict(version=3, headSha=previous, provenance=dict(repo="o/r", pr=3, baseSha=base))
+            (state / "origin.json").write_text(json.dumps(origin))
+            (state / "review_guide.json").write_text(json.dumps(guide))
+            ctx = dict(repo="o/r", pr=3, head=head)
+            inputs = {"metadata.json": json.dumps(dict(base_sha=base))}
+            env = dict(CHECKOUT_DIR=tmp, GUIDE_STATE=tmp, CLOSED_FEATURES_SOURCE="false")
+            data, architecture = remote_features._requests(ctx, inputs, env)
+            self.assertNotIn("previous", json.loads(lzma.decompress(architecture)))
+            payload = json.loads(lzma.decompress(data))
+            self.assertEqual(payload["lineCounts"][head + ":a.py"], 1)
+            self.assertEqual(payload["previous"]["guide"], guide)
+            self.assertIn("-previous\n+current", payload["previous"]["delta"])
+            self.assertNotIn("previous", remote_features._guide_context(dict(ctx, pr=4), inputs, env))
+
     def setUp(self):
         patch = mock.patch.object(remote_features, "read_analysis", return_value=(_analysis([]), {}))
         patch.start()
