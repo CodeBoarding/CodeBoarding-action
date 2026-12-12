@@ -737,19 +737,6 @@ runs:
         KEEP_AUTH: ${{ github.event_name == 'pull_request' && github.head_ref == 'codeboarding/setup-action' }}
       run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/review-analyze-head.sh"'
 
-    # Published before the review is rendered: the analysis is the expensive part,
-    # so a later rendering or posting failure must not throw it away. Only the
-    # next run reads this, hence the short retention.
-    - name: Publish this analysis for the next run
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'
-      continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-      with:
-        name: ${{ steps.state.outputs.warmstart_name }}
-        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/warmstart
-        retention-days: ${{ inputs.warmstart_retention_days }}
-        if-no-files-found: ignore
-
     - name: Render review diagram
       id: review_render
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
@@ -790,6 +777,7 @@ runs:
       shell: bash
       env:
         CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
+        GUIDE_STATE: ${{ runner.temp }}/cb-state/${{ github.action }}/warmstart
         CLOSED_FEATURES_SOURCE: ${{ inputs.closed_features_source }}
         REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
@@ -824,7 +812,27 @@ runs:
         REQUESTY_BASE_URL: ${{ inputs.requesty_base_url }}
         VERCEL_API_KEY: ${{ inputs.vercel_api_key }}
         VERCEL_BASE_URL: ${{ inputs.vercel_base_url }}
-      run: python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
+      run: |
+        source "$GITHUB_ACTION_PATH/scripts/action/analysis-state.sh"
+        previous="$(origin_field "$GUIDE_STATE" head_sha)"
+        if [[ -f "$GUIDE_STATE/review_guide.json" && "$previous" =~ ^[0-9a-f]{40}$ ]]; then
+          GIT_TOKEN="$GITHUB_TOKEN" fetch_commit "$REPOSITORY" "$previous" || echo '::notice::Previous commit unavailable'
+        fi
+        python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
+        if [[ -f "$ARTIFACT_DIR/review_guide.json" ]]; then
+          cp "$ARTIFACT_DIR/review_guide.json" "$(dirname "$GUIDE_STATE")/out/warmstart/"
+        fi
+
+    # Keep the analysis even when rendering or guide generation failed.
+    - name: Publish this analysis for the next run
+      if: "!cancelled() && steps.review_analyze.outcome == 'success' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'"
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.state.outputs.warmstart_name }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/warmstart
+        retention-days: ${{ inputs.warmstart_retention_days }}
+        if-no-files-found: ignore
 
     - name: Upload review artifact
       id: upload_review_artifact_dotcom

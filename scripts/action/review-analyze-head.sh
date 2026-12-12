@@ -37,7 +37,7 @@ if warmstart_usable; then
 else
   cp -a "$(dirname "$base_analysis")" "$state"
 fi
-rm -f "$state/origin.json"
+rm -f "$state/origin.json" "$state/review_guide.json"
 
 unset GIT_TOKEN
 result="$("$ACTION_PATH/scripts/action/analyze.sh" head "$CHECKOUT_DIR" "$state")"
