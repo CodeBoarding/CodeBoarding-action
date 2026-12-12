@@ -994,21 +994,24 @@ def failed_interface(repo: str, sha: str, error: Exception) -> bytes:
     """The error document stored in place of the interface of `sha` that the service did not give, after one
     line in the log: {"repo", "sha", "error", "detail"}, where `error` is the service's own code when its
     answer named one (too_many_entries, over_budget, ...) and request_failed for anything else (another error
-    answer, a network failure, a request that could not be built), and `detail` is one line for people. A
+    answer, a network failure, a request that could not be built), and `detail` is one line for people.
+    too_many_entries alone also carries the service's `family`, after `error`, for readers to name it. A
     refused caller and a request not sent (Skip: too large, no token) are a plain line, the rest a notice."""
     code, detail = "request_failed", str(error) if isinstance(error, Skip) else f"{type(error).__name__}: {error}"
+    family = {}
     if isinstance(error, HTTPError):
         body = _error_body(error)
         named = body.get("error") if isinstance(body.get("error"), str) else ""
         code = named or code
         if named == "too_many_entries":
-            detail = f"too many {body.get('family')} entries to read (the service answered {error.code})"
+            family = {"family": body.get("family") if isinstance(body.get("family"), str) else ""}
+            detail = f"too many {family['family']} entries to read (the service answered {error.code})"
         else:
             detail = f"the service answered {error.code}: {body.get('message') or named or error.reason}"
     detail = " ".join(detail.split())
     quiet = isinstance(error, Skip) or isinstance(error, HTTPError) and error.code in (401, 402, 403, 404)
     print(f"{'' if quiet else '::notice::'}Interface of {sha[:7]} failed, storing its error document: {code}: {detail}")
-    return json.dumps({"repo": repo, "sha": sha, "error": code, "detail": detail}).encode()
+    return json.dumps({"repo": repo, "sha": sha, "error": code, **family, "detail": detail}).encode()
 
 
 @contextmanager
