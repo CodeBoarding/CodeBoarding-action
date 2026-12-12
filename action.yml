@@ -616,7 +616,7 @@ runs:
         GITHUB_SERVER_URL: ${{ github.server_url }}
         REPOSITORY: ${{ github.repository }}
         # read, off (turned off, or the step skipped) or failed (it tried and got none, or crashed before
-        # saying): the baseline keeps its last interface only on failed.
+        # saying): on failed the baseline holds an error document, never an older commit's interface.
         INTERFACE: ${{ steps.interface.outcome == 'skipped' && 'off' || steps.interface.outputs.interface || 'failed' }}
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
 

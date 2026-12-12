@@ -229,7 +229,8 @@ A fourth request, `POST /v1/interface`, reads what one commit provides to and re
 repositories: the packages it publishes and depends on, and the symbols it imports. The service parses
 and calls no model, so no provider headers are sent. The request carries the analysis's component tree
 (which component holds each file, nothing more), the repository's newest 100 tag names, and
-`facts.json`: facts about the repository, never its function bodies. They are every tracked path; the
+`dependency-evidence.json`: evidence of its dependencies, never its function bodies. It is every tracked
+path; the
 full text of its manifests and lockfiles (npm, yarn, pnpm, pyproject, setup.cfg, requirements, uv,
 poetry, Maven, Gradle with its properties and version catalogs, .NET project and package files) and
 TypeScript configs; the install lines (`pip`, `uv`, `npm`, `yarn`, `pnpm`, `dotnet` and the like, with
@@ -239,7 +240,8 @@ and namespace statements of `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`,
 declarations are not read). Vendored directories and `dist/` are left out, and so is a path with a
 backslash or over 4,096 characters, which the service would refuse. A test path (in a test,
 fixture or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name)
-sends its path and nothing else, and an example folder's lockfiles are not sent. A manifest over 8 MB,
+sends its path and nothing else, and so does a `setup.py` at any depth (its path marks a Python
+project), and an example folder's lockfiles are not sent. A manifest over 8 MB,
 and a code file or step file over 1 MB, is not read, and a file whose statements cannot be read is not
 sent either; each is listed as left out rather than failing the request. A repository of 10,000 to
 17,000 files measured 0.6 to 0.8 MB compressed. The request as sent must fit both of the service's
@@ -250,8 +252,8 @@ service can tell a cut interface from a whole one, and the log names how many an
 
 - In a review, the head's goes in the artifact as `closed/interface.json` and the merge base's as
   `closed/interface.base.json`. When the base analysis the review used holds the merge base's interface
-  from the same extractor version, which it does when sync saved it, that file is copied without asking
-  the service again.
+  from the head's extractor version, which it does when sync saved it, that file is copied without asking
+  the service again. An error document is never copied.
 - In sync, it is read after the analysis and before delivery, and saved beside `analysis.json` in the
   same commit on `codeboarding/baseline` (a rerun that changes nothing commits nothing) and in the base
   analysis published for reviews. With `codeboarding_analysis_location: in_place` it is not committed
@@ -263,16 +265,22 @@ service can tell a cut interface from a whole one, and the log names how many an
 **Sync now sends this repository's manifests, import statements and file list to the service on every push** while
 `closed_features_source` is on, which is the default. Set it to `false` to keep them on the runner.
 
-It is skipped with one line in the log, and nothing written, without `id-token: write` in sync, with
-`closed_features_source: false`, when the service refuses the caller (401, 402 or 403), when it has no
-`/v1/interface` route (404), or when the request is too large. Any other failure (an error answer, no
-answer within 3 minutes, an answer that is no interface of the commit asked about) is one notice;
-neither fails the run or the step. A sync that tried to read it and got none (a refusal, a missing route,
-a request too large, a missing token or one of those failures), or whose step crashed, keeps the
-`interface.json` already on `codeboarding/baseline`, so one outage does not drop this repository from
-other pull requests' impact checks. It names the commit it describes, so a reader can tell when it is
-older. A sync that did not try, because `closed_features_source` is `false` or `review_guide_url` is
-empty, removes it.
+When the service gives no interface, an error document is saved in its place, wherever the interface
+would have been, so a reader can tell a failed read from none:
+
+```json
+{"repo": "owner/name", "sha": "<commit>", "error": "too_many_entries", "detail": "too many npm entries to read (the service answered 422)"}
+```
+
+`error` is the code the service's answer named (`too_many_entries`, which `detail` names the family of,
+`over_budget` and so on), and `request_failed` for anything else: another error answer, a refused caller
+(401, 402 or 403), a missing `/v1/interface` route (404), no answer within 3 minutes, an answer that is no
+interface of the commit asked about, a request too large to send, or in sync a missing `id-token: write`.
+Each is one line in the log, a notice unless the caller was refused or the request was too large; none
+fails the run or the step. A sync whose interface step crashed before saving anything stores a
+`request_failed` error document too, so `codeboarding/baseline` never keeps an older commit's interface.
+With `closed_features_source: false`, or an empty `review_guide_url`, it is not asked for and nothing is
+saved: a sync removes it from the baseline.
 
 ### Providers
 
