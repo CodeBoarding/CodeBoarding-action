@@ -112,12 +112,26 @@ from_codeboarding_baseline() {
 # whose REMOTE, BASE_SHA and emit_result it uses; always exits.
 save_to_codeboarding_baseline() {
   local branch="$BASELINE_BRANCH" tree="$RUNNER_TEMP/codeboarding-baseline-tree"
-  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files new_tree tip tip_source parent commit push_output now
+  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files interface new_tree tip tip_source parent commit push_output now
   git_dir="$(git rev-parse --absolute-git-dir)"
   rm -rf "$tree" "$index"
   mkdir -p "$tree"
   CHECKOUT_DIR="$tree" "$ACTION_PATH/scripts/action/install-sync.sh" > /dev/null
-  files="$(find "$tree/.codeboarding" -maxdepth 1 -type f | wc -l | tr -d ' ')"
+  # The analysed commit's interface, or the error document stored when the service gave none:
+  # remote_features.py sync writes it beside the analysis directory, not in it, so it is never one a seed
+  # carried over from another commit. A step that tried and stopped before writing either (INTERFACE=failed,
+  # a crash) gets an error document here, so the branch never keeps an older commit's interface. A run that
+  # did not ask (off) commits none.
+  interface="$(dirname "$ANALYSIS_DIR")/interface.json"
+  if [ -f "$interface" ]; then
+    cp "$interface" "$tree/.codeboarding/interface.json"
+  elif [ "${INTERFACE:-}" = failed ]; then
+    python3 -c 'import json,os,sys
+detail = "the interface step stopped before storing a result"
+document = {"repo": os.environ["REPOSITORY"], "sha": sys.argv[2], "error": "request_failed", "detail": detail}
+open(sys.argv[1], "w").write(json.dumps(document))' "$tree/.codeboarding/interface.json" "$BASE_SHA"
+    echo "::notice::Interface of ${BASE_SHA:0:7} failed: request_failed: the interface step stopped before storing a result."
+  fi
   # Engine output is never edited; which commit it describes, and under which
   # configuration, lives here and in the commit's trailers only.
   python3 -c 'import datetime,json,os,sys
@@ -131,6 +145,9 @@ json.dump({
 }, open(sys.argv[1], "w"), indent=2)' "$tree/.codeboarding/source.json" "$BASE_SHA"
   GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$tree" -C "$tree" add -A -f .codeboarding
   new_tree="$(GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree)"
+  # source.json is provenance and interface.json the service's answer or its error document, not files the
+  # engine wrote.
+  files="$(find "$tree/.codeboarding" -maxdepth 1 -type f ! -name source.json ! -name interface.json | wc -l | tr -d ' ')"
   git config user.name 'codeboarding-review[bot]'
   git config user.email 'codeboarding-review[bot]@users.noreply.github.com'
   # Readers trust only entries made under their own configuration.
@@ -156,8 +173,10 @@ CodeBoarding-Config: $CFG_HASH")
         baseline_fail "$branch already exists and is not a CodeBoarding baseline branch, so sync will not write to it. Rename that branch, or set codeboarding_analysis_location: in_place."
       fi
       parent=(-p "$tip")
+      # interface.json is one line, and a name it lists may be "timestamp": compared whole.
       if [ "$tip_source" = "$BASE_SHA" ] &&
-        git diff --quiet -I '"generated_at"' -I '"timestamp"' "$tip" "$new_tree"; then
+        git diff --quiet -I '"generated_at"' -I '"timestamp"' "$tip" "$new_tree" -- . ':!.codeboarding/interface.json' &&
+        git diff --quiet "$tip" "$new_tree" -- .codeboarding/interface.json; then
         emit_result "$files" false
         echo "::notice::$branch already holds this analysis of $SYNCED_BRANCH @${BASE_SHA:0:7}."
         exit 0

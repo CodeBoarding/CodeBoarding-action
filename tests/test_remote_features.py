@@ -1,10 +1,12 @@
 """Direct endpoint, source and provider contracts for the optional review requests."""
 
 import importlib.util
+import io
 import json
 import lzma
-import os
+import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,7 +56,7 @@ class _Server:
                     {"path": self.path, "method": self.command, "headers": dict(self.headers), "body": body}
                 )
                 status, payload = respond(self.path, body)
-                data = json.dumps(payload).encode()
+                data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
@@ -432,6 +434,8 @@ class _ServiceCase(unittest.TestCase):
             ("read_analysis", {"return_value": (_analysis([]), {})}),
             # MergeRiskTests gives the pull request some files.
             ("merge_risk_pull", {"side_effect": remote_features.Skip("no files in this stub")}),
+            # InterfaceReviewTests run it against a checkout with commits.
+            ("run_interface", {}),
         ):
             patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
@@ -565,7 +569,7 @@ class EndpointTests(_ServiceCase):
         # Random source is over the compressed limit; repeated source compresses to almost nothing and is
         # over the JSON limit only.
         for limit, room, source in (
-            ("MAX_COMPRESSED_BYTES", 1000, os.urandom(2000).hex()),
+            ("MAX_COMPRESSED_BYTES", 1000, random.Random(572).randbytes(2000).hex()),
             ("MAX_FEATURE_JSON_BYTES", without_source + 1000, "x" * 100_000),
         ):
             bodies, compressions = self.run_counting(
@@ -686,7 +690,8 @@ class MergeRiskTests(_ServiceCase):
         self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
 
     def test_without_room_for_patches_it_sends_the_files_without_them(self):
-        self.files.return_value = ("Add a route", "", [{**RISK_FILES[0], "patch": os.urandom(3000).hex()}])
+        patch = random.Random(693).randbytes(3000).hex()
+        self.files.return_value = ("Add a route", "", [{**RISK_FILES[0], "patch": patch}])
         with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 2000):
             service = self.run_service(_answer)
         self.assertEqual(self.sent(service)["files"], [{**RISK_FILES[0], "patch": None}])
@@ -759,6 +764,8 @@ class MergeRiskTests(_ServiceCase):
                 reason = "getting credentials failed: RuntimeError: no credentials"
                 self.assertIn(f"::notice::merge-risk failed: {reason}", printed)
                 self.assertIn(f"::notice::review-guide failed: {reason}", printed)
+                failure = remote_features.run_interface.call_args.args[1]
+                self.assertEqual(str(failure), reason, "the interface stores it as its error documents")
                 self.assertEqual(service.requests, [])
                 self.assertIsNone(self.result())
                 self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
@@ -997,18 +1004,6 @@ class KeptBundleTests(_ServiceCase):
         self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
         self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
 
-    def test_never_in_sync_mode(self):
-        # Only the review-mode step runs this script; sync's one remote call is the problem history, which
-        # writes no artifact at all.
-        action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
-        steps = [step for step in action.split("\n    - name: ") if "scripts/remote_features.py" in step]
-        self.assertEqual(len(steps), 1)
-        self.assertIn("steps.guard.outputs.mode == 'review'", steps[0])
-        self.assertNotIn("'sync'", steps[0])
-        problem_history = (_SCRIPT.parent / "problem_history.py").read_text(encoding="utf-8")
-        for writes in ("bundle.json", "keep_bundle", "run_review_guide", "write_bytes"):
-            self.assertNotIn(writes, problem_history)
-
 
 class SourceTests(unittest.TestCase):
     def test_tracked_extensions_exclusions_limits_and_symlinks(self):
@@ -1062,6 +1057,559 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(
             remote_features.collect_source({"CLOSED_FEATURES_SOURCE": "false"}), (None, "turned off by the workflow")
         )
+
+
+EXTRACTOR = "2026.12.2"
+
+
+def _git(cwd, *args):
+    return subprocess.run(
+        ["git", "-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _commit(checkout: Path, files: dict) -> str:
+    for name, content in files.items():
+        path = checkout / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    _git(checkout, "add", "-A")
+    _git(checkout, "commit", "-q", "-m", "change")
+    return _git(checkout, "rev-parse", "HEAD")
+
+
+def _sent(request) -> dict:
+    return json.loads(lzma.decompress(request["body"]))
+
+
+def _evidence(request) -> dict:
+    return json.loads(_sent(request)["files"]["dependency-evidence.json"])
+
+
+def _interface_answer(path, body):
+    """The service's answer for the commit a request names, spaced as json.dumps never would, so a file
+    that holds these bytes holds them as sent."""
+    sha = json.loads(lzma.decompress(body))["sha"]
+    return 200, ('{"schema": 1, "extractor": "%s", "sha": "%s",  "entries": []}' % (EXTRACTOR, sha)).encode()
+
+
+class InterfaceRequestTests(unittest.TestCase):
+    """interface() cuts the evidence until the whole request as sent fits, the analysis beside it included."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.checkout = Path(tmp.name)
+        _git(self.checkout, "init", "-q")
+        rng = random.Random(190)
+        self.code = {f"src/m{i:02}.py": f"import m{rng.randbytes(1500).hex()}\n" for i in range(20)}
+        _commit(self.checkout, {"package.json": "{}", **self.code})
+        self.component = rng.randbytes(20_000).hex()  # an analysis that takes room the evidence alone had
+
+    def interface(self, limit: int) -> tuple[mock.Mock, dict]:
+        """The request interface() sends under a compressed limit of `limit`, and its evidence."""
+        answer = json.dumps({"extractor": EXTRACTOR, "sha": "S"}).encode()
+        with (
+            mock.patch.object(
+                remote_features, "read_analysis", return_value=(_analysis([_component(self.component)]), {})
+            ),
+            mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", limit),
+            mock.patch.object(remote_features.dependency_evidence, "MAX_COMPRESSED_BYTES", limit),
+            mock.patch.object(remote_features, "_send", return_value=answer) as send,
+            mock.patch("builtins.print"),
+        ):
+            remote_features.interface(
+                "https://service", {}, {"REPOSITORY": "o/r"}, self.checkout, "S", Path("a"), ["v1"]
+            )
+        files = json.loads(lzma.decompress(send.call_args.args[1]))["files"]
+        return send, json.loads(files["dependency-evidence.json"])
+
+    def test_evidence_the_analysis_takes_over_the_limit_is_cut_from_the_end(self):
+        alone = len(lzma.compress(json.dumps(remote_features.dependency_evidence.collect(self.checkout)).encode()))
+        send, evidence = self.interface(alone + 5_000)
+        data = send.call_args.args[1]
+        self.assertLessEqual(len(data), alone + 5_000)
+        body = json.loads(lzma.decompress(data))
+        self.assertEqual(
+            {key: body[key] for key in ("version", "repo", "sha", "tags")},
+            {"version": 1, "repo": "o/r", "sha": "S", "tags": ["v1"]},
+        )
+        self.assertIn(self.component, body["files"]["analysis.json"])
+        self.assertEqual(list(body["files"]), ["analysis.json", "dependency-evidence.json"])
+        self.assertEqual(evidence["paths"], sorted(["package.json", *self.code]), "every path is still sent")
+        self.assertTrue(evidence["left_out"])
+        self.assertEqual(sorted(evidence["statements"]) + evidence["left_out"], sorted(self.code), "code from the end")
+        self.assertEqual(evidence["manifests"], {"package.json": "{}"})
+
+    def test_too_large_when_not_even_the_analysis_fits(self):
+        with self.assertRaises(remote_features.TooLarge):
+            self.interface(1_000)
+
+    def test_tags_are_one_sorted_page_or_none_when_github_does_not_give_them(self):
+        env = {"REPOSITORY": "o/r", "GITHUB_TOKEN": "t", "GITHUB_GRAPHQL_URL": "https://api.example/graphql"}
+        page = {"data": {"repository": {"refs": {"nodes": [{"name": "v2"}, {"name": "v10"}, {"name": "v1"}]}}}}
+        with mock.patch.object(remote_features, "_github", return_value=json.dumps(page).encode()) as github:
+            self.assertEqual(remote_features.repository_tags(env), ["v1", "v10", "v2"])
+        self.assertEqual(github.call_args.args[0], "https://api.example/graphql")
+        for answer in ({"errors": [{"message": "rate limited"}]}, {"data": {"repository": None}}):
+            with mock.patch.object(remote_features, "_github", return_value=json.dumps(answer).encode()):
+                with mock.patch("builtins.print"):
+                    self.assertIsNone(remote_features.repository_tags(env))
+        with mock.patch.object(remote_features, "_github", side_effect=OSError("down")), mock.patch("builtins.print"):
+            self.assertIsNone(remote_features.repository_tags(env))
+
+
+class InterfaceCommandTests(unittest.TestCase):
+    """`remote_features.py interface-request`: the request a run would send, and the shared limits (SPEC §4)."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.checkout = Path(tmp.name) / "repo"
+        self.checkout.mkdir()
+        _git(self.checkout, "init", "-q")
+        _commit(self.checkout, {"package.json": '{"name": "a"}', "src/a.py": "import os\n"})
+        tree = (_analysis([_component("1", "App", {"src/a.py": ["a.f"]})]), {})
+        patch = mock.patch.object(remote_features, "read_analysis", return_value=tree)
+        self.read_analysis = patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_command(self, *argv: str) -> tuple[int, str]:
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out, mock.patch("sys.stderr", new=io.StringIO()):
+            status = remote_features.interface_request_command(list(argv))
+        return status, out.getvalue()
+
+    def test_a_checkout_gives_the_request_a_run_sends(self):
+        status, out = self.run_command(str(self.checkout), "--repo", "o/r", "--sha", "S")
+        self.assertEqual(status, 0)
+        request = json.loads(out)
+        self.assertEqual(out, json.dumps(request, indent=2) + "\n", "two-space indent, final newline, nothing else")
+        self.assertEqual(list(request), ["version", "repo", "sha", "files"], "no --tags, no tags")
+        self.assertEqual((request["version"], request["repo"], request["sha"]), (1, "o/r", "S"))
+        self.assertEqual(
+            json.loads(request["files"]["analysis.json"]),
+            {"components": [{"component_id": "1", "file_methods": [{"file_path": "src/a.py"}], "components": []}]},
+        )
+        evidence = {
+            "paths": ["package.json", "src/a.py"],
+            "manifests": {"package.json": '{"name": "a"}'},
+            "statements": {"src/a.py": [[1, "import os"]]},
+            "left_out": [],
+        }
+        self.assertEqual(list(request["files"]), ["analysis.json", "dependency-evidence.json"])
+        self.assertEqual(json.loads(request["files"]["dependency-evidence.json"]), evidence)
+        self.read_analysis.assert_called_once_with(self.checkout / ".codeboarding" / "analysis.json")
+
+    def test_tags_and_analysis_are_read_from_the_files_named(self):
+        tags, analysis = self.checkout.parent / "tags.json", self.checkout.parent / "analysis.json"
+        tags.write_text('["v2.0.0", "v1.0.0"]')
+        status, out = self.run_command(
+            str(self.checkout), "--repo", "o/r", "--sha", "S", "--tags", str(tags), "--analysis", str(analysis)
+        )
+        self.assertEqual((status, json.loads(out)["tags"]), (0, ["v2.0.0", "v1.0.0"]))
+        self.read_analysis.assert_called_once_with(analysis)
+
+    def test_a_refusal_is_an_error_and_exit_1(self):
+        bad_tags = self.checkout.parent / "tags.json"
+        bad_tags.write_text('{"v1": true}')
+        cases = {
+            "no sha": [str(self.checkout), "--repo", "o/r"],
+            "tags not a list": [str(self.checkout), "--repo", "o/r", "--sha", "S", "--tags", str(bad_tags)],
+        }
+        for case, argv in cases.items():
+            with self.subTest(case):
+                status, out = self.run_command(*argv)
+                self.assertEqual(status, 1)
+                self.assertEqual(list(json.loads(out)), ["error"])
+        with mock.patch.object(remote_features.dependency_evidence, "MAX_JSON_BYTES", 10):
+            status, out = self.run_command(str(self.checkout), "--repo", "o/r", "--sha", "S")
+        self.assertEqual(status, 1, "over the limits however it is cut, as a run would refuse it")
+        self.assertIn("TooLarge", json.loads(out)["error"])
+
+    def test_the_limits_both_sides_share(self):
+        status, out = self.run_command("--limits")
+        self.assertEqual(status, 0)
+        limits = json.loads(out)
+        self.assertEqual(out, json.dumps(limits, indent=2) + "\n")
+        expected = {"max_compressed_bytes": 4_300_000, "max_json_bytes": 67_108_864, "max_path_chars": 4096}
+        self.assertEqual({key: limits[key] for key in expected}, expected)
+        self.assertEqual(list(limits)[3:], ["manifests", "lockfiles", "code", "test_paths"])
+        self.assertIn("tsconfig*.json", limits["manifests"])
+        self.assertLessEqual(set(limits["lockfiles"]), set(limits["manifests"]))
+        self.assertEqual(limits["code"], sorted(remote_features.dependency_evidence.CODE))
+        self.assertEqual(limits["test_paths"], remote_features.dependency_evidence.TESTS.pattern)
+        self.assertRegex("src/tests/test_app.py", limits["test_paths"])
+        for names in (limits["manifests"], limits["lockfiles"], limits["code"]):
+            self.assertEqual(names, sorted(names))
+
+
+class InterfaceSyncTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        checkout = root / "checkout"
+        checkout.mkdir()
+        _git(checkout, "init", "-q")
+        self.sha = _commit(checkout, {"package.json": '{"name": "a"}', "src/a.ts": "import x from 'y'\n"})
+        self.analysis = root / "codeboarding-sync" / "analysis"
+        self.analysis.mkdir(parents=True)
+        (self.analysis / "analysis.json").write_text("{}")
+        top = _analysis([_component("1", "App", {"src/a.ts": ["a.f"]}, "d")])
+        parsed = (top, {"1": _analysis([_component("1.1", "Inner")])})
+        self.staged = root / "out" / "base"
+        self.staged.mkdir(parents=True)
+        self.env = {
+            "REPOSITORY": "o/r",
+            "CHECKOUT_DIR": str(checkout),
+            "ANALYSIS_DIR": str(self.analysis),
+            "STAGE_DIR": str(root / "out"),
+            "ANALYZED_SHA": self.sha,
+            "GITHUB_TOKEN": "ghs_can_write",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.example",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
+            "RUNNER_TEMP": str(root),
+            "GITHUB_OUTPUT": str(root / "github-output"),
+        }
+        stubs = (
+            ("_bearer", {"Authorization": "Bearer oidc"}),
+            ("repository_tags", ["v1.0.0"]),
+            ("read_analysis", parsed),
+        )
+        for name, value in stubs:
+            patch = mock.patch.object(remote_features, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def sync(self, env: dict, state: str) -> None:
+        """sync() exits 0 and sets the step output `interface` to `state`, which delivery reads."""
+        output = Path(env["GITHUB_OUTPUT"])
+        output.write_text("")
+        self.assertEqual(remote_features.sync(env), 0)
+        self.assertEqual(output.read_text(), f"interface={state}\n")
+
+    def run_sync(self, respond, state: str):
+        service = _Server(respond)
+        self.addCleanup(service.close)
+        self.env["CLOSED_FUNCTIONS_URL"] = service.url
+        with mock.patch("builtins.print") as printed:
+            self.sync(self.env, state)
+        return service, [str(call.args[0]) for call in printed.call_args_list if "nterface" in str(call.args[0])]
+
+    def written(self) -> list[bytes]:
+        paths = (self.analysis.parent / "interface.json", self.staged / "interface.json")
+        return [path.read_bytes() for path in paths if path.exists()]
+
+    def test_the_answer_is_written_as_sent_beside_the_analysis_and_into_the_staged_base(self):
+        service, _ = self.run_sync(_interface_answer, "read")
+        [request] = service.requests
+        self.assertEqual((request["path"], request["headers"]["Authorization"]), ("/v1/interface", "Bearer oidc"))
+        body = _sent(request)
+        self.assertEqual((body["version"], body["repo"], body["sha"], body["tags"]), (1, "o/r", self.sha, ["v1.0.0"]))
+        inner = {"component_id": "1.1", "file_methods": [], "components": []}
+        component = {"component_id": "1", "file_methods": [{"file_path": "src/a.ts"}]}
+        self.assertEqual(
+            json.loads(body["files"]["analysis.json"]), {"components": [{**component, "components": [inner]}]}
+        )
+        evidence = {
+            "paths": ["package.json", "src/a.ts"],
+            "manifests": {"package.json": '{"name": "a"}'},
+            "statements": {"src/a.ts": [[1, "import x from 'y'"]]},
+            "left_out": [],
+        }
+        self.assertEqual(json.loads(body["files"]["dependency-evidence.json"]), evidence)
+        answer = _interface_answer("", request["body"])[1]
+        self.assertEqual(self.written(), [answer, answer])
+        self.assertFalse((self.analysis / "interface.json").exists(), "never in the state a later run seeds from")
+
+    def error_document(self) -> dict:
+        """The error document written beside the analysis and into the staged base, the same in both."""
+        first, second = self.written()
+        self.assertEqual(first, second)
+        document = json.loads(first)
+        family = ["family"] if document["error"] == "too_many_entries" else []
+        self.assertEqual(list(document), ["repo", "sha", "error", *family, "detail"], "family for too_many_entries")
+        self.assertEqual((document["repo"], document["sha"]), ("o/r", self.sha))
+        return document
+
+    def test_every_try_that_gives_no_interface_stores_its_error_document_in_one_line(self):
+        def slow(path, body):
+            time.sleep(1)
+            return _interface_answer(path, body)
+
+        notice, plain = "::notice::Interface of", "Interface of"
+        no_interface = f"ValueError: the service returned no interface of {self.sha[:7]}"
+        cases = {
+            "server error": (
+                lambda p, b: (500, {"message": "broken"}),
+                notice,
+                "request_failed",
+                "the service answered 500: broken",
+            ),
+            "too many entries": (
+                lambda p, b: (422, {"error": "too_many_entries", "family": "npm"}),
+                notice,
+                "too_many_entries",
+                "too many npm entries to read (the service answered 422)",
+            ),
+            "over budget": (
+                lambda p, b: (422, {"error": "over_budget"}),
+                notice,
+                "over_budget",
+                "the service answered 422: over_budget",
+            ),
+            "no licence": (
+                lambda p, b: (403, {"error": "auth", "message": "no licence"}),
+                plain,
+                "auth",
+                "the service answered 403: no licence",
+            ),
+            "quota": (lambda p, b: (402, {"error": "quota"}), plain, "quota", "the service answered 402: quota"),
+            "no route": (
+                lambda p, b: (404, {"message": "Not Found"}),
+                plain,
+                "request_failed",
+                "the service answered 404: Not Found",
+            ),
+            "garbage": (lambda p, b: (200, b"<html>bad gateway</html>"), notice, "request_failed", "JSONDecodeError: "),
+            "no extractor": (lambda p, b: (200, {"sha": self.sha}), notice, "request_failed", no_interface),
+            "another commit": (
+                lambda p, b: (200, {"extractor": EXTRACTOR, "sha": "other"}),
+                notice,
+                "request_failed",
+                no_interface,
+            ),
+            "timeout": (slow, notice, "request_failed", ""),
+        }
+        for case, (respond, line, code, detail) in cases.items():
+            with self.subTest(case), mock.patch.object(remote_features, "INTERFACE_TIMEOUT", 0.2):
+                _service, printed = self.run_sync(respond, "failed")
+                document = self.error_document()
+                self.assertEqual(document["error"], code)
+                self.assertEqual(document.get("family"), "npm" if code == "too_many_entries" else None)
+                self.assertTrue(document["detail"].startswith(detail), document)
+                self.assertNotIn("\n", document["detail"])
+                self.assertEqual(len(printed), 1, printed)
+                self.assertTrue(printed[0].startswith(line), printed)
+                self.assertIn(f"{code}: {document['detail']}", printed[0])
+
+    def test_a_request_that_could_not_be_built_stores_its_error_document(self):
+        with mock.patch.object(remote_features.dependency_evidence, "MAX_JSON_BYTES", 10):
+            service, printed = self.run_sync(_interface_answer, "failed")
+        self.assertEqual(service.requests, [])
+        document = self.error_document()
+        self.assertEqual(document["error"], "request_failed")
+        self.assertIn("over the service's limit", document["detail"])
+        self.assertEqual(len(printed), 1, printed)
+
+    def test_nothing_is_sent_without_a_url_source_or_an_oidc_token(self):
+        # Turning it off is `off`: nothing is written, so the baseline drops its interface.
+        for change in ({"CLOSED_FUNCTIONS_URL": " "}, {"CLOSED_FEATURES_SOURCE": "false"}):
+            env = {**self.env, "CLOSED_FUNCTIONS_URL": "http://127.0.0.1:9", **change}
+            with (
+                self.subTest(change),
+                mock.patch.object(remote_features, "_send") as send,
+                mock.patch("builtins.print"),
+            ):
+                self.sync(env, "off")
+                send.assert_not_called()
+                self.assertEqual(self.written(), [])
+        # A job without the token tried and got none: its error document says why.
+        env = {**self.env, "CLOSED_FUNCTIONS_URL": "http://127.0.0.1:9", "ACTIONS_ID_TOKEN_REQUEST_URL": ""}
+        with mock.patch.object(remote_features, "_send") as send, mock.patch("builtins.print"):
+            self.sync(env, "failed")
+        send.assert_not_called()
+        document = self.error_document()
+        self.assertEqual(document["error"], "request_failed")
+        self.assertIn("id-token: write", document["detail"])
+
+
+class InterfaceReviewTests(unittest.TestCase):
+    """run_interface against a shallow checkout of the head, whose merge base it fetches when it needs it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        work = root / "work"
+        work.mkdir()
+        _git(work, "init", "-q")
+        self.base = _commit(work, {"package.json": '{"version": "1"}'})
+        self.head = _commit(work, {"package.json": '{"version": "2"}', "a.py": "import os\n"})
+        self.remote = root / "o" / "r.git"
+        _git(root, "clone", "-q", "--bare", str(work), str(self.remote))
+        self.checkout = root / "checkout"
+        _git(root, "clone", "-q", "--depth=1", f"file://{self.remote}", str(self.checkout))
+        self.artifact, head, self.base_dir = root / "artifact", root / "head", root / "base"
+        for directory in (self.artifact, head, self.base_dir):
+            directory.mkdir()
+            (directory / "analysis.json").write_text('{"components": []}')
+        self.env = {
+            "REPOSITORY": "o/r",
+            "CHECKOUT_DIR": str(self.checkout),
+            "HEAD_ANALYSIS_PATH": str(head / "analysis.json"),
+            "BASE_ANALYSIS_PATH": str(self.base_dir / "analysis.json"),
+            "GITHUB_TOKEN": "ghs_run",
+            "GITHUB_SERVER_URL": str(root),
+            "RUNNER_TEMP": str(root),
+        }
+        self.metadata = {"head_sha": self.head, "base_sha": "TIP", "merge_base_sha": self.base}
+        for name, value in (("repository_tags", []), ("read_analysis", (_analysis([]), {}))):
+            patch = mock.patch.object(remote_features, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_interface(self, respond):
+        service = _Server(respond)
+        self.addCleanup(service.close)
+        bearer = {"Authorization": "Bearer ghs_run"}
+        with mock.patch("builtins.print") as printed:
+            remote_features.run_interface(service.url, bearer, self.env, self.artifact, self.metadata)
+        return service, [str(call.args[0]) for call in printed.call_args_list]
+
+    def closed(self) -> list[str]:
+        closed = self.artifact / "closed"
+        return sorted(path.name for path in closed.iterdir()) if closed.exists() else []
+
+    def test_the_head_goes_in_the_artifact_and_a_current_baseline_is_copied_as_the_base(self):
+        saved = '{"sha": "%s",  "extractor": "%s"}' % (self.base, EXTRACTOR)  # spaced as json.dumps never is
+        (self.base_dir / "interface.json").write_text(saved)
+        service, _ = self.run_interface(_interface_answer)
+        [request] = service.requests
+        self.assertEqual(_sent(request)["sha"], self.head, "the base is not asked for again")
+        self.assertEqual(self.closed(), ["interface.base.json", "interface.json"])
+        answer = _interface_answer("", request["body"])[1]
+        self.assertEqual((self.artifact / "closed" / "interface.json").read_bytes(), answer)
+        self.assertEqual((self.artifact / "closed" / "interface.base.json").read_text(), saved)
+
+    def test_no_merge_base_in_the_metadata_skips_the_base_and_fetches_nothing(self):
+        self.metadata = {"head_sha": self.head}
+        with mock.patch.object(remote_features, "_worktree") as worktree:
+            service, printed = self.run_interface(_interface_answer)
+        worktree.assert_not_called()
+        self.assertEqual((len(service.requests), self.closed()), (1, ["interface.json"]))
+        self.assertEqual(printed[-1], "Base interface skipped: the review's metadata names no merge base")
+
+    def test_the_base_is_read_too_unless_the_baseline_has_its_commit_from_this_extractor(self):
+        saved = self.base_dir / "interface.json"
+        older = {"sha": self.base, "extractor": "2025.1.1"}
+        failed = {"repo": "o/r", "sha": self.base, "error": "too_many_entries", "detail": "too many npm entries"}
+        for kept in (None, older, {"sha": "an ancestor", "extractor": EXTRACTOR}, "{", failed):
+            with self.subTest(kept=kept):
+                shutil.rmtree(self.artifact / "closed", ignore_errors=True)
+                saved.unlink(missing_ok=True)
+                if kept is not None:
+                    saved.write_text(kept if isinstance(kept, str) else json.dumps(kept))
+                service, _ = self.run_interface(_interface_answer)
+                evidence = {_sent(r)["sha"]: _evidence(r) for r in service.requests}
+                self.assertEqual(
+                    evidence[self.base]["manifests"], {"package.json": '{"version": "1"}'}, "at the merge base"
+                )
+                self.assertEqual(evidence[self.base]["paths"], ["package.json"])
+                self.assertEqual(evidence[self.head]["manifests"], {"package.json": '{"version": "2"}'})
+                self.assertEqual(evidence[self.head]["statements"], {"a.py": [[1, "import os"]]})
+                self.assertEqual(self.closed(), ["interface.base.json", "interface.json"])
+                base = json.loads((self.artifact / "closed" / "interface.base.json").read_text())
+                self.assertEqual(base["sha"], self.base)
+        self.assertEqual(len(_git(self.checkout, "worktree", "list").splitlines()), 1, "the base worktree is removed")
+
+    def test_the_merge_base_checkout_the_review_left_is_read_without_fetching(self):
+        left = Path(self.env["RUNNER_TEMP"]) / "codeboarding-review" / "base"
+        _git(left.parent.parent, "clone", "-q", str(self.remote), str(left))
+        _git(left, "checkout", "-q", "--detach", self.base)
+        self.env["GITHUB_SERVER_URL"] = str(left.parent / "nowhere")
+        service, printed = self.run_interface(_interface_answer)
+        evidence = {_sent(r)["sha"]: _evidence(r) for r in service.requests}
+        self.assertEqual(evidence[self.base]["manifests"], {"package.json": '{"version": "1"}'}, printed)
+        self.assertTrue(left.is_dir(), "not ours to remove")
+
+    def stored(self, name: str) -> dict:
+        return json.loads((self.artifact / "closed" / name).read_text())
+
+    def test_a_failed_head_or_base_is_stored_as_its_error_document(self):
+        too_many = (422, {"error": "too_many_entries", "family": "maven"})
+        _service, printed = self.run_interface(lambda p, b: too_many)
+        detail = "too many maven entries to read (the service answered 422)"
+        for name, sha in (("interface.json", self.head), ("interface.base.json", self.base)):
+            stored = self.stored(name)
+            self.assertEqual(
+                stored, {"repo": "o/r", "sha": sha, "error": "too_many_entries", "family": "maven", "detail": detail}
+            )
+            self.assertEqual(list(stored), ["repo", "sha", "error", "family", "detail"], "family after error")
+        self.assertEqual(len(printed), 2, "one line each")
+        self.assertTrue(all(line.startswith("::notice::Interface of") for line in printed), printed)
+
+        def base_fails(path, body):
+            return (500, {}) if _sent({"body": body})["sha"] == self.base else _interface_answer(path, body)
+
+        _service, printed = self.run_interface(base_fails)
+        self.assertEqual(self.stored("interface.json")["sha"], self.head)
+        self.assertIn("extractor", self.stored("interface.json"))
+        self.assertEqual(self.stored("interface.base.json")["error"], "request_failed")
+        self.assertEqual(
+            self.stored("interface.base.json")["detail"], "the service answered 500: Internal Server Error"
+        )
+        self.assertTrue(printed[-1].startswith(f"::notice::Interface of {self.base[:7]} failed"), printed)
+
+    def test_a_failed_head_still_reads_the_base_and_never_copies_the_baseline(self):
+        # With no head there is no extractor to match, so the baseline's copy proves nothing.
+        (self.base_dir / "interface.json").write_text(json.dumps({"sha": self.base, "extractor": EXTRACTOR}))
+
+        def head_fails(path, body):
+            return (
+                (402, {"error": "quota"})
+                if _sent({"body": body})["sha"] == self.head
+                else _interface_answer(path, body)
+            )
+
+        service, _printed = self.run_interface(head_fails)
+        self.assertEqual(sorted(_sent(r)["sha"] for r in service.requests), sorted([self.head, self.base]))
+        self.assertEqual(self.stored("interface.json")["error"], "quota")
+        base = [r for r in service.requests if _sent(r)["sha"] == self.base][0]
+        self.assertEqual(
+            (self.artifact / "closed" / "interface.base.json").read_bytes(), _interface_answer("", base["body"])[1]
+        )
+
+    def test_no_credentials_store_both_error_documents_and_send_nothing(self):
+        service = _Server(_interface_answer)
+        self.addCleanup(service.close)
+        failure = RuntimeError("getting credentials failed: OSError: no token")
+        with mock.patch.object(remote_features, "_worktree") as worktree, mock.patch("builtins.print"):
+            remote_features.run_interface(service.url, failure, self.env, self.artifact, self.metadata)
+        worktree.assert_not_called()
+        self.assertEqual(service.requests, [])
+        detail = "RuntimeError: getting credentials failed: OSError: no token"
+        for name, sha in (("interface.json", self.head), ("interface.base.json", self.base)):
+            self.assertEqual(
+                self.stored(name), {"repo": "o/r", "sha": sha, "error": "request_failed", "detail": detail}
+            )
+
+    def test_a_base_that_cannot_be_checked_out_is_stored_as_its_error_document(self):
+        with mock.patch.object(remote_features, "_worktree", side_effect=RuntimeError("could not fetch it")):
+            self.run_interface(_interface_answer)
+        self.assertEqual(
+            self.stored("interface.base.json"),
+            {"repo": "o/r", "sha": self.base, "error": "request_failed", "detail": "RuntimeError: could not fetch it"},
+        )
+
+    def test_source_off_sends_nothing(self):
+        self.env["CLOSED_FEATURES_SOURCE"] = "false"
+        service, printed = self.run_interface(_interface_answer)
+        self.assertEqual((service.requests, self.closed()), ([], []))
+        self.assertEqual(printed, ["Interface skipped: source is off for this workflow"])
+
+
+class InterfaceWiringTests(_ServiceCase):
+    def test_the_review_sends_the_interface_its_bearer_and_no_model_key(self):
+        self.env.update(LLM="openai", OPENAI_API_KEY="sk-secret")
+        self.run_service()
+        (call,) = remote_features.run_interface.call_args_list
+        self.assertEqual(call.args[1], {"Authorization": "Bearer ghs_run"})
+        self.assertEqual(call.args[4]["merge_base_sha"], "B")
 
 
 if __name__ == "__main__":

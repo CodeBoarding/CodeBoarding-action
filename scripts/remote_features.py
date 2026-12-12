@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Ask the CodeBoarding service for a pull request's review guide, architecture checks and merge risk.
+"""Ask the CodeBoarding service for a pull request's review guide, architecture checks, merge risk and
+interface, and for the interface of each commit sync analyses (`remote_features.py sync`).
+`remote_features.py interface-request` writes the interface request for a checkout without sending it,
+and `interface-request --limits` the limits it is cut to, for tests run from outside.
 
-Runs after the review analysis. The three requests go out in parallel and independently: any one
+Runs after the review analysis. The four requests go out in parallel and independently: any one
 failing leaves the others alone, and nothing here fails the run. The guide is stored as
 review_guide.json and the architecture envelope as closed/architecture.json in the review artifact,
 including partial, skipped and failed results. The guide's request, exactly as sent, is stored as
@@ -10,6 +13,17 @@ closed/merge_risk.json when the service answered, and nothing is written when it
 only the pull request's title, description and changed files with their patches, never the
 analysis, and neither patches nor description when the workflow turns source off, in which case the
 service answers with size and tests alone and says its checklist did not run.
+
+The interface (what a commit provides to and requires from other repositories) is stored as
+closed/interface.json, the service's answer byte for byte, and the merge base's as
+closed/interface.base.json, copied from the base analysis when that carries the commit's from the same
+extractor.
+Its request sends the component tree (which component holds each file), the repository's newest tag
+names and dependency-evidence.json: the manifests, the import, package and namespace statements and the
+tracked paths the service reads, collected by dependency_evidence.py, never a function body. Sync saves
+the analysed commit's beside the analysis directory, for the baseline commit to carry. When the service
+gives no interface (any refusal or error, a network failure, a request that could not be built), an
+error document is stored in its place (see failed_interface). Without source it is not asked for.
 
 What a request sends
 --------------------
@@ -69,6 +83,8 @@ ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN.
 
 from __future__ import annotations
 
+import argparse
+import base64
 import importlib.util
 import json
 import lzma
@@ -77,19 +93,25 @@ import pickle
 import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlparse
 from urllib.request import Request, urlopen
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # however this script was loaded
+import dependency_evidence  # noqa: E402
+
 # The service's limits on a request, which move with it. A Function URL takes 6 MB, measured after
 # base64, and a compressed body goes through base64 on the way in: 4.5 MB of it arrives, and 5 MB is
 # refused with a 413. Decompressed, the service refuses a feature request over 256 MiB and a problem
 # history request over 32 MiB: MAX_BUNDLE_BYTES and MAX_BRIEFING_BYTES in licensing-aws
-# closed_functions/handler.py.
-MAX_COMPRESSED_BYTES = 4_300_000
+# closed_functions/handler.py. The compressed limit is the one the dependency evidence is defined against
+# too, so it is kept with the evidence.
+MAX_COMPRESSED_BYTES = dependency_evidence.MAX_COMPRESSED_BYTES
 MAX_FEATURE_JSON_BYTES = 256 * 1024 * 1024
 MAX_BRIEFING_JSON_BYTES = 32 * 1024 * 1024
 # Changed files whose contents are sent at both commits; past this a feature reads diffs only.
@@ -137,6 +159,15 @@ MERGE_RISK_UNCHECKED = {
 }
 # The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
 MAX_MARKER_CHARS = 8_000
+# The service parses and calls no model; past this the run stores an error document for the interface.
+INTERFACE_TIMEOUT = 180
+# The newest hundred tag names, one page: the service keeps the versions they release for a package it
+# publishes, and a version a product depends on is a recent one.
+TAGS_QUERY = """
+query($owner:String!,$name:String!){ repository(owner:$owner, name:$name){
+  refs(refPrefix:"refs/tags/", first:100, orderBy:{field:TAG_COMMIT_DATE, direction:DESC}){ nodes{ name } } } }"""
+INTERFACE_NAME = "interface.json"
+INTERFACE_BASE_NAME = "interface.base.json"
 
 
 class Skip(Exception):
@@ -181,12 +212,18 @@ def _github(
         return response.read()
 
 
+def _error_body(error: HTTPError) -> dict:
+    """An error answer's JSON body, or {} when it has none. The body can be read once."""
+    try:
+        body = json.loads(error.read())
+    except (ValueError, AttributeError, OSError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
 def _error_message(error: HTTPError) -> str:
     """The `message` of an error answer's JSON body, or "" when it has none."""
-    try:
-        return str(json.loads(error.read()).get("message") or "")
-    except (ValueError, AttributeError, OSError):
-        return ""
+    return str(_error_body(error).get("message") or "")
 
 
 def _github_json(path: str):
@@ -641,16 +678,21 @@ def _bearer(env: dict) -> dict[str, str]:
 # --- Requests -------------------------------------------------------------------------------------
 
 
-def _post(url: str, body: bytes, headers: dict[str, str], timeout: int = 600) -> dict:
+def _send(url: str, body: bytes, headers: dict[str, str], timeout: int) -> bytes:
+    """The answer's bytes as the service sent them; an error answer raises HTTPError."""
     request = Request(
         url,
         data=body,
         headers={**headers, "Content-Type": "application/x-xz", "User-Agent": "codeboarding-action"},
         method="POST",
     )
+    with urlopen(request, timeout=timeout) as response:  # nosec B310 - service URL from workflow configuration
+        return response.read()
+
+
+def _post(url: str, body: bytes, headers: dict[str, str], timeout: int = 600) -> dict:
     try:
-        with urlopen(request, timeout=timeout) as response:  # nosec B310 - service URL from workflow configuration
-            return json.loads(response.read())
+        return json.loads(_send(url, body, headers, timeout))
     except HTTPError as error:
         reason = f"the service answered {error.code}: {_error_message(error) or error.reason}"
         if error.code == 402:
@@ -880,6 +922,184 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
         print(f"::notice::merge-risk {'skipped' if isinstance(error, Skip) else 'failed'}: {error}")
 
 
+# --- Interface ------------------------------------------------------------------------------------
+
+
+def interface_request(repo: str, sha: str, tags: list[str] | None, checkout: Path, analysis_path: Path) -> tuple:
+    """The interface request for the commit checked out at `checkout`, before it is encoded, and the dependency
+    evidence it carries, cut until the request as sent fits the service's limits. When the analysis alone is
+    over them, encoding says so."""
+
+    # The service reads only which component holds each file, so the rest of the analysis stays here.
+    root, sub_analyses = read_analysis(analysis_path)
+
+    def components(scope) -> list[dict]:
+        return [
+            {
+                "component_id": component.component_id,
+                "file_methods": [{"file_path": group.file_path} for group in component.file_methods],
+                "components": (
+                    components(sub_analyses[component.component_id]) if component.component_id in sub_analyses else []
+                ),
+            }
+            for component in scope.components
+        ]
+
+    analysis = json.dumps({"components": components(root)})
+
+    def request(evidence: dict) -> dict:
+        files = {"analysis.json": analysis, "dependency-evidence.json": json.dumps(evidence, separators=(",", ":"))}
+        return {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags}), "files": files}
+
+    evidence = dependency_evidence.collect(checkout, lambda evidence: dependency_evidence.fits(request(evidence)))
+    return request(evidence), evidence
+
+
+def repository_tags(env: dict) -> list[str] | None:
+    """The repository's newest hundred tag names, sorted, so an unchanged repository sends the same list.
+    None when GitHub does not give them: the request then says nothing about releases, where an empty
+    list would say there are none."""
+    owner, name = env["REPOSITORY"].split("/", 1)
+    url = env.get("GITHUB_GRAPHQL_URL") or f"{env.get('GITHUB_API_URL', 'https://api.github.com')}/graphql"
+    payload = {"query": TAGS_QUERY, "variables": {"owner": owner, "name": name}}
+    try:
+        answer = json.loads(_github(url, method="POST", payload=payload, token=env["GITHUB_TOKEN"]))
+        return sorted(ref["name"] for ref in answer["data"]["repository"]["refs"]["nodes"])
+    except Exception as error:
+        print(f"Interface: sending no tags, reading them failed: {type(error).__name__}: {error}")
+        return None
+
+
+def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: str, analysis_path: Path, tags) -> bytes:
+    """The interface.json of the commit checked out at `checkout`, as the bytes the service answered, which
+    are the same for an unchanged repository. An error answer raises HTTPError, for failed_interface."""
+    body, evidence = interface_request(env["REPOSITORY"], sha, tags, checkout, analysis_path)
+    data = _encode(body, dependency_evidence.MAX_JSON_BYTES, "request", dependency_evidence.PRESET)
+    if left_out := evidence["left_out"]:
+        shown = ", ".join(left_out[:5]) + (", ..." if len(left_out) > 5 else "")
+        total = len(evidence["paths"])
+        print(f"Interface: {len(left_out)} of {total} paths' evidence left out of {sha[:7]}'s request: {shown}")
+    answer = _send(f"{service_url.rstrip('/')}/v1/interface", data, headers, INTERFACE_TIMEOUT)
+    if not is_interface(json.loads(answer), sha):
+        raise ValueError(f"the service returned no interface of {sha[:7]}")
+    return answer
+
+
+def is_interface(document, sha: str) -> bool:
+    """Whether `document` is an interface of `sha`, and not the error document stored when there was none."""
+    return isinstance(document, dict) and isinstance(document.get("extractor"), str) and document.get("sha") == sha
+
+
+def failed_interface(repo: str, sha: str, error: Exception) -> bytes:
+    """The error document stored in place of the interface of `sha` that the service did not give, after one
+    line in the log: {"repo", "sha", "error", "detail"}, where `error` is the service's own code when its
+    answer named one (too_many_entries, over_budget, ...) and request_failed for anything else (another error
+    answer, a network failure, a request that could not be built), and `detail` is one line for people.
+    too_many_entries alone also carries the service's `family`, after `error`, for readers to name it. A
+    refused caller and a request not sent (Skip: too large, no token) are a plain line, the rest a notice."""
+    code, detail = "request_failed", str(error) if isinstance(error, Skip) else f"{type(error).__name__}: {error}"
+    family = {}
+    if isinstance(error, HTTPError):
+        body = _error_body(error)
+        named = body.get("error") if isinstance(body.get("error"), str) else ""
+        code = named or code
+        if named == "too_many_entries":
+            family = {"family": body.get("family") if isinstance(body.get("family"), str) else ""}
+            detail = f"too many {family['family']} entries to read (the service answered {error.code})"
+        else:
+            detail = f"the service answered {error.code}: {body.get('message') or named or error.reason}"
+    detail = " ".join(detail.split())
+    quiet = isinstance(error, Skip) or isinstance(error, HTTPError) and error.code in (401, 402, 403, 404)
+    print(f"{'' if quiet else '::notice::'}Interface of {sha[:7]} failed, storing its error document: {code}: {detail}")
+    return json.dumps({"repo": repo, "sha": sha, "error": code, **family, "detail": detail}).encode()
+
+
+@contextmanager
+def _worktree(env: dict, sha: str):
+    """A checkout of `sha`: the merge base's that review-generate-baseline.sh left, when it is at that
+    commit and unchanged, or else a worktree of the checkout, fetched first when the shallow checkout does
+    not hold the commit."""
+    left = Path(env.get("RUNNER_TEMP") or tempfile.gettempdir()) / "codeboarding-review" / "base"
+    if left.is_dir():
+        git_left = ["git", "-C", str(left)]
+        head = subprocess.run([*git_left, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        if head == sha and not subprocess.run([*git_left, "diff", "--quiet", "HEAD"], capture_output=True).returncode:
+            yield left
+            return
+    git = ["git", "-C", env["CHECKOUT_DIR"]]
+    if subprocess.run([*git, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode:
+        auth = base64.b64encode(f"x-access-token:{env['GITHUB_TOKEN']}".encode()).decode()
+        remote = f"{env.get('GITHUB_SERVER_URL', 'https://github.com').rstrip('/')}/{env['REPOSITORY']}.git"
+        # The header goes in the environment, never the command line an error would print.
+        config = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader"}
+        config["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
+        fetch = [*git, "fetch", "-q", "--depth=1", remote, sha]
+        if subprocess.run(fetch, env={**os.environ, **config}, capture_output=True, timeout=300).returncode:
+            raise RuntimeError(f"could not fetch {sha[:7]}")
+    path = Path(tempfile.mkdtemp(prefix="codeboarding-interface-", dir=env.get("RUNNER_TEMP")))
+    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(path), sha], capture_output=True, check=True)
+    try:
+        yield path
+    finally:
+        subprocess.run([*git, "worktree", "remove", "--force", str(path)], capture_output=True)
+
+
+def run_interface(service_url: str, headers: dict | Exception, env: dict, artifact: Path, metadata: dict) -> None:
+    """The interface at the head, saved as closed/interface.json, and at the merge base as
+    closed/interface.base.json: a copy of the one the base analysis carries when it is that commit's from the
+    head's extractor (sync saves it there), else read from the service. Each that the service does not give
+    is saved as its error document (failed_interface), and an error document is never copied, so a failed
+    head reads the base from the service. `headers` is the error that kept the run from getting them when it
+    could not: then both are that error's documents. Without source neither is asked for."""
+    if not source_allowed(env):
+        print("Interface skipped: source is off for this workflow")
+        return
+    repo, closed = env["REPOSITORY"], artifact / "closed"
+    try:
+        tags = repository_tags(env)
+        head_sha = metadata["head_sha"]
+        head_analysis, base_analysis = Path(env["HEAD_ANALYSIS_PATH"]), Path(env["BASE_ANALYSIS_PATH"])
+        extractor = None
+        try:
+            if isinstance(headers, Exception):
+                raise headers
+            head = interface(service_url, headers, env, Path(env["CHECKOUT_DIR"]), head_sha, head_analysis, tags)
+            extractor = json.loads(head)["extractor"]
+        except Exception as error:
+            head = failed_interface(repo, head_sha, error)
+        closed.mkdir(parents=True, exist_ok=True)
+        (closed / INTERFACE_NAME).write_bytes(head)
+        if extractor:
+            print(f"Interface: saved closed/{INTERFACE_NAME}.")
+        base_sha = metadata.get("merge_base_sha") or metadata.get("base_sha")
+        if not base_sha:
+            print("Base interface skipped: the review's metadata names no merge base")
+            return
+        try:
+            base = (base_analysis.parent / INTERFACE_NAME).read_bytes()
+            saved = json.loads(base)
+        except (OSError, ValueError):
+            saved = None
+        if extractor and is_interface(saved, base_sha) and saved["extractor"] == extractor:
+            source = "copied from the baseline"
+        else:
+            try:
+                if isinstance(headers, Exception):
+                    raise headers
+                with _worktree(env, base_sha) as checkout:
+                    base = interface(service_url, headers, env, checkout, base_sha, base_analysis, tags)
+            except Exception as error:
+                base, source = failed_interface(repo, base_sha, error), None
+            else:
+                source = f"the baseline had no interface of {base_sha[:7]}"
+                source += f" from {extractor}" if extractor else ""
+        (closed / INTERFACE_BASE_NAME).write_bytes(base)
+        if source:
+            print(f"Interface: saved closed/{INTERFACE_BASE_NAME}: {source}.")
+    except Exception as error:  # writing failed, or the metadata names no head: nothing to describe
+        print(f"::notice::interface failed: {type(error).__name__}: {error}")
+
+
 def _guide_and_architecture(pool, service_url: str, ctx: dict, headers: dict, env: dict, artifact: Path) -> dict:
     """Collect the analysis once, ask for the guide and architecture side by side, and return
     architecture's envelope, which records why when neither request went out."""
@@ -911,16 +1131,19 @@ def main(env: dict | None = None) -> int:
         try:
             # The run's own provider for every feature: its model decides, and its code reaches no
             # other model. Headers that cannot be built fail them all rather than fall back to ours.
-            headers = {**_bearer(env), **model_headers(env)}
+            bearer = _bearer(env)
+            headers = {**bearer, **model_headers(env)}
         except Exception as error:  # every request needs them, so each feature says it did not run
             reason = f"getting credentials failed: {type(error).__name__}: {error}"
             print(f"::notice::merge-risk failed: {reason}")
             print(f"::notice::review-guide failed: {reason}")
+            run_interface(service_url, RuntimeError(reason), env, artifact, metadata)
             architecture = _no_architecture(ctx, "failed", reason)
         else:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                # Before collecting the analysis, which merge risk does not need.
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                # Before collecting the analysis, which neither needs. The interface calls no model.
                 pool.submit(run_merge_risk, service_url, ctx, headers, env, artifact)
+                pool.submit(run_interface, service_url, bearer, env, artifact, metadata)
                 architecture = _guide_and_architecture(pool, service_url, ctx, headers, env, artifact)
         path = artifact / "closed" / "architecture.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -932,5 +1155,98 @@ def main(env: dict | None = None) -> int:
     return 0
 
 
+def sync(env: dict | None = None) -> int:
+    """Sync's entry: the interface of the analysed commit, written beside the analysis directory for the
+    baseline commit to carry, and into the staged base analysis that reviews forking there fetch. Never in
+    the analysis directory itself: a state directory seeds later runs, which describe other commits. Only
+    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. The step output
+    `interface` says what happened: `read`, `off` when the workflow turned it off, or `failed` when it tried
+    and got none (a refusal, a missing route, a request too large and an outage alike), in which case the
+    error document (failed_interface) is saved in its place. Delivery stores one too on `failed` with no file,
+    or with no output at all, after a crash. Always exits 0."""
+    env = dict(os.environ if env is None else env)
+    service_url = env.get("CLOSED_FUNCTIONS_URL", "").strip()
+    state = "off"
+    if service_url and not source_allowed(env):
+        print("Interface skipped: source is off for this workflow")
+    elif service_url:
+        state = "failed"
+        try:
+            checkout, analysis_dir = Path(env["CHECKOUT_DIR"]), Path(env["ANALYSIS_DIR"])
+            sha = env["ANALYZED_SHA"]
+            try:
+                if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL") or not env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
+                    raise Skip("the job cannot mint an OIDC token; add `id-token: write` to its permissions")
+                answer = interface(
+                    service_url, _bearer(env), env, checkout, sha, analysis_dir / "analysis.json", repository_tags(env)
+                )
+            except Exception as error:
+                answer = failed_interface(env["REPOSITORY"], sha, error)
+            else:
+                state = "read"
+            stage = [Path(env["STAGE_DIR"]) / "base"] if env.get("STAGE_DIR") else []
+            for directory in [analysis_dir.parent, *stage]:
+                if directory.is_dir():
+                    (directory / INTERFACE_NAME).write_bytes(answer)
+            if state == "read":
+                print(f"Interface: saved {INTERFACE_NAME} of {sha[:7]}.")
+        except Exception as error:  # nothing saved: delivery stores the error document
+            state = "failed"
+            print(f"::notice::interface failed: {type(error).__name__}: {error}")
+    if env.get("GITHUB_OUTPUT"):
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.write(f"interface={state}\n")
+    return 0
+
+
+def interface_limits() -> dict:
+    """The limits the collector and the service must share (SPEC §4, Limits)."""
+    return {
+        "max_compressed_bytes": dependency_evidence.MAX_COMPRESSED_BYTES,
+        "max_json_bytes": dependency_evidence.MAX_JSON_BYTES,
+        "max_path_chars": dependency_evidence.MAX_PATH_CHARS,
+        "manifests": sorted(dependency_evidence.MANIFEST_NAMES),
+        "lockfiles": sorted(dependency_evidence.LOCKFILE_NAMES),
+        "code": sorted(dependency_evidence.CODE),
+        "test_paths": dependency_evidence.TESTS.pattern,
+    }
+
+
+def interface_request_command(argv: list[str]) -> int:
+    """`interface-request <checkout> --repo <owner/name> --sha <sha> [--tags <tags.json>] [--analysis
+    <analysis.json>]` writes the request POST /v1/interface would get for that checkout, before compression,
+    and `interface-request --limits` the limits (SPEC §4). JSON on stdout and exit 0; a refusal is written
+    as {"error": ...} and exits 1. Whatever the code prints on the way goes to stderr."""
+    parser = argparse.ArgumentParser(prog="remote_features.py interface-request")
+    parser.add_argument("checkout", nargs="?", type=Path)
+    parser.add_argument("--repo")
+    parser.add_argument("--sha")
+    parser.add_argument("--tags", type=Path, help="a JSON list of tag names; without it the request has no tags")
+    parser.add_argument("--analysis", type=Path, help="default: <checkout>/.codeboarding/analysis.json")
+    parser.add_argument("--limits", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        with redirect_stdout(sys.stderr):
+            if args.limits:
+                document = interface_limits()
+            else:
+                if not (args.checkout and args.repo and args.sha):
+                    raise ValueError("a checkout, --repo and --sha are required")
+                tags = None if args.tags is None else json.loads(args.tags.read_text(encoding="utf-8"))
+                if tags is not None and not (isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)):
+                    raise ValueError("--tags must hold a JSON list of tag names")
+                analysis = args.analysis or args.checkout / ".codeboarding" / "analysis.json"
+                document, _evidence = interface_request(args.repo, args.sha, tags, args.checkout, analysis)
+                # Refused as a run would refuse it.
+                _encode(document, dependency_evidence.MAX_JSON_BYTES, "request", dependency_evidence.PRESET)
+        status = 0
+    except Exception as error:
+        document, status = {"error": f"{type(error).__name__}: {error}"}, 1
+    sys.stdout.write(json.dumps(document, indent=2) + "\n")
+    return status
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:2] == ["interface-request"]:
+        sys.exit(interface_request_command(sys.argv[2:]))
+    sys.exit(sync() if sys.argv[1:] == ["sync"] else main())
