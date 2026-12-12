@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The facts of a checkout that the interface is read from (`facts.json` v1), collected on the runner.
+"""The dependency evidence of a checkout that the interface is read from (`dependency-evidence.json`),
+collected on the runner.
 
 The service's /v1/interface rules read what a repository publishes and depends on from its manifests,
 lockfiles and install steps, what its code imports from its import-like statements, and which modules a
@@ -8,8 +9,7 @@ whole, every import, package and namespace statement and every install line with
 every tracked path. Function bodies never leave the runner, and a large repository fits: 10,000 to 17,000
 files measured 0.6 to 0.8 MB of xz.
 
-    {"version": 1,
-     "paths": ["every kept tracked path, sorted"],
+    {"paths": ["every kept tracked path, sorted"],
      "manifests": {"path": "the file's full text"},
      "statements": {"path": [[line, "statement text"], ...]},
      "left_out": ["paths whose manifest text or statements were not sent, sorted"]}
@@ -17,7 +17,8 @@ files measured 0.6 to 0.8 MB of xz.
 - Only what `git ls-files` lists is read. A file that is not UTF-8, a symlink or under a symlinked folder
   is skipped as if absent, and so is a path the service would refuse (carried) and everything under a
   vendored folder (VENDORED).
-- A test path (TESTS) sends its path and nothing else.
+- A test path (TESTS) sends its path and nothing else, and so does a file named `setup.py` at any depth: its
+  path marks a Python project, and running code is the only way to read what it declares.
 - Manifests are found by name (MANIFESTS). A lockfile in an example folder belongs to no product and is not
   sent at all.
 - Statements are read from code (CODE): Python's with its own parser, and the others with a scanner that
@@ -27,11 +28,11 @@ files measured 0.6 to 0.8 MB of xz.
   counts them. A file whose statements cannot be read is listed in `left_out`.
 - A manifest over MAX_MANIFEST_BYTES, and a code or step file over MAX_PROGRAM_BYTES, is not read and is
   listed in `left_out`.
-- The request that carries the facts fits both of the service's limits (fits). When it does not,
+- The request that carries the evidence fits both of the service's limits (fits). When it does not,
   statements go one file at a time and then manifests, each in reverse path order, and every path that
   went is listed in `left_out`, so the service can tell a cut interface from a whole one.
 
-Run as `interface_facts.py <checkout>` to print a checkout's facts.
+Run as `dependency_evidence.py <checkout>` to print a checkout's evidence.
 """
 
 from __future__ import annotations
@@ -48,12 +49,12 @@ from bisect import bisect_right
 from collections.abc import Callable
 from pathlib import Path
 
-# The service's limits on the request that carries the facts, measured on it as sent: its JSON, and that
+# The service's limits on the request that carries the evidence, measured on it as sent: its JSON, and that
 # compressed with xz. The service holds a request to the same two numbers; remote_features.py holds every
 # request to the compressed one.
 MAX_COMPRESSED_BYTES = 4_300_000
 MAX_JSON_BYTES = 67_108_864
-# The service refuses a whole request with a longer path, so the facts carry none.
+# The service refuses a whole request with a longer path, so the evidence carries none.
 MAX_PATH_CHARS = 4096
 # The xz preset the interface request is measured and compressed at: fast, and never smaller than what a
 # higher preset gives.
@@ -101,6 +102,8 @@ def _by_name(names: tuple[str, ...]) -> re.Pattern:
 
 
 MANIFESTS = _by_name(MANIFEST_NAMES)
+# setup.py sends its path only: the path marks a Python project, and only running the file reads what it declares.
+SETUP_PY = _by_name(("setup.py",))
 LOCKFILES = _by_name(LOCKFILE_NAMES)
 EXAMPLES = re.compile(r"(^|/)examples?/")
 # Programs that install things, whose install lines the service's install-step rule reads: by file name at
@@ -137,13 +140,13 @@ def fits(request: dict) -> bool:
 
 
 def carried(name: str) -> bool:
-    """Whether the facts can carry this path: relative and normalised, no backslash, and no longer than
+    """Whether the evidence can carry this path: relative and normalised, no backslash, and no longer than
     MAX_PATH_CHARS, since the service refuses the whole request for any other."""
     return 0 < len(name) <= MAX_PATH_CHARS and "\\" not in name and not {"", ".", ".."} & set(name.split("/"))
 
 
 def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dict:
-    """The facts of the git checkout at `checkout`, cut until `within` them is true: by default, until a
+    """The evidence of the git checkout at `checkout`, cut until `within` them is true: by default, until a
     request that carries nothing else fits."""
     listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z"], capture_output=True, check=True).stdout
     names = set()
@@ -165,9 +168,9 @@ def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dic
                 break
         if path.is_symlink() or not path.is_file():  # a symlink, under one, or deleted from the worktree
             continue
-        test = bool(TESTS.search(name))
-        manifest = not test and bool(MANIFESTS.search(name)) and not (LOCKFILES.search(name) and EXAMPLES.search(name))
-        program = not test and (bool(STEP_FILES.search(name)) or name.endswith(CODE) and not name.endswith(NOT_CODE))
+        read = not (TESTS.search(name) or SETUP_PY.search(name))  # else its path is all it sends
+        manifest = read and bool(MANIFESTS.search(name)) and not (LOCKFILES.search(name) and EXAMPLES.search(name))
+        program = read and (bool(STEP_FILES.search(name)) or name.endswith(CODE) and not name.endswith(NOT_CODE))
         cap = MAX_MANIFEST_BYTES if manifest else MAX_PROGRAM_BYTES if program else None
         too_large = cap is not None and path.stat().st_size > cap
         text = _utf8(path, keep=cap is not None and not too_large)
@@ -181,13 +184,16 @@ def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dic
         elif program:
             try:
                 found = _statements(name, text)
-            except Exception:  # RecursionError on a deeply nested file, say: one file never fails the facts
+            except Exception:  # RecursionError on a deeply nested file, say: one file never fails the evidence
                 left_out.append(name)
                 continue
             if found:
                 statements[name] = found
-    facts = {"version": 1, "paths": paths, "manifests": manifests, "statements": statements, "left_out": left_out}
-    return fit(facts, within or (lambda candidate: fits({"facts.json": json.dumps(candidate, separators=(",", ":"))})))
+    evidence = {"paths": paths, "manifests": manifests, "statements": statements, "left_out": left_out}
+    return fit(
+        evidence,
+        within or (lambda candidate: fits({"dependency-evidence.json": json.dumps(candidate, separators=(",", ":"))})),
+    )
 
 
 def _utf8(path: Path, keep: bool) -> str | None:
@@ -207,24 +213,24 @@ def _utf8(path: Path, keep: bool) -> str | None:
     return "".join(parts)
 
 
-def fit(facts: dict, within: Callable[[dict], bool]) -> dict:
-    """`facts`, or when `within` them is false, the fewest drops that make it true: a file's statements, then
+def fit(evidence: dict, within: Callable[[dict], bool]) -> dict:
+    """`evidence`, or when `within` them is false, the fewest drops that make it true: a file's statements, then
     a manifest's text, each in reverse path order. Every path dropped joins `left_out`. The cut is found by
-    halving, since every drop makes the facts smaller, so a repository of 20,000 files is measured some
+    halving, since every drop makes the evidence smaller, so a repository of 20,000 files is measured some
     fifteen times at most. When not even every drop is enough, all of them."""
-    if within(facts):
-        return facts
-    order = [("statements", path) for path in sorted(facts["statements"], reverse=True)]
-    order += [("manifests", path) for path in sorted(facts["manifests"], reverse=True)]
+    if within(evidence):
+        return evidence
+    order = [("statements", path) for path in sorted(evidence["statements"], reverse=True)]
+    order += [("manifests", path) for path in sorted(evidence["manifests"], reverse=True)]
 
     def without(count: int) -> dict:
         dropped = set(order[:count])
         kept = {
-            field: {path: value for path, value in facts[field].items() if (field, path) not in dropped}
+            field: {path: value for path, value in evidence[field].items() if (field, path) not in dropped}
             for field in ("manifests", "statements")
         }
-        left_out = sorted({*facts["left_out"], *(path for _, path in dropped)})
-        return {"version": facts["version"], "paths": facts["paths"], **kept, "left_out": left_out}
+        left_out = sorted({*evidence["left_out"], *(path for _, path in dropped)})
+        return {"paths": evidence["paths"], **kept, "left_out": left_out}
 
     low, high = 0, len(order)  # dropping `low` is not within; dropping `high` is the most there is
     if not within(without(high)):

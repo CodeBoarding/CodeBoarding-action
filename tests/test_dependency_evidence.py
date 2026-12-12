@@ -1,4 +1,4 @@
-"""Unit tests for interface_facts.py: which tracked files count, the manifests, the statements per language,
+"""Unit tests for dependency_evidence.py: which tracked files count, the manifests, the statements per language,
 the fit to both of the request's limits and the same bytes for the same checkout."""
 
 import json
@@ -13,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 
-import interface_facts  # noqa: E402
+import dependency_evidence  # noqa: E402
 
 
 # The fixture's git reads no configuration of the machine it runs on (a global excludes file, autocrlf).
@@ -33,7 +33,7 @@ def _checkout(files: dict, root: Path) -> Path:
 
 
 def _statements(name: str, text: str) -> list[list]:
-    return interface_facts._statements(name, text)
+    return dependency_evidence._statements(name, text)
 
 
 class CollectTests(unittest.TestCase):
@@ -61,8 +61,7 @@ class CollectTests(unittest.TestCase):
             "web/yarn.lock",
         ]
         others = ["README.md", "src/data.json", "deploy.cfg", "src/types.d.ts", "web/app.min.js", "docs/x.py"]
-        # setup.py is a program: its path marks a Python project, and nothing is read from it.
-        others += ["setup.py", "a/build/lib/a.py", "src/com/acme/build/B.java", "examples/demo/pyproject.toml"]
+        others += ["a/build/lib/a.py", "src/com/acme/build/B.java", "examples/demo/pyproject.toml"]
         # Step files send their install lines, which these have none of.
         others += [".circleci/config.yml", ".github/workflows/ci.yml", "Dockerfile.dev", "Jenkinsfile", "run.sh"]
         others.append("deep/.github/workflows/not-ci.yml")  # workflows count only where GitHub reads them
@@ -73,30 +72,40 @@ class CollectTests(unittest.TestCase):
         vendored += ["third_party/t/package.json", "pkg/site-packages/s.py", "bower_components/b.js", "venv/v.py"]
         files = {name: "{}" for name in manifests + others + vendored}
         files["tests/test_a.py"] = "import x\n"
-        files["back\\slash.py"] = "import y\n"  # no path the facts carry has a backslash
+        files["back\\slash.py"] = "import y\n"  # no path the evidence carries has a backslash
         files["binary.py"] = b"\xff\xfe"
         root = _checkout(files, self.root)
         (root / "link.py").symlink_to(root / "README.md")
         (root / "linked").symlink_to(root / "src", target_is_directory=True)
         subprocess.run(["git", "-C", str(root), "add", "link.py", "linked"], check=True, env=_GIT_ENV)
         (root / "untracked.py").write_text("import x\n")
-        facts = interface_facts.collect(root)
-        self.assertEqual(facts["paths"], sorted(manifests + others + ["tests/test_a.py"]))
-        self.assertEqual(sorted(facts["manifests"]), sorted(manifests + ["examples/demo/pyproject.toml"]))
-        self.assertEqual((facts["version"], facts["left_out"], facts["statements"]), (1, [], {}))
+        evidence = dependency_evidence.collect(root)
+        self.assertEqual(evidence["paths"], sorted(manifests + others + ["tests/test_a.py"]))
+        self.assertEqual(sorted(evidence["manifests"]), sorted(manifests + ["examples/demo/pyproject.toml"]))
+        self.assertEqual((evidence["left_out"], evidence["statements"]), ([], {}))
+        self.assertEqual(sorted(evidence), ["left_out", "manifests", "paths", "statements"], "no version of its own")
+
+    def test_setup_py_at_any_depth_sends_its_path_and_nothing_else(self):
+        # Its path marks a Python project; only running it would read what it declares.
+        files = {"setup.py": "import setuptools\n", "pkg/setup.py": "from setuptools import setup\n"}
+        files |= {"my_setup.py": "import x\n", "setup.pyi": "import y\n"}
+        evidence = dependency_evidence.collect(_checkout(files, self.root))
+        self.assertEqual(evidence["paths"], sorted(files))
+        self.assertEqual(evidence["statements"], {"my_setup.py": [[1, "import x"]]})
+        self.assertEqual((evidence["manifests"], evidence["left_out"]), ({}, []))
 
     def test_a_path_the_service_would_refuse_is_skipped_as_if_absent(self):
         # A path this long cannot be made on every file system, so the rule collect applies is asked directly.
         longest = "a/" * 2047 + "bc"
-        self.assertEqual(len(longest), interface_facts.MAX_PATH_CHARS)
-        self.assertTrue(interface_facts.carried(longest))
-        self.assertTrue(interface_facts.carried("src/a.py"))
+        self.assertEqual(len(longest), dependency_evidence.MAX_PATH_CHARS)
+        self.assertTrue(dependency_evidence.carried(longest))
+        self.assertTrue(dependency_evidence.carried("src/a.py"))
         for name in (longest + "d", "back\\slash.py", "", "/a.py", "a//b.py", "./a.py", "a/../b.py", "a/"):
-            self.assertFalse(interface_facts.carried(name), name)
+            self.assertFalse(dependency_evidence.carried(name), name)
         root = _checkout({"back\\slash.py": "import y\n", "a.py": "import x\n"}, self.root)
-        with mock.patch.object(interface_facts, "MAX_PATH_CHARS", 4):
-            facts = interface_facts.collect(root)
-        self.assertEqual((facts["paths"], facts["statements"]), (["a.py"], {"a.py": [[1, "import x"]]}))
+        with mock.patch.object(dependency_evidence, "MAX_PATH_CHARS", 4):
+            evidence = dependency_evidence.collect(root)
+        self.assertEqual((evidence["paths"], evidence["statements"]), (["a.py"], {"a.py": [[1, "import x"]]}))
 
     def test_a_manifest_or_program_over_its_limit_is_a_path_left_out_and_never_read_whole(self):
         big_import = "import " + "x" * 20 + "\n"
@@ -104,41 +113,42 @@ class CollectTests(unittest.TestCase):
         files |= {"Dockerfile": "RUN pip install " + "x" * 20, "tests/big_test.py": big_import}
         root = _checkout(files, self.root)
         with (
-            mock.patch.object(interface_facts, "MAX_MANIFEST_BYTES", 10),
-            mock.patch.object(interface_facts, "MAX_PROGRAM_BYTES", 10),
-            mock.patch.object(interface_facts, "_utf8", wraps=interface_facts._utf8) as read,
+            mock.patch.object(dependency_evidence, "MAX_MANIFEST_BYTES", 10),
+            mock.patch.object(dependency_evidence, "MAX_PROGRAM_BYTES", 10),
+            mock.patch.object(dependency_evidence, "_utf8", wraps=dependency_evidence._utf8) as read,
         ):
-            facts = interface_facts.collect(root)
-        self.assertEqual(facts["paths"], sorted(files))
-        self.assertEqual(facts["left_out"], ["Dockerfile", "big.py", "package-lock.json"], "a test path sends nothing")
+            evidence = dependency_evidence.collect(root)
+        self.assertEqual(evidence["paths"], sorted(files))
+        left_out = ["Dockerfile", "big.py", "package-lock.json"]
+        self.assertEqual(evidence["left_out"], left_out, "a test path sends nothing")
         self.assertEqual(
-            (facts["manifests"], facts["statements"]), ({"package.json": "{}"}, {"small.py": [[1, "import y"]]})
+            (evidence["manifests"], evidence["statements"]), ({"package.json": "{}"}, {"small.py": [[1, "import y"]]})
         )
         kept = {call.args[0].name: call.kwargs["keep"] for call in read.call_args_list}
         self.assertEqual([kept[name] for name in ("package-lock.json", "big.py", "Dockerfile")], [False] * 3)
 
     def test_the_request_fits_both_limits_as_sent_escaping_included(self):
-        # Each quote is two bytes in facts.json and four once facts.json is a string inside the request.
-        facts = {"version": 1, "paths": ["package.json"], "manifests": {"package.json": '"' * 1000}}
-        facts |= {"statements": {}, "left_out": []}
+        # Each quote is two bytes in the evidence and four once the evidence is a string inside the request.
+        evidence = {"paths": ["package.json"], "manifests": {"package.json": '"' * 1000}}
+        evidence |= {"statements": {}, "left_out": []}
 
         def within(candidate: dict) -> bool:
-            return interface_facts.fits({"facts.json": json.dumps(candidate, separators=(",", ":"))})
+            return dependency_evidence.fits({"dependency-evidence.json": json.dumps(candidate, separators=(",", ":"))})
 
-        alone = len(json.dumps(facts, separators=(",", ":")))
-        with mock.patch.object(interface_facts, "MAX_JSON_BYTES", alone + 100):
-            self.assertEqual(interface_facts.fit(facts, within)["left_out"], ["package.json"])
-        with mock.patch.object(interface_facts, "MAX_JSON_BYTES", 2 * alone + 100):
-            self.assertIs(interface_facts.fit(facts, within), facts)
-            with mock.patch.object(interface_facts, "MAX_COMPRESSED_BYTES", 10):
-                self.assertEqual(interface_facts.fit(facts, within)["left_out"], ["package.json"])
+        alone = len(json.dumps(evidence, separators=(",", ":")))
+        with mock.patch.object(dependency_evidence, "MAX_JSON_BYTES", alone + 100):
+            self.assertEqual(dependency_evidence.fit(evidence, within)["left_out"], ["package.json"])
+        with mock.patch.object(dependency_evidence, "MAX_JSON_BYTES", 2 * alone + 100):
+            self.assertIs(dependency_evidence.fit(evidence, within), evidence)
+            with mock.patch.object(dependency_evidence, "MAX_COMPRESSED_BYTES", 10):
+                self.assertEqual(dependency_evidence.fit(evidence, within)["left_out"], ["package.json"])
 
     def test_a_file_whose_statements_cannot_be_read_is_left_out_and_the_rest_is_sent(self):
         root = _checkout({"A.java": "import a.B;\n", "b.py": "import c\n"}, self.root)
-        with mock.patch.object(interface_facts, "_jvm", side_effect=IndexError("a scanner bug")):
-            facts = interface_facts.collect(root)
-        self.assertEqual((facts["paths"], facts["left_out"]), (["A.java", "b.py"], ["A.java"]))
-        self.assertEqual(facts["statements"], {"b.py": [[1, "import c"]]})
+        with mock.patch.object(dependency_evidence, "_jvm", side_effect=IndexError("a scanner bug")):
+            evidence = dependency_evidence.collect(root)
+        self.assertEqual((evidence["paths"], evidence["left_out"]), (["A.java", "b.py"], ["A.java"]))
+        self.assertEqual(evidence["statements"], {"b.py": [[1, "import c"]]})
 
     def test_manifest_and_statement_text_keep_their_line_ends_and_byte_order_mark(self):
         root = _checkout(
@@ -149,10 +159,10 @@ class CollectTests(unittest.TestCase):
             },
             self.root,
         )
-        facts = interface_facts.collect(root)
-        self.assertEqual(facts["manifests"], {"package.json": '\ufeff{\r\n  "name": "a"\r\n}\r\n'})
+        evidence = dependency_evidence.collect(root)
+        self.assertEqual(evidence["manifests"], {"package.json": '\ufeff{\r\n  "name": "a"\r\n}\r\n'})
         self.assertEqual(
-            facts["statements"],
+            evidence["statements"],
             {"a.ts": [[1, 'import {\r\n  x,\r\n} from "y";']], "b.py": [[1, "from y import (\r\n    x,\r\n)"]]},
         )
 
@@ -182,7 +192,7 @@ class CollectTests(unittest.TestCase):
 
     def test_the_same_checkout_gives_the_same_bytes_and_no_statement_no_key(self):
         root = _checkout({"b.ts": "import x from 'y'\n", "a.py": "x = 1\n", "c.min.js": "require('z')"}, self.root)
-        first, second = interface_facts.collect(root), interface_facts.collect(root)
+        first, second = dependency_evidence.collect(root), dependency_evidence.collect(root)
         self.assertEqual(json.dumps(first, sort_keys=True), json.dumps(second, sort_keys=True))
         self.assertEqual(first["statements"], {"b.ts": [[1, "import x from 'y'"]]})
 
@@ -393,8 +403,8 @@ class TestPathTests(unittest.TestCase):
             "src/OrderTest.java\n",
             "tests\n/a.py",
         ]
-        self.assertEqual([p for p in tests if not interface_facts.TESTS.search(p)], [])
-        self.assertEqual([p for p in code if interface_facts.TESTS.search(p)], [])
+        self.assertEqual([p for p in tests if not dependency_evidence.TESTS.search(p)], [])
+        self.assertEqual([p for p in code if dependency_evidence.TESTS.search(p)], [])
 
 
 class FitTests(unittest.TestCase):
@@ -408,14 +418,14 @@ class FitTests(unittest.TestCase):
         statements |= {"Dockerfile": [[1, f"RUN pip install {noise()}"]], "src/a.ts": [[1, f"import '{noise()}'"]]}
         manifests = {"a/package.json": noise(), "b/package.json": noise()}
         paths = sorted([*statements, *manifests, "README.md"])
-        facts = {"version": 1, "paths": paths, "manifests": manifests, "statements": statements, "left_out": []}
+        evidence = {"paths": paths, "manifests": manifests, "statements": statements, "left_out": []}
         order = ["src/m3.py", "src/m2.py", "src/m1.py", "src/m0.py", "src/a.ts", "Dockerfile"]
         order += ["b/package.json", "a/package.json"]
 
         def without(count: int) -> dict:
             dropped = set(order[:count])
             return {
-                **facts,
+                **evidence,
                 "manifests": {path: text for path, text in manifests.items() if path not in dropped},
                 "statements": {path: found for path, found in statements.items() if path not in dropped},
                 "left_out": sorted(dropped),
@@ -427,17 +437,17 @@ class FitTests(unittest.TestCase):
         def under(budget: int):
             return lambda candidate: size(candidate) <= budget
 
-        self.assertIs(interface_facts.fit(facts, under(size(facts))), facts)
+        self.assertIs(dependency_evidence.fit(evidence, under(size(evidence))), evidence)
         seen = set()
-        for budget in range(size(facts) - 1, size(without(len(order))), -500):
-            fitted = interface_facts.fit(facts, under(budget))
+        for budget in range(size(evidence) - 1, size(without(len(order))), -500):
+            fitted = dependency_evidence.fit(evidence, under(budget))
             count = len(fitted["left_out"])
             seen.add(count)
             self.assertEqual(fitted, without(count), budget)
             self.assertLessEqual(size(fitted), budget)
             self.assertGreater(size(without(count - 1)), budget, "one drop fewer would not fit")
         self.assertEqual(seen, set(range(1, len(order) + 1)))
-        self.assertEqual(interface_facts.fit(facts, under(10)), without(len(order)), "as close as it gets")
+        self.assertEqual(dependency_evidence.fit(evidence, under(10)), without(len(order)), "as close as it gets")
 
 
 if __name__ == "__main__":

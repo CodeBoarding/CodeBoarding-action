@@ -186,25 +186,42 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
         self.assertNotIn(".codeboarding/interface.json", files)
 
-    def test_a_later_run_whose_interface_failed_keeps_the_last_one(self) -> None:
-        # The service down for one sync must not drop this repository from other pull requests' cards.
+    def test_the_error_document_a_failed_read_saved_replaces_the_last_interface(self) -> None:
+        # remote_features.py sync saves it in place of the interface: never an older commit's interface.
+        interface = self.analysis.parent / "interface.json"
+        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
+        self._deliver()
+        sha = self._push_code("feature")
+        self._analysis("second")
+        failed = {"repo": "owner/repo", "sha": sha, "error": "over_budget", "detail": "the service answered 422"}
+        interface.write_text(json.dumps(failed), encoding="utf-8")
+
+        _result, values = self._deliver(INTERFACE="failed")
+
+        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"), "the engine wrote three")
+        self.assertEqual(json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json")), failed)
+
+    def test_a_step_that_stopped_before_saving_anything_commits_an_error_document(self) -> None:
+        # INTERFACE=failed with no file: the step crashed. The branch says so rather than keep the last one.
         interface = self.analysis.parent / "interface.json"
         interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
         self._deliver()
         interface.unlink()
-        self._push_code("feature")
+        sha = self._push_code("feature")
         self._analysis("second")
 
         result, values = self._deliver(INTERFACE="failed")
 
         self.assertEqual((values["committed"], values["files_written"]), ("true", "3"), "the engine wrote three")
         self.assertIn("second", git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"))
+        detail = "the interface step stopped before storing a result"
         self.assertEqual(
-            git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"), '{"sha": "first", "entries": []}'
+            json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json")),
+            {"repo": "owner/repo", "sha": sha, "error": "request_failed", "detail": detail},
         )
-        self.assertIn("reading it failed this run; keeping the one already on", result.stdout)
+        self.assertIn(f"::notice::Interface of {sha[:7]} failed: request_failed: {detail}.", result.stdout)
         _result, values = self._deliver(INTERFACE="failed")
-        self.assertEqual(values["committed"], "false", "a rerun with the kept interface adds nothing")
+        self.assertEqual(values["committed"], "false", "a rerun with the same error document adds nothing")
 
     def test_a_later_run_that_did_not_ask_for_the_interface_drops_it(self) -> None:
         # Turning the interface off (source off, no service URL, the step skipped) is no outage: nothing stale
