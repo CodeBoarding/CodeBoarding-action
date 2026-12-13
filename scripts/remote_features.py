@@ -1226,7 +1226,7 @@ def interface_limits() -> dict:
         "lockfiles": sorted(dependency_evidence.LOCKFILE_NAMES),
         "code": sorted(dependency_evidence.CODE),
         "test_paths": dependency_evidence.TESTS.pattern,
-        "config_files": sorted(dependency_evidence.CONFIG_NAMES),
+        "config_files": sorted((*dependency_evidence.CONFIG_NAMES, dependency_evidence.HELM_VALUES_NAME)),
         "env_reads": sorted(dependency_evidence.ENV_READS),
         "step_words": sorted(dependency_evidence.STEP_WORDS),
         "route_exports": sorted(dependency_evidence.ROUTE_EXPORTS),

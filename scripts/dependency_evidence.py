@@ -35,9 +35,11 @@ runner, and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 
   counts them.
 - Lines are picked from code (Python's with its own tokenizer, the others with the same scanner) and from
   step files: an address literal, a string inside a decorator's, annotation's or attribute's arguments
-  with the declaration it decorates, an environment or configuration read (ENV_READS), a route handler's
-  export (ROUTE_EXPORTS), and a step file's line with an address or one of STEP_WORDS (_picks). An item
-  is whole lines as the file has them, `[first line, text]`; picks that touch or overlap are one item.
+  with the lines down to the declaration it decorates, an environment or configuration read (ENV_READS), a
+  route handler's export (ROUTE_EXPORTS), and a step file's line with an address or one of STEP_WORDS outside
+  a comment (_picks). A pick reaches back to the `(` or `[` it is inside and on until the ones opened on its
+  lines close, at most MAX_PICK_LINES (_extent). An item is whole lines as the file has them, `[first line,
+  text]`; picks that touch or overlap are one item.
 - A file whose statements or lines cannot be read is listed in `left_out`, and whichever could be read
   is still sent.
 - A manifest or configuration file over MAX_MANIFEST_BYTES, and a code or step file over
@@ -137,10 +139,11 @@ CONFIG_NAMES = (
 )
 CONFIG_FILES = _by_name(CONFIG_NAMES)
 # Read whole too, by what they hold or where they are: Kubernetes manifests and Helm templates, and a Helm
-# chart's values.
+# chart's values, by name but only beside a `Chart.yaml` (the limits list the name with CONFIG_NAMES).
 KUBERNETES = (re.compile(r"(?:\A|[\r\n])apiVersion:"), re.compile(r"(?:\A|[\r\n])kind:"))
 YAML = (".yml", ".yaml")
-HELM_VALUES = re.compile(r"(^|/)values[^/]*\.yaml\Z")
+HELM_VALUES_NAME = "values*.yaml"
+HELM_VALUES = _by_name((HELM_VALUES_NAME,))
 # setup.py sends its path only: the path marks a Python project, and only running the file reads what it declares.
 SETUP_PY = _by_name(("setup.py",))
 LOCKFILES = _by_name(LOCKFILE_NAMES)
@@ -186,9 +189,11 @@ ENV_READS = (
 )
 # The exports Next.js serves a route file's requests with.
 ROUTE_EXPORTS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
-# A step file's line that holds an address or names one of these as a whole word.
-STEP_WORDS = ("uses", "repository", "image", "tags", "curl", "wget", "gh", "git", "docker")
+# A step file's line that holds an address or names one of these as a whole word, outside a comment (a `#`
+# that starts the line or follows white space, as shell, YAML and Dockerfiles write one).
+STEP_WORDS = ("uses", "repository", "image", "tags", "curl", "wget", "gh", "git", "docker", "workflow_call")
 _STEP_LINE = re.compile(rf"://|\b(?:{'|'.join(STEP_WORDS)})\b")
+_STEP_COMMENT = re.compile(r"(?:^|(?<=\s))#")
 # The most lines one pick holds.
 MAX_PICK_LINES = 5
 # A configuration value under a key whose name holds one of these is blanked before the file is sent.
@@ -741,16 +746,21 @@ def _csharp(text: str, tokens: list) -> list[tuple[int, int]]:
 # --- Lines ---------------------------------------------------------------------------------------------
 #
 # A pick is a token that makes its line evidence: an address literal, a string in a decorator's arguments
-# (which also picks the declaration it decorates), an environment read, a route export, and in a step file a
-# line with an address or a step word. Each is a span of line numbers, (first, last). One inside brackets
-# opened on an earlier line starts at the line where the innermost of them opened, so a call split over
-# lines arrives whole, and holds at most MAX_PICK_LINES, the last of them when longer.
+# (which also picks the lines down to the declaration it decorates), an environment read, a route export,
+# and in a step file a line with an address or a step word. Each is a span of line numbers, (first, last).
+# Only `(` and `[` are brackets here: a `{` opens a block as often as an object, and the scanner cannot tell
+# which. A pick inside a bracket opened on an earlier line starts at the line where the innermost one
+# opened, and it goes on until every bracket opened on its lines has closed, so a call split over lines
+# arrives whole; it holds at most MAX_PICK_LINES, its own last line and those before it first.
 
 
-def _span(first: int, last: int, opened: int | None) -> tuple[int, int]:
-    """The lines of a pick from line `first` to `last`, inside brackets that opened on line `opened`."""
-    first = first if opened is None else opened
-    return max(first, last - MAX_PICK_LINES + 1), last
+def _extent(first: int, last: int, opened: int | None, reach: dict[int, int]) -> tuple[int, int]:
+    """The lines of a pick whose token starts on line `first` and that runs to line `last` (the token's last
+    line, or the declaration a decorator's string decorates), inside a bracket that opened on line `opened`;
+    `reach` is, by line, the last line a bracket opened on it closes on."""
+    start = max(first if opened is None else min(opened, first), last - MAX_PICK_LINES + 1)
+    end = max(last, *(reach.get(k, last) for k in range(start, last + 1)))
+    return start, min(end, start + MAX_PICK_LINES - 1)
 
 
 def _items(text: str, lines: list[tuple[int, int]], spans: list[tuple[int, int]]) -> list[list]:
@@ -778,10 +788,12 @@ _ENV_READS = _env_reads()
 
 
 def _step_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Every line with an address or a step word, with the lines it continues onto with a trailing `\\`."""
+    """Every line with an address or a step word outside a comment, with the lines it continues onto with a
+    trailing `\\`."""
     found = []
     for k, (start, end) in enumerate(lines):
-        if _STEP_LINE.search(text, start, end):
+        line = text[start:end]
+        if _STEP_LINE.search(line, 0, comment.start() if (comment := _STEP_COMMENT.search(line)) else len(line)):
             last = k
             while text[slice(*lines[last])].endswith("\\") and last + 1 < len(lines) and last - k + 1 < MAX_PICK_LINES:
                 last += 1
@@ -793,20 +805,22 @@ def _python_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, in
     """The picks of Python code, from Python's own tokenizer, fed the lines as `_lines` counts them. A decorator
     is the line an `@` opens, and its arguments are the strings inside its brackets."""
     rows = iter([text[start:end] + "\n" for start, end in lines])
-    spans: list[tuple[int, int]] = []
-    opened: list[int] = []  # the line of each bracket open
+    picks: list[tuple[int, int, int | None]] = []  # each token's first line, last line and enclosing bracket's line
+    opened: list[int] = []  # the line of each `(` and `[` open
+    reach: dict[int, int] = {}
     code: list[tuple[str | None, int, int | None]] = []  # each token: its text when a name or operator, line, bracket
-    statement, decorator, decorated = True, False, False
+    statement, decorator = True, False
+    decorated: int | None = None  # the first line of a decorator's string, until its declaration
     literal: list = []  # an f-string's literal part, as consecutive pieces: their text, first line, last line
     tokens = list(tokenize.generate_tokens(lambda: next(rows, "")))  # TokenError or SyntaxError when it does not
 
     def string(value: str, first: int, last: int, bracket: int | None) -> None:
         nonlocal decorated
         if decorator and bracket is not None:
-            decorated = True
+            decorated = first if decorated is None else decorated
         elif not ADDRESS_LITERAL.match(value):
             return
-        spans.append(_span(first, last, bracket))
+        picks.append((first, last, bracket))
 
     for token in tokens:
         kind, value, (row, _), (end_row, _) = token.type, token.string, token.start, token.end
@@ -825,16 +839,17 @@ def _python_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, in
         if statement:
             if kind == tokenize.OP and value == "@":
                 decorator = True
-            elif decorated:  # the declaration the decorators before it decorate
-                spans.append((row, row))
-                decorated = False
+            elif decorated is not None:  # the declaration the decorators before it decorate
+                picks.append((decorated, row, None))
+                decorated = None
             statement = False
         bracket = opened[-1] if opened else None
         code.append((value if kind in (tokenize.NAME, tokenize.OP) else None, row, bracket))
-        if kind == tokenize.OP and value in ("(", "[", "{"):
+        if kind == tokenize.OP and value in ("(", "["):
             opened.append(row)
-        elif kind == tokenize.OP and value in (")", "]", "}") and opened:
-            opened.pop()
+        elif kind == tokenize.OP and value in (")", "]") and opened:
+            first = opened.pop()
+            reach[first] = max(reach.get(first, end_row), end_row)
         elif kind == tokenize.STRING:
             quotes = re.match(r"[A-Za-z]*('''|\"\"\"|'|\")", value)
             string(value[quotes.end() : len(value) - len(quotes[1])], row, end_row, bracket)
@@ -843,8 +858,8 @@ def _python_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, in
         for words in _ENV_READS.get(code[-1][0], ()):
             if [word for word, _, _ in code[-len(words) :]] == words:
                 _, first, bracket = code[-len(words)]
-                spans.append(_span(first, end_row, bracket))
-    return spans
+                picks.append((first, end_row, bracket))
+    return [_extent(first, last, bracket, reach) for first, last, bracket in picks]
 
 
 # Where a C# attribute list may open: first in a declaration or a parameter.
@@ -860,16 +875,24 @@ def _code_picks(text: str, tokens: list, starts: list[int], language: str) -> li
     def line(offset: int) -> int:
         return bisect_right(starts, offset)
 
-    # The bracket each token is inside (its index), and where each bracket closes.
-    inside: list[int | None] = []
+    # Where each bracket, braces included, closes (its index); the `(` or `[` each token is inside (its index),
+    # and by line, the last line a `(` or `[` opened on it closes on.
     closes: dict[int, int] = {}
+    inside: list[int | None] = []
+    reach: dict[int, int] = {}
     opened: list[int] = []
+    parens: list[int] = []
     for j, (token, start, _) in enumerate(tokens):
-        inside.append(opened[-1] if opened else None)
+        inside.append(parens[-1] if parens else None)
         if token == "punct" and text[start] in "([{":
             opened.append(j)
+            if text[start] != "{":
+                parens.append(j)
         elif token == "punct" and text[start] in ")]}" and opened:
             closes[opened.pop()] = j
+            if text[start] != "}" and parens:
+                first, last = line(tokens[parens.pop()][1]), line(start)
+                reach[first] = max(reach.get(first, last), last)
 
     def annotation(j: int) -> tuple[int | None, int] | None:  # one at j: its `(` (None without arguments) and its end
         if language == "cs":
@@ -906,18 +929,18 @@ def _code_picks(text: str, tokens: list, starts: list[int], language: str) -> li
 
     spans: list[tuple[int, int]] = []
 
-    def pick(first: int, last: int) -> None:  # tokens `first` to `last`
+    def pick(first: int, last: int, through: int | None = None) -> None:  # tokens `first` to `last`, to line `through`
         opened = None if inside[first] is None else line(tokens[inside[first]][1])
-        spans.append(_span(line(tokens[first][1]), line(max(tokens[last][1], tokens[last][2] - 1)), opened))
+        end = line(max(tokens[last][1], tokens[last][2] - 1))
+        spans.append(_extent(line(tokens[first][1]), max(end, through or end), opened, reach))
 
     for j, (token, start, end) in enumerate(tokens):
         if token in ("str", "text"):
             value = text[start + 1 : end - 1] if token == "str" else text[start:end]
-            if j in declarations or ADDRESS_LITERAL.match(value):
+            if j in declarations:
+                pick(j, j, line(tokens[declarations[j]][1]) if declarations[j] < len(tokens) else None)
+            elif ADDRESS_LITERAL.match(value):
                 pick(j, j)
-            if j in declarations and declarations[j] < len(tokens):
-                row = line(tokens[declarations[j]][1])
-                spans.append((row, row))
         elif token in ("id", "punct"):
             for words in _ENV_READS.get(word(j), ()):
                 first = j - len(words) + 1

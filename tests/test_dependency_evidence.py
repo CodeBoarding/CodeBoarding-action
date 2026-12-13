@@ -398,19 +398,21 @@ class LinesTests(unittest.TestCase):
                 '@router.get("{id}")\n@requires_auth\nasync def get(id):\n    pass\n\n'
                 "class V:\n    @app.route(\n        'x',\n        methods=['POST'],\n    )\n    def post(self):\n        pass\n"
                 "@dataclass\nclass D:\n    pass\n",
-                [[1, '@router.get("{id}")'], [3, "async def get(id):"]]
-                + [[7, "    @app.route(\n        'x',\n        methods=['POST'],"], [11, "    def post(self):"]],
+                [[1, '@router.get("{id}")\n@requires_auth\nasync def get(id):']]
+                + [[7, "    @app.route(\n        'x',\n        methods=['POST'],\n    )\n    def post(self):"]],
             ),
             "a.ts": (
                 "@Controller('orders')\n@Injectable()\nexport class Orders {\n  @Get(':id') find() {}\n  @Input() x;\n}\n",
-                [[1, "@Controller('orders')"], [3, "export class Orders {\n  @Get(':id') find() {}"]],
+                [[1, "@Controller('orders')\n@Injectable()\nexport class Orders {\n  @Get(':id') find() {}"]],
             ),
             "A.java": (
                 '@RestController\n@RequestMapping("api")\npublic class A {\n  @GetMapping(value = "{id}")\n  @Override\n'
                 "  public String get() { return null; }\n}\n",
                 [
-                    [2, '@RequestMapping("api")\npublic class A {\n  @GetMapping(value = "{id}")'],
-                    [6, "  public String get() { return null; }"],
+                    [
+                        2,
+                        '@RequestMapping("api")\npublic class A {\n  @GetMapping(value = "{id}")\n  @Override\n  public String get() { return null; }',
+                    ]
                 ],
             ),
             "A.kt": (
@@ -421,8 +423,7 @@ class LinesTests(unittest.TestCase):
                 '[ApiController]\n[Route("api/[controller]")]\n[Authorize]\npublic class OrdersController\n{\n'
                 '    [HttpGet("{id}")] public Order Get([FromQuery("q")] string q) => null;\n    var x = a[Index("no")];\n}\n',
                 [
-                    [2, '[Route("api/[controller]")]'],
-                    [4, "public class OrdersController"],
+                    [2, '[Route("api/[controller]")]\n[Authorize]\npublic class OrdersController'],
                     [6, '    [HttpGet("{id}")] public Order Get([FromQuery("q")] string q) => null;'],
                 ],
             ),
@@ -481,15 +482,27 @@ class LinesTests(unittest.TestCase):
         self.assertEqual(_lines("route.mjs", "export const GET = 1;\n"), [[1, "export const GET = 1;"]])
         self.assertEqual(_lines("A.java", "class A { public void GET() {} }\n"), [])
 
-    def test_a_pick_starts_where_its_innermost_bracket_opened_and_holds_at_most_five_lines(self):
+    def test_a_pick_runs_from_its_innermost_bracket_until_its_brackets_close_and_holds_at_most_five_lines(self):
         text = "r = httpx.post(\n    url,\n    '/api/orders',\n    json=body,\n)\n"
-        self.assertEqual(_lines("a.py", text), [[1, "r = httpx.post(\n    url,\n    '/api/orders',"]])
+        self.assertEqual(
+            _lines("a.py", text), [[1, "r = httpx.post(\n    url,\n    '/api/orders',\n    json=body,\n)"]]
+        )
+        text = "fetch('/api/orders', {\n  method: 'POST',\n  body,\n});\n"
+        self.assertEqual(
+            _lines("a.ts", text), [[1, "fetch('/api/orders', {\n  method: 'POST',\n  body,\n});"]], "forward"
+        )
+        text = "export function url(id: string): string {\n  return `/api/carts/${id}`;\n}\n"
+        self.assertEqual(_lines("a.ts", text), [[2, "  return `/api/carts/${id}`;"]], "a brace is no bracket")
+        text = "def f():\n    return {\n        'a': '/api/x',\n    }\n"
+        self.assertEqual(
+            _lines("a.py", text), [[3, "        'a': '/api/x',"]], "a brace is no bracket in Python either"
+        )
         text = "call(\n" + "  a,\n" * 6 + "  '/api/far',\n)\n"
         self.assertEqual(_lines("a.py", text), [[4, "  a,\n  a,\n  a,\n  a,\n  '/api/far',"]])
         text = "fetch(\n  a,\n  `${base}/api`,\n  { method: 'POST' })\n"
-        self.assertEqual(_lines("a.ts", text), [[1, "fetch(\n  a,\n  `${base}/api`,"]], "the innermost bracket")
+        self.assertEqual(_lines("a.ts", text), [[1, "fetch(\n  a,\n  `${base}/api`,\n  { method: 'POST' })"]])
         text = "const x = f({\n  b: [\n    '/api/x',\n  ],\n});\n"
-        self.assertEqual(_lines("a.ts", text), [[2, "  b: [\n    '/api/x',"]])
+        self.assertEqual(_lines("a.ts", text), [[2, "  b: [\n    '/api/x',\n  ],"]], "the innermost bracket")
         text = "a = '/api/one'\nb = 1\nc = '/api/two'\n\nd = 2\ne = '/api/three'\n"
         self.assertEqual(_lines("a.py", text), [[1, "a = '/api/one'"], [3, "c = '/api/two'"], [6, "e = '/api/three'"]])
         text = "a = '/api/one'\r\nb = '/api/two'\rc = 3\n"
@@ -516,6 +529,15 @@ class LinesTests(unittest.TestCase):
         )
         self.assertEqual(
             _lines("Dockerfile", "FROM python\nRUN git clone https://x/y\n"), [[2, "RUN git clone https://x/y"]]
+        )
+        script = "#!/bin/sh\n# Pushes the image.\ndocker push a/b # the image\necho a#image\n"
+        self.assertEqual(
+            _lines("release.sh", script), [[3, "docker push a/b # the image\necho a#image"]], "nothing in a comment"
+        )
+        self.assertEqual(
+            _lines(".github/workflows/r.yml", "on:\n  workflow_call:\n"),
+            [[2, "  workflow_call:"]],
+            "a reusable workflow",
         )
 
     def test_code_that_python_cannot_tokenize_sends_its_statements_and_is_left_out(self):
