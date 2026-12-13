@@ -1,9 +1,11 @@
-"""Unit tests for dependency_evidence.py: which tracked files count, the manifests, the statements per language,
-the fit to both of the request's limits and the same bytes for the same checkout."""
+"""Unit tests for dependency_evidence.py: which tracked files count, the manifests and configuration files, secret
+blanking, the statements and picked lines per language, the fit to both of the request's limits and the same bytes
+for the same checkout."""
 
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,7 +35,11 @@ def _checkout(files: dict, root: Path) -> Path:
 
 
 def _statements(name: str, text: str) -> list[list]:
-    return dependency_evidence._statements(name, text)
+    return dependency_evidence._program(name, text)[0]
+
+
+def _lines(name: str, text: str) -> list[list]:
+    return dependency_evidence._program(name, text)[1]
 
 
 class CollectTests(unittest.TestCase):
@@ -82,8 +88,10 @@ class CollectTests(unittest.TestCase):
         evidence = dependency_evidence.collect(root)
         self.assertEqual(evidence["paths"], sorted(manifests + others + ["tests/test_a.py"]))
         self.assertEqual(sorted(evidence["manifests"]), sorted(manifests + ["examples/demo/pyproject.toml"]))
-        self.assertEqual((evidence["left_out"], evidence["statements"]), ([], {}))
-        self.assertEqual(sorted(evidence), ["left_out", "manifests", "paths", "statements"], "no version of its own")
+        self.assertEqual((evidence["left_out"], evidence["statements"], evidence["lines"]), ([], {}, {}))
+        self.assertEqual(
+            list(evidence), ["paths", "manifests", "statements", "lines", "left_out"], "no version of its own"
+        )
 
     def test_setup_py_at_any_depth_sends_its_path_and_nothing_else(self):
         # Its path marks a Python project; only running it would read what it declares.
@@ -130,7 +138,7 @@ class CollectTests(unittest.TestCase):
     def test_the_request_fits_both_limits_as_sent_escaping_included(self):
         # Each quote is two bytes in the evidence and four once the evidence is a string inside the request.
         evidence = {"paths": ["package.json"], "manifests": {"package.json": '"' * 1000}}
-        evidence |= {"statements": {}, "left_out": []}
+        evidence |= {"statements": {}, "lines": {}, "left_out": []}
 
         def within(candidate: dict) -> bool:
             return dependency_evidence.fits({"dependency-evidence.json": json.dumps(candidate, separators=(",", ":"))})
@@ -340,6 +348,376 @@ class StatementTests(unittest.TestCase):
         self.assertEqual(_statements(".github/workflows/ci.yml", workflow), [[3, "      uv sync"], [4, "      pnpm i"]])
 
 
+class LinesTests(unittest.TestCase):
+    def test_an_address_literal_is_a_string_of_3_to_2048_characters_with_a_slash_or_a_dotted_name(self):
+        address = dependency_evidence.ADDRESS_LITERAL
+        for value in ("https://api.stripe.com/v1", "/api", "api/[controller]", "a/b", "api.stripe.com"):
+            self.assertRegex(value, address)
+        for value in ("health_report.json", "orders-api.internal", "a.b", "/" + "x" * 2047):
+            self.assertRegex(value, address)
+        for value in ("/a", "a b/c", "/" + "x" * 2048, "v1.2", "1.5", "e.g.", "orders", "a.", ".env", "x\t/y"):
+            self.assertNotRegex(value, address)
+
+    def test_address_literals_in_every_language_never_in_comments(self):
+        cases = {
+            "a.py": (
+                '# fetch("/api/comment")\nURL = "https://api.stripe.com/v1/charges"\nname = "a b/c"\n'
+                's = """\n/api/doc\n"""\nf = f"{base}/api/{{x}}"\nshort = "/a"\nfile = b"health.json"\n',
+                [
+                    [2, 'URL = "https://api.stripe.com/v1/charges"'],
+                    [7, 'f = f"{base}/api/{{x}}"'],
+                    [9, 'file = b"health.json"'],
+                ],
+            ),
+            "a.ts": (
+                "// fetch('/api/comment')\n/* '/api/block' */\nconst a = '/api/orders';\n"
+                'const b = `${base}/api/x/${id}`;\nconst r = /a\\/b/g;\nconst c = "plain";\n',
+                [[3, "const a = '/api/orders';\nconst b = `${base}/api/x/${id}`;"]],
+            ),
+            "A.java": (
+                '// "/api/comment"\nclass A { String a = "/api/orders"; String b = """\n  /api/block\n  """; }\n',
+                [[2, 'class A { String a = "/api/orders"; String b = """']],
+            ),
+            "A.kt": (
+                '/* "/api/c" */\nval a = "$base/api/orders"\nval b = """api.stripe.com"""\n',
+                [[2, 'val a = "$base/api/orders"\nval b = """api.stripe.com"""']],
+            ),
+            "A.cs": (
+                '// "/api/comment"\nvar a = $"{baseUrl}/api/orders/{id}";\nvar b = @"health_report.json";\n'
+                'var c = """/raw/x""";\nvar d = "no";\n',
+                [[2, 'var a = $"{baseUrl}/api/orders/{id}";\nvar b = @"health_report.json";\nvar c = """/raw/x""";']],
+            ),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), expected)
+
+    def test_a_decorator_annotation_or_attribute_picks_its_strings_and_its_declaration(self):
+        cases = {
+            "a.py": (
+                '@router.get("{id}")\n@requires_auth\nasync def get(id):\n    pass\n\n'
+                "class V:\n    @app.route(\n        'x',\n        methods=['POST'],\n    )\n    def post(self):\n        pass\n"
+                "@dataclass\nclass D:\n    pass\n",
+                [[1, '@router.get("{id}")'], [3, "async def get(id):"]]
+                + [[7, "    @app.route(\n        'x',\n        methods=['POST'],"], [11, "    def post(self):"]],
+            ),
+            "a.ts": (
+                "@Controller('orders')\n@Injectable()\nexport class Orders {\n  @Get(':id') find() {}\n  @Input() x;\n}\n",
+                [[1, "@Controller('orders')"], [3, "export class Orders {\n  @Get(':id') find() {}"]],
+            ),
+            "A.java": (
+                '@RestController\n@RequestMapping("api")\npublic class A {\n  @GetMapping(value = "{id}")\n  @Override\n'
+                "  public String get() { return null; }\n}\n",
+                [
+                    [2, '@RequestMapping("api")\npublic class A {\n  @GetMapping(value = "{id}")'],
+                    [6, "  public String get() { return null; }"],
+                ],
+            ),
+            "A.kt": (
+                '@file:JvmName("A")\npackage a\n\n@GetMapping("x") fun get() = 1\n',
+                [[1, '@file:JvmName("A")\npackage a'], [4, '@GetMapping("x") fun get() = 1']],
+            ),
+            "A.cs": (
+                '[ApiController]\n[Route("api/[controller]")]\n[Authorize]\npublic class OrdersController\n{\n'
+                '    [HttpGet("{id}")] public Order Get([FromQuery("q")] string q) => null;\n    var x = a[Index("no")];\n}\n',
+                [
+                    [2, '[Route("api/[controller]")]'],
+                    [4, "public class OrdersController"],
+                    [6, '    [HttpGet("{id}")] public Order Get([FromQuery("q")] string q) => null;'],
+                ],
+            ),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), expected)
+
+    def test_environment_and_configuration_reads_by_token_never_in_comments_or_strings(self):
+        cases = {
+            "a.py": (
+                'a = os.environ["A"]\n# os.getenv("NO")\ns = "getenv"\nb = os.getenv("B")\nc = getenv("C")\nd = x.environ\n',
+                [[1, 'a = os.environ["A"]'], [4, 'b = os.getenv("B")\nc = getenv("C")']],
+            ),
+            "a.ts": (
+                "const a = process.env.A;\n// process.env.NO\nconst b = import.meta.env.VITE_B;\nconst c = 'env';\n",
+                [[1, "const a = process.env.A;"], [3, "const b = import.meta.env.VITE_B;"]],
+            ),
+            "A.java": (
+                'String a = System.getenv("A");\n/* System.getenv("NO") */\nString b = getenv;\n',
+                [[1, 'String a = System.getenv("A");'], [3, "String b = getenv;"]],
+            ),
+            "A.kt": ('val a = System.getenv("A")\nval b = "getenv"\n', [[1, 'val a = System.getenv("A")']]),
+            "A.cs": (
+                'var a = Environment.GetEnvironmentVariable("A");\nvar b = builder.Configuration["Orders:Url"];\n'
+                'var c = config.GetValue<string>("C");\nvar d = config.GetSection("D");\nvar e = GetConnectionString("E");\n'
+                'var f = config.GetSection;\n// Configuration["NO"]\n',
+                [
+                    [
+                        1,
+                        'var a = Environment.GetEnvironmentVariable("A");\nvar b = builder.Configuration["Orders:Url"];\n'
+                        'var c = config.GetValue<string>("C");\nvar d = config.GetSection("D");\nvar e = GetConnectionString("E");',
+                    ]
+                ],
+            ),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), expected)
+
+    def test_route_handler_exports_in_ts_and_js_only(self):
+        text = (
+            "export async function GET(req) {}\nexport function POST() {}\nexport const PUT = handler;\n"
+            "export { handler as PATCH, other as get, DELETE };\nfunction OPTIONS() {}\nconst HEAD = 1;\n"
+            "import { GET as G } from 'x';\nexport { HEAD } from 'h';\n"
+        )
+        expected = [
+            [
+                1,
+                "export async function GET(req) {}\nexport function POST() {}\nexport const PUT = handler;\n"
+                "export { handler as PATCH, other as get, DELETE };",
+            ],
+            [8, "export { HEAD } from 'h';"],
+        ]
+        self.assertEqual(_lines("app/api/orders/route.ts", text), expected)
+        self.assertEqual(_lines("route.mjs", "export const GET = 1;\n"), [[1, "export const GET = 1;"]])
+        self.assertEqual(_lines("A.java", "class A { public void GET() {} }\n"), [])
+
+    def test_a_pick_starts_where_its_innermost_bracket_opened_and_holds_at_most_five_lines(self):
+        text = "r = httpx.post(\n    url,\n    '/api/orders',\n    json=body,\n)\n"
+        self.assertEqual(_lines("a.py", text), [[1, "r = httpx.post(\n    url,\n    '/api/orders',"]])
+        text = "call(\n" + "  a,\n" * 6 + "  '/api/far',\n)\n"
+        self.assertEqual(_lines("a.py", text), [[4, "  a,\n  a,\n  a,\n  a,\n  '/api/far',"]])
+        text = "fetch(\n  a,\n  `${base}/api`,\n  { method: 'POST' })\n"
+        self.assertEqual(_lines("a.ts", text), [[1, "fetch(\n  a,\n  `${base}/api`,"]], "the innermost bracket")
+        text = "const x = f({\n  b: [\n    '/api/x',\n  ],\n});\n"
+        self.assertEqual(_lines("a.ts", text), [[2, "  b: [\n    '/api/x',"]])
+        text = "a = '/api/one'\nb = 1\nc = '/api/two'\n\nd = 2\ne = '/api/three'\n"
+        self.assertEqual(_lines("a.py", text), [[1, "a = '/api/one'"], [3, "c = '/api/two'"], [6, "e = '/api/three'"]])
+        text = "a = '/api/one'\r\nb = '/api/two'\rc = 3\n"
+        self.assertEqual(_lines("a.py", text), [[1, "a = '/api/one'\r\nb = '/api/two'"]], "their own line ends")
+
+    def test_step_file_lines_with_an_address_or_a_step_word_and_their_continuations(self):
+        workflow = (
+            "on: push\njobs:\n  a:\n    steps:\n      - uses: actions/checkout@v4\n        with:\n"
+            "          repository: acme/tools\n      - run: |\n          curl -sSL \\\n            -o y \\\n"
+            "            -L \\\n            -f \\\n            -s \\\n            https://example.com/x\n"
+            "          github-script and gitlab\n          docker build -t a .\n"
+        )
+        self.assertEqual(
+            _lines(".github/workflows/ci.yml", workflow),
+            [
+                [5, "      - uses: actions/checkout@v4"],
+                [7, "          repository: acme/tools"],
+                [
+                    9,
+                    "          curl -sSL \\\n            -o y \\\n            -L \\\n            -f \\\n            -s \\\n            https://example.com/x",
+                ],
+                [16, "          docker build -t a ."],
+            ],
+        )
+        self.assertEqual(
+            _lines("Dockerfile", "FROM python\nRUN git clone https://x/y\n"), [[2, "RUN git clone https://x/y"]]
+        )
+
+    def test_code_that_python_cannot_tokenize_sends_its_statements_and_is_left_out(self):
+        root = _checkout(
+            {"broken.py": 'import a\nx = """\n/api/never closed\n', "ok.py": "u = '/api/x'\n"}, Path(self._tmp())
+        )
+        evidence = dependency_evidence.collect(root)
+        self.assertEqual(evidence["statements"], {"broken.py": [[1, "import a"]]})
+        self.assertEqual(evidence["lines"], {"ok.py": [[1, "u = '/api/x'"]]})
+        self.assertEqual(evidence["left_out"], ["broken.py"])
+
+    def _tmp(self) -> str:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        return str(Path(tmp.name) / "repo")
+
+    def test_lines_come_from_code_and_step_files_only_and_not_from_tests(self):
+        files = {"a.py": "u = '/api/x'\n", "tests/test_a.py": "u = '/api/x'\n", "README.md": "see /api/x\n"}
+        files |= {"a.min.js": "u='/api/x'", "a.d.ts": "declare const u = '/api/x';\n", "run.sh": "curl https://x\n"}
+        files |= {"setup.py": "url = 'https://x/y'\n"}
+        evidence = dependency_evidence.collect(_checkout(files, Path(self._tmp())))
+        self.assertEqual(evidence["lines"], {"a.py": [[1, "u = '/api/x'"]], "run.sh": [[1, "curl https://x"]]})
+        self.assertEqual(evidence["statements"], {})
+
+
+class ConfigFileTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "repo"
+
+    def test_configuration_files_by_name_at_any_depth_whole_and_never_a_dotenv(self):
+        configs = ["docker-compose.yml", "deploy/docker-compose.prod.yaml", "compose.yaml", "svc/compose.override.yml"]
+        configs += [
+            ".env.example",
+            "api/.env.example",
+            "src/Api/appsettings.json",
+            "src/Api/appsettings.Development.json",
+        ]
+        configs += ["app/src/main/resources/application.yml", "application-dev.yaml", "application.properties"]
+        configs += ["bootstrap.yml", "boot/bootstrap-cloud.yaml", ".gitmodules", "docs/CNAME"]
+        others = [".env", ".env.local", "api/.env.production", ".env.sample", "tests/compose.yaml", "e2e/.env.example"]
+        others += ["cname", "settings.yml", "app.config.json", "fixtures/appsettings.json"]
+        files = {name: "a: 1\n" for name in configs + others}
+        evidence = dependency_evidence.collect(_checkout(files, self.root))
+        self.assertEqual(evidence["paths"], sorted(configs + others))
+        self.assertEqual(evidence["manifests"], {name: "a: 1\n" for name in configs})
+        self.assertEqual((evidence["left_out"], evidence["lines"]), ([], {}))
+
+    def test_kubernetes_manifests_and_helm_charts_by_what_they_hold_and_where(self):
+        files = {
+            "k8s/deploy.yaml": "apiVersion: apps/v1\nkind: Deployment\n",
+            "charts/web/templates/svc.yml": "{{- if .Values.on }}\napiVersion: v1\r\nkind: Service\n{{- end }}\n",
+            "k8s/list.yaml": "items:\n  - apiVersion: v1\n    kind: Service\n",
+            "k8s/only-kind.yaml": "kind: Service\n",
+            "charts/web/Chart.yaml": "apiVersion: v2\nname: web\n",
+            "charts/web/values.yaml": "image: web\n",
+            "charts/web/values-prod.yaml": "image: web\n",
+            "charts/web/values.yml": "image: web\n",
+            "other/values.yaml": "image: x\n",
+            ".github/workflows/deploy.yml": "apiVersion: v1\nkind: Pod\n",
+            "tests/k8s.yaml": "apiVersion: v1\nkind: Pod\n",
+        }
+        evidence = dependency_evidence.collect(_checkout(files, self.root))
+        sent = [
+            "k8s/deploy.yaml",
+            "charts/web/templates/svc.yml",
+            "charts/web/values.yaml",
+            "charts/web/values-prod.yaml",
+        ]
+        self.assertEqual(evidence["manifests"], {name: files[name] for name in sent})
+        self.assertNotIn(".github/workflows/deploy.yml", evidence["manifests"], "a workflow is a step file")
+        self.assertEqual(evidence["paths"], sorted(files))
+
+    def test_a_configuration_file_over_the_limit_is_left_out_and_secrets_are_blanked(self):
+        compose = "services:\n  db:\n    environment:\n      POSTGRES_PASSWORD: hunter2\n"
+        files = {"compose.yaml": compose, "appsettings.json": '{"ApiKey": "k"}'}
+        files["big.yaml"] = "apiVersion: v1\nkind: Pod\n" + "#" * len(compose)
+        root = _checkout(files, self.root)
+        with mock.patch.object(dependency_evidence, "MAX_MANIFEST_BYTES", len(compose)):
+            evidence = dependency_evidence.collect(root)
+        blanked = {"compose.yaml": compose.replace("hunter2", '""'), "appsettings.json": '{"ApiKey": ""}'}
+        self.assertEqual(evidence["manifests"], blanked, "a YAML file too large to read is no configuration file")
+        self.assertEqual(evidence["left_out"], [])
+        with mock.patch.object(dependency_evidence, "MAX_MANIFEST_BYTES", 10):
+            evidence = dependency_evidence.collect(root)
+        self.assertEqual((evidence["manifests"], evidence["left_out"]), ({}, ["appsettings.json", "compose.yaml"]))
+
+    def test_package_manifests_are_sent_as_they_are(self):
+        files = {"package.json": '{"dependencies": {"js-tokens": "^4.0.0"}, "secret": "kept"}\n'}
+        evidence = dependency_evidence.collect(_checkout(files, self.root))
+        self.assertEqual(evidence["manifests"], files)
+
+
+class BlankSecretsTests(unittest.TestCase):
+    def assertBlanked(self, name: str, text: str, expected: str):
+        blanked = dependency_evidence.blank_secrets(name, text)
+        self.assertEqual(blanked, expected)
+        self.assertEqual(len(dependency_evidence._lines(blanked)), len(dependency_evidence._lines(text)))
+
+    def test_yaml_values_lists_blocks_and_urls(self):
+        text = (
+            "services:\n"
+            "  db:\n"
+            "    image: postgres:16\n"
+            "    environment:\n"
+            "      POSTGRES_PASSWORD: hunter2  # dev only\n"
+            "      - DB_TOKEN=abc\n"
+            '      - "API_KEY=abc"\n'
+            "      DATABASE_URL: postgres://user:pa55@db:5432/app?sslmode=off&password=x\n"
+            "      ORDERS_API_URL: http://orders-api:8000\n"
+            "    secrets:\n"
+            "      - db_password\n"
+            "    Private_Key: |\n"
+            "      -----BEGIN KEY-----\n"
+            "      abc: def\n"
+            "\n"
+            "    credentials:\n"
+            "      user: admin\n"
+            "      nested:\n"
+            "        - 'x'\n"
+            "      cert: >-\n"
+            "        line\n"
+            "    tokenizer: 'kept?'\n"
+            "    ports: ['5432:5432']\n"
+        )
+        expected = (
+            "services:\n"
+            "  db:\n"
+            "    image: postgres:16\n"
+            "    environment:\n"
+            '      POSTGRES_PASSWORD: ""  # dev only\n'
+            '      - DB_TOKEN=""\n'
+            '      - "API_KEY="\n'
+            "      DATABASE_URL: postgres://db:5432/app?sslmode=off&password=\n"
+            "      ORDERS_API_URL: http://orders-api:8000\n"
+            "    secrets:\n"
+            '      - ""\n'
+            "    Private_Key: |\n"
+            '      ""\n'
+            '      abc: ""\n'
+            "\n"
+            "    credentials:\n"
+            '      user: ""\n'
+            "      nested:\n"
+            '        - ""\n'
+            "      cert: >-\n"
+            '        ""\n'
+            '    tokenizer: ""\n'
+            "    ports: ['5432:5432']\n"
+        )
+        self.assertBlanked("docker-compose.yml", text, expected)
+
+    def test_json_values_objects_arrays_comments_and_connection_strings(self):
+        text = (
+            "{\n"
+            '  // "Password": "comment"\n'
+            '  "ConnectionStrings": {\n'
+            '    "Default": "Server=db;User Id=sa;Password=Secret1;Encrypt=no",\n'
+            '    "Redis": "redis://:pw@cache:6379"\n'
+            "  },\n"
+            '  "Jwt": { "SigningSecret": "abc", "Issuer": "https://auth.example.com" },\n'
+            '  "ApiKeys": {\n    "Stripe": "sk_live",\n    "List": ["a", 1, {"x": "y"}]\n  },\n'
+            '  "AccessToken": 12345,\n'
+            '  "Orders": { "BaseUrl": "http://orders-api" }\n'
+            "}\n"
+        )
+        expected = (
+            "{\n"
+            '  // "Password": "comment"\n'
+            '  "ConnectionStrings": {\n'
+            '    "Default": "Server=db;User Id=sa;Password=;Encrypt=no",\n'
+            '    "Redis": "redis://cache:6379"\n'
+            "  },\n"
+            '  "Jwt": { "SigningSecret": "", "Issuer": "https://auth.example.com" },\n'
+            '  "ApiKeys": {\n    "Stripe": "",\n    "List": ["", "", {"x": ""}]\n  },\n'
+            '  "AccessToken": "",\n'
+            '  "Orders": { "BaseUrl": "http://orders-api" }\n'
+            "}\n"
+        )
+        self.assertBlanked("appsettings.Production.json", text, expected)
+        json.loads(re.sub(r"(?m)^ *//.*$", "", dependency_evidence.blank_secrets("appsettings.json", text)))
+
+    def test_env_example_properties_and_gitmodules(self):
+        self.assertBlanked(
+            ".env.example",
+            'SECRET_KEY=changeme\nexport GITHUB_TOKEN="ghp_x"\nORDERS_API_URL=http://orders:8000\n# API_KEY=abc\n',
+            'SECRET_KEY=""\nexport GITHUB_TOKEN=""\nORDERS_API_URL=http://orders:8000\n# API_KEY=\n',
+        )
+        self.assertBlanked(
+            "application.properties",
+            "spring.datasource.url=jdbc:postgresql://u:p@db/app\r\nspring.datasource.password = s3cret\r\nserver.port=8080\r\n",
+            'spring.datasource.url=jdbc:postgresql://db/app\r\nspring.datasource.password = ""\r\nserver.port=8080\r\n',
+        )
+        self.assertBlanked(
+            ".gitmodules",
+            '[submodule "tools"]\n\tpath = tools\n\turl = https://bot:ghp_x@github.com/acme/tools.git\n',
+            '[submodule "tools"]\n\tpath = tools\n\turl = https://github.com/acme/tools.git\n',
+        )
+        self.assertBlanked("CNAME", "docs.acme.dev\n", "docs.acme.dev\n")
+
+
 class TestPathTests(unittest.TestCase):
     def test_one_rule_for_folders_and_file_names_case_sensitively(self):
         tests = [
@@ -408,28 +786,30 @@ class TestPathTests(unittest.TestCase):
 
 
 class FitTests(unittest.TestCase):
-    def test_statements_go_first_then_manifests_each_from_the_end_and_no_more_than_needed(self):
+    def test_lines_go_first_then_statements_then_manifests_each_from_the_end_and_no_more_than_needed(self):
         rng = random.Random(190)
 
         def noise() -> str:
             return rng.randbytes(1500).hex()
 
+        lines = {f"src/m{i}.py": [[3, f"url = '/{noise()}'"]] for i in range(3)}
+        lines |= {"Dockerfile": [[2, f"RUN curl {noise()}"]]}
         statements = {f"src/m{i}.py": [[1, f"import {noise()}"]] for i in range(4)}
         statements |= {"Dockerfile": [[1, f"RUN pip install {noise()}"]], "src/a.ts": [[1, f"import '{noise()}'"]]}
-        manifests = {"a/package.json": noise(), "b/package.json": noise()}
+        manifests = {"a/package.json": noise(), "b/compose.yaml": noise()}
         paths = sorted([*statements, *manifests, "README.md"])
-        evidence = {"paths": paths, "manifests": manifests, "statements": statements, "left_out": []}
-        order = ["src/m3.py", "src/m2.py", "src/m1.py", "src/m0.py", "src/a.ts", "Dockerfile"]
-        order += ["b/package.json", "a/package.json"]
+        evidence = {"paths": paths, "manifests": manifests, "statements": statements, "lines": lines, "left_out": []}
+        order = [("lines", "src/m2.py"), ("lines", "src/m1.py"), ("lines", "src/m0.py"), ("lines", "Dockerfile")]
+        order += [("statements", path) for path in ["src/m3.py", "src/m2.py", "src/m1.py", "src/m0.py", "src/a.ts"]]
+        order += [("statements", "Dockerfile"), ("manifests", "b/compose.yaml"), ("manifests", "a/package.json")]
 
         def without(count: int) -> dict:
             dropped = set(order[:count])
-            return {
-                **evidence,
-                "manifests": {path: text for path, text in manifests.items() if path not in dropped},
-                "statements": {path: found for path, found in statements.items() if path not in dropped},
-                "left_out": sorted(dropped),
+            kept = {
+                field: {path: value for path, value in evidence[field].items() if (field, path) not in dropped}
+                for field in ("manifests", "statements", "lines")
             }
+            return {"paths": paths, **kept, "left_out": sorted({path for _, path in dropped})}
 
         def size(candidate: dict) -> int:
             return len(json.dumps(candidate))
@@ -441,13 +821,15 @@ class FitTests(unittest.TestCase):
         seen = set()
         for budget in range(size(evidence) - 1, size(without(len(order))), -500):
             fitted = dependency_evidence.fit(evidence, under(budget))
-            count = len(fitted["left_out"])
+            count = next(count for count in range(len(order) + 1) if fitted == without(count))
             seen.add(count)
-            self.assertEqual(fitted, without(count), budget)
+            self.assertEqual(list(fitted), ["paths", "manifests", "statements", "lines", "left_out"])
             self.assertLessEqual(size(fitted), budget)
             self.assertGreater(size(without(count - 1)), budget, "one drop fewer would not fit")
         self.assertEqual(seen, set(range(1, len(order) + 1)))
         self.assertEqual(dependency_evidence.fit(evidence, under(10)), without(len(order)), "as close as it gets")
+        # Package evidence that fits once every file's lines went loses nothing else.
+        self.assertEqual(dependency_evidence.fit(evidence, under(size(without(len(lines))))), without(len(lines)))
 
 
 if __name__ == "__main__":

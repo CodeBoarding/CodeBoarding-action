@@ -3,16 +3,19 @@
 collected on the runner.
 
 The service's /v1/interface rules read what a repository publishes and depends on from its manifests,
-lockfiles and install steps, what its code imports from its import-like statements, and which modules a
-package ships from the repository's file list. So this sends exactly that and nothing else: manifests
-whole, every import, package and namespace statement and every install line with its file and line, and
-every tracked path. Function bodies never leave the runner, and a large repository fits: 10,000 to 17,000
-files measured 0.6 to 0.8 MB of xz.
+lockfiles and install steps, what its code imports from its import-like statements, which modules a
+package ships from the repository's file list, and which routes it serves, which services, hosts and
+repositories it calls and which files it reads and writes from its configuration files and from the lines
+of code and steps that hold an address. So this sends exactly that and nothing else: manifests and
+configuration files whole, every import, package and namespace statement and every install line with its
+file and line, the lines picked by token (below), and every tracked path. Function bodies never leave the
+runner, and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz before lines.
 
     {"paths": ["every kept tracked path, sorted"],
      "manifests": {"path": "the file's full text"},
      "statements": {"path": [[line, "statement text"], ...]},
-     "left_out": ["paths whose manifest text or statements were not sent, sorted"]}
+     "lines": {"path": [[line, "the whole source lines"], ...]},
+     "left_out": ["paths whose text, statements or lines were not sent, sorted"]}
 
 - Only what `git ls-files` lists is read. A file that is not UTF-8, a symlink or under a symlinked folder
   is skipped as if absent, and so is a path the service would refuse (carried) and everything under a
@@ -21,16 +24,28 @@ files measured 0.6 to 0.8 MB of xz.
   path marks a Python project, and running code is the only way to read what it declares.
 - Manifests are found by name (MANIFESTS). A lockfile in an example folder belongs to no product and is not
   sent at all.
+- Configuration files are found by name (CONFIG_FILES), and also are a YAML file with a line that starts
+  with `apiVersion:` and one that starts with `kind:` (Kubernetes, Helm templates) and a `values*.yaml`
+  beside a `Chart.yaml`. They go in `manifests` too, with their secret values blanked (blank_secrets). A
+  `.env` or any `.env.*` but `.env.example` holds real values and is never read.
 - Statements are read from code (CODE): Python's with its own parser, and the others with a scanner that
   knows each language's comments and strings, so nothing inside either is ever a statement. Step files
   (STEP_FILES) send their install lines. A statement's line is that of its first character and its text
   runs to its last, exactly as in the file. A line ends at `\r\n`, `\n` or a lone `\r`, as Python's parser
-  counts them. A file whose statements cannot be read is listed in `left_out`.
-- A manifest over MAX_MANIFEST_BYTES, and a code or step file over MAX_PROGRAM_BYTES, is not read and is
-  listed in `left_out`.
-- The request that carries the evidence fits both of the service's limits (fits). When it does not,
-  statements go one file at a time and then manifests, each in reverse path order, and every path that
-  went is listed in `left_out`, so the service can tell a cut interface from a whole one.
+  counts them.
+- Lines are picked from code (Python's with its own tokenizer, the others with the same scanner) and from
+  step files: an address literal, a string inside a decorator's, annotation's or attribute's arguments
+  with the declaration it decorates, an environment or configuration read (ENV_READS), a route handler's
+  export (ROUTE_EXPORTS), and a step file's line with an address or one of STEP_WORDS (_picks). An item
+  is whole lines as the file has them, `[first line, text]`; picks that touch or overlap are one item.
+- A file whose statements or lines cannot be read is listed in `left_out`, and whichever could be read
+  is still sent.
+- A manifest or configuration file over MAX_MANIFEST_BYTES, and a code or step file over
+  MAX_PROGRAM_BYTES, is not read and is listed in `left_out`.
+- The request that carries the evidence fits both of the service's limits (fits). When it does not, lines
+  go one file at a time, then statements, then manifests, each in reverse path order, and every path that
+  went is listed in `left_out`, so the service can tell a cut interface from a whole one. The package
+  evidence a request carried before lines existed is the last to go.
 
 Run as `dependency_evidence.py <checkout>` to print a checkout's evidence.
 """
@@ -44,6 +59,7 @@ import lzma
 import re
 import subprocess
 import sys
+import tokenize
 import warnings
 from bisect import bisect_right
 from collections.abc import Callable
@@ -102,6 +118,29 @@ def _by_name(names: tuple[str, ...]) -> re.Pattern:
 
 
 MANIFESTS = _by_name(MANIFEST_NAMES)
+# What the service's HTTP, service and repository rules read whole, by file name at any depth. Never `.env`
+# or another `.env.*`: those hold real values.
+CONFIG_NAMES = (
+    "docker-compose*.yml",
+    "docker-compose*.yaml",
+    "compose*.yml",
+    "compose*.yaml",
+    ".env.example",
+    "appsettings*.json",
+    "application*.yml",
+    "application*.yaml",
+    "application*.properties",
+    "bootstrap*.yml",
+    "bootstrap*.yaml",
+    ".gitmodules",
+    "CNAME",
+)
+CONFIG_FILES = _by_name(CONFIG_NAMES)
+# Read whole too, by what they hold or where they are: Kubernetes manifests and Helm templates, and a Helm
+# chart's values.
+KUBERNETES = (re.compile(r"(?:\A|[\r\n])apiVersion:"), re.compile(r"(?:\A|[\r\n])kind:"))
+YAML = (".yml", ".yaml")
+HELM_VALUES = re.compile(r"(^|/)values[^/]*\.yaml\Z")
 # setup.py sends its path only: the path marks a Python project, and only running the file reads what it declares.
 SETUP_PY = _by_name(("setup.py",))
 LOCKFILES = _by_name(LOCKFILE_NAMES)
@@ -127,6 +166,33 @@ TESTS = re.compile(
     r"|(^|/)(conftest\.py|test_[^/]*\.py|[^/]*\.(test|spec)\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)"
     r"|[^/]*_test\.(py|go|dart|cc|cpp|cxx)|[^/]*_unittest\.(cc|cpp|cxx)|[^/]*[^\W_]Tests?\.(java|kt|cs|php))\Z"
 )
+# What a line is picked by (_picks). An address literal: a string literal, or a literal part of an
+# interpolated one, with no white space, that holds a `/` (a URL, a path) or is a dotted name whose last part
+# starts with a letter (a host, a file name).
+ADDRESS_LITERAL = re.compile(r"\A(?=\S{3,2048}\Z)(?:\S*/\S*|(?:[\w-]+\.)+[A-Za-z][\w-]*)\Z")
+# Reads of an environment or configuration variable, as token sequences.
+ENV_READS = (
+    "os.environ",
+    "os.getenv",
+    "getenv",
+    "process.env",
+    "import.meta.env",
+    "System.getenv",
+    "Environment.GetEnvironmentVariable",
+    "GetConnectionString",
+    "Configuration[",
+    "GetValue<",
+    "GetSection(",
+)
+# The exports Next.js serves a route file's requests with.
+ROUTE_EXPORTS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+# A step file's line that holds an address or names one of these as a whole word.
+STEP_WORDS = ("uses", "repository", "image", "tags", "curl", "wget", "gh", "git", "docker")
+_STEP_LINE = re.compile(rf"://|\b(?:{'|'.join(STEP_WORDS)})\b")
+# The most lines one pick holds.
+MAX_PICK_LINES = 5
+# A configuration value under a key whose name holds one of these is blanked before the file is sent.
+SECRET_WORDS = ("password", "passwd", "secret", "token", "apikey", "api_key", "credential", "private_key")
 # Where a line ends, in every language: Python's parser counts lines this way too.
 _LINE_END = re.compile(r"\r\n|\r|\n")
 # A line of Python that does not parse is an import when it starts like one.
@@ -157,7 +223,8 @@ def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dic
             continue
         if carried(name):
             names.add(name)
-    paths, manifests, statements, left_out = [], {}, {}, []
+    charts = {name.removesuffix("Chart.yaml") for name in names if name.rsplit("/", 1)[-1] == "Chart.yaml"}
+    paths, manifests, statements, lines, left_out = [], {}, {}, {}, []
     for name in sorted(names):
         if VENDORED.search(name):
             continue
@@ -170,26 +237,38 @@ def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dic
             continue
         read = not (TESTS.search(name) or SETUP_PY.search(name))  # else its path is all it sends
         manifest = read and bool(MANIFESTS.search(name)) and not (LOCKFILES.search(name) and EXAMPLES.search(name))
-        program = read and (bool(STEP_FILES.search(name)) or name.endswith(CODE) and not name.endswith(NOT_CODE))
-        cap = MAX_MANIFEST_BYTES if manifest else MAX_PROGRAM_BYTES if program else None
+        config = read and not manifest and bool(CONFIG_FILES.search(name) or _helm_values(name, charts))
+        program = (
+            read
+            and not (manifest or config)
+            and (bool(STEP_FILES.search(name)) or name.endswith(CODE) and not name.endswith(NOT_CODE))
+        )
+        # Any other YAML file is read to tell whether it is a Kubernetes manifest.
+        maybe_config = read and not (manifest or config or program) and name.endswith(YAML)
+        cap = MAX_MANIFEST_BYTES if manifest or config or maybe_config else MAX_PROGRAM_BYTES if program else None
         too_large = cap is not None and path.stat().st_size > cap
         text = _utf8(path, keep=cap is not None and not too_large)
         if text is None:
             continue
         paths.append(name)
-        if too_large:
+        if maybe_config:  # one too large to read is no configuration file this can tell of
+            if not too_large and all(line.search(text) for line in KUBERNETES):
+                manifests[name] = blank_secrets(name, text)
+        elif too_large:
             left_out.append(name)
         elif manifest:
             manifests[name] = text
+        elif config:
+            manifests[name] = blank_secrets(name, text)
         elif program:
-            try:
-                found = _statements(name, text)
-            except Exception:  # RecursionError on a deeply nested file, say: one file never fails the evidence
-                left_out.append(name)
-                continue
+            found, picked = _program(name, text)
             if found:
                 statements[name] = found
-    evidence = {"paths": paths, "manifests": manifests, "statements": statements, "left_out": left_out}
+            if picked:
+                lines[name] = picked
+            if found is None or picked is None:
+                left_out.append(name)
+    evidence = {"paths": paths, "manifests": manifests, "statements": statements, "lines": lines, "left_out": left_out}
     return fit(
         evidence,
         within or (lambda candidate: fits({"dependency-evidence.json": json.dumps(candidate, separators=(",", ":"))})),
@@ -213,21 +292,26 @@ def _utf8(path: Path, keep: bool) -> str | None:
     return "".join(parts)
 
 
+def _helm_values(name: str, charts: set[str]) -> bool:
+    """Whether `name` is a Helm chart's values file: a `values*.yaml` in a folder that has a `Chart.yaml`."""
+    return bool(HELM_VALUES.search(name)) and name[: name.rfind("/") + 1] in charts
+
+
 def fit(evidence: dict, within: Callable[[dict], bool]) -> dict:
-    """`evidence`, or when `within` them is false, the fewest drops that make it true: a file's statements, then
-    a manifest's text, each in reverse path order. Every path dropped joins `left_out`. The cut is found by
-    halving, since every drop makes the evidence smaller, so a repository of 20,000 files is measured some
-    fifteen times at most. When not even every drop is enough, all of them."""
+    """`evidence`, or when `within` them is false, the fewest drops that make it true: a file's lines, then its
+    statements, then a manifest's text, each in reverse path order. Every path dropped joins `left_out`. The
+    cut is found by halving, since every drop makes the evidence smaller, so a repository of 20,000 files is
+    measured some fifteen times at most. When not even every drop is enough, all of them."""
     if within(evidence):
         return evidence
-    order = [("statements", path) for path in sorted(evidence["statements"], reverse=True)]
-    order += [("manifests", path) for path in sorted(evidence["manifests"], reverse=True)]
+    fields = ("lines", "statements", "manifests")
+    order = [(field, path) for field in fields for path in sorted(evidence[field], reverse=True)]
 
     def without(count: int) -> dict:
         dropped = set(order[:count])
         kept = {
             field: {path: value for path, value in evidence[field].items() if (field, path) not in dropped}
-            for field in ("manifests", "statements")
+            for field in ("manifests", "statements", "lines")
         }
         left_out = sorted({*evidence["left_out"], *(path for _, path in dropped)})
         return {"paths": evidence["paths"], **kept, "left_out": left_out}
@@ -244,22 +328,41 @@ def fit(evidence: dict, within: Callable[[dict], bool]) -> dict:
 # --- Statements ------------------------------------------------------------------------------------
 
 
-def _statements(name: str, text: str) -> list[list]:
-    """The file's statements in source order, each as [line, text]."""
+def _program(name: str, text: str) -> tuple[list[list] | None, list[list] | None]:
+    """The file's statements, each as [line, text], and its picked lines, each as [first line, text], in source
+    order; either is None when it cannot be read (a RecursionError on a deeply nested file, Python that does
+    not tokenize), and the other is still read."""
     text = text.removeprefix("\ufeff")  # a byte order mark is no character of the first line
     lines = _lines(text)
     starts = [start for start, _ in lines]
+
+    def read(spans: Callable[[], list]) -> list | None:
+        try:
+            return spans()
+        except Exception:  # one file never fails the evidence
+            return None
+
     if STEP_FILES.search(name):
-        spans = _steps(text, lines)
+        found, picked = read(lambda: _steps(text, lines)), read(lambda: _step_picks(text, lines))
     elif name.endswith(".py"):
-        spans = _python(text, lines)
-    elif name.endswith((".java", ".kt")):
-        spans = _jvm(text, _tokens(text, "kt" if name.endswith(".kt") else "java"), starts, name.endswith(".kt"))
-    elif name.endswith(".cs"):
-        spans = _csharp(text, _tokens(text, "cs"))
+        found, picked = read(lambda: _python(text, lines)), read(lambda: _python_picks(text, lines))
     else:
-        spans = _javascript(text, _tokens(text, "js"))
-    return [[bisect_right(starts, start), text[start:end]] for start, end in spans]
+        language = {".kt": "kt", ".java": "java", ".cs": "cs"}.get(name[name.rfind(".") :], "js")
+        tokens = read(lambda: _tokens(text, language))
+        if tokens is None:
+            found = picked = None
+        else:
+            statements = {
+                "java": lambda: _jvm(text, tokens, starts, False),
+                "kt": lambda: _jvm(text, tokens, starts, True),
+                "cs": lambda: _csharp(text, tokens),
+                "js": lambda: _javascript(text, tokens),
+            }[language]
+            found, picked = read(statements), read(lambda: _code_picks(text, tokens, starts, language))
+    return (
+        None if found is None else [[bisect_right(starts, start), text[start:end]] for start, end in found],
+        None if picked is None else _items(text, lines, picked),
+    )
 
 
 def _lines(text: str) -> list[tuple[int, int]]:
@@ -362,10 +465,11 @@ _BEFORE_EXPRESSION = {
 
 
 def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
-    """The code's tokens as (kind, start, end): `id`, `str` (a string literal with nothing interpolated),
-    `number`, `punct` (one character) or `other` (the rest of a string, a regular expression). The code
-    inside an interpolation (`${...}`, C#'s `{...}`) is scanned as code, so a string inside one ends where it
-    should and does not end the outer one."""
+    """The code's tokens as (kind, start, end): `id`, `str` (a plain string literal, quotes included),
+    `text` (the literal text of any other string, or of a part of an interpolated one, without its quotes,
+    prefix or interpolation marks), `number`, `punct` (one character) or `other` (a regular expression, a
+    quote its line never closes). The code inside an interpolation (`${...}`, C#'s `{...}`) is scanned as
+    code, so a string inside one ends where it should and does not end the outer one."""
     tokens: list[tuple[str, int, int]] = []
     holes: list[list] = []  # per open interpolation: the kind of string it is in and the braces open inside it
     i, n = 0, len(text)
@@ -373,18 +477,23 @@ def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
         i = n if (eol := _LINE_END.search(text)) is None else eol.start()
 
     def string(at: int, kind: str) -> int:  # scan a string's body from `at` to its end or an interpolation
-        end = _BODY[kind].match(text, at).end()
+        body = end = _BODY[kind].match(text, at).end()
         if text.startswith(_CLOSE[kind], end):
             end += len(_CLOSE[kind])
             if kind == "kt3":  # a raw string's closing quotes are its last three
                 end = re.compile('"*').match(text, end).end()
+                body = end - 3
         elif text.startswith(_OPEN[kind], end):
             holes.append([kind, 0])
             end += len(_OPEN[kind])
         elif eol := _LINE_END.match(text, end):  # a one-line string its line never closes
             end = eol.end()
-        tokens.append(("other", at, end))
+        tokens.append(("text", at, body))
         return end
+
+    def closed(start: int, end: int, quotes: str) -> None:  # a string from `start`, closed by `quotes` unless cut off
+        shut = end - len(quotes) >= start and text.startswith(quotes, end - len(quotes))
+        tokens.append(("text", start, end - len(quotes) if shut else end))
 
     while i < n:
         c = text[i]
@@ -408,7 +517,7 @@ def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
         elif language in ("java", "kt") and text.startswith('"""', i):
             if language == "java":
                 end = _JAVA_BLOCK.match(text, i).end()
-                tokens.append(("other", i, end))
+                closed(i + 3, end, '"""')
                 i = end
             else:
                 i = string(i + 3, "kt3")
@@ -432,13 +541,13 @@ def _tokens(text: str, language: str) -> list[tuple[str, int, int]]:
             if len(quotes) >= 3:  # a raw string ends at as many quotes as it opened with
                 end = text.find(quotes, opener.end())
                 end = n if end < 0 else end + len(quotes)
-                tokens.append(("other", i, end))
+                closed(opener.end(), end, quotes)
                 i = end
             elif dollars:
                 i = string(opener.end(), "cs$@" if verbatim else "cs$")
             elif verbatim:
                 end = _CS_VERBATIM.match(text, i).end()
-                tokens.append(("other", i, end))
+                closed(i + 2, end, '"')
                 i = end
             else:
                 match = _TOKEN.match(text, i)
@@ -469,13 +578,13 @@ def _regex_starts(text: str, tokens: list) -> bool:
 
 
 def _reader(text: str, tokens: list):
-    """`word(j)` and `kind(j)`: the text and the kind of token j, or "" past the last."""
+    """`word(j)` and `kind(j)`: the text and the kind of token j, or "" before the first and past the last."""
 
     def word(j: int) -> str:
-        return text[tokens[j][1] : tokens[j][2]] if j < len(tokens) else ""
+        return text[tokens[j][1] : tokens[j][2]] if 0 <= j < len(tokens) else ""
 
     def kind(j: int) -> str:
-        return tokens[j][0] if j < len(tokens) else ""
+        return tokens[j][0] if 0 <= j < len(tokens) else ""
 
     return word, kind
 
@@ -627,6 +736,298 @@ def _csharp(text: str, tokens: list) -> list[tuple[int, int]]:
         found.append((start, tokens[end][2]))
         i = end + 1
     return found
+
+
+# --- Lines ---------------------------------------------------------------------------------------------
+#
+# A pick is a token that makes its line evidence: an address literal, a string in a decorator's arguments
+# (which also picks the declaration it decorates), an environment read, a route export, and in a step file a
+# line with an address or a step word. Each is a span of line numbers, (first, last). One inside brackets
+# opened on an earlier line starts at the line where the innermost of them opened, so a call split over
+# lines arrives whole, and holds at most MAX_PICK_LINES, the last of them when longer.
+
+
+def _span(first: int, last: int, opened: int | None) -> tuple[int, int]:
+    """The lines of a pick from line `first` to `last`, inside brackets that opened on line `opened`."""
+    first = first if opened is None else opened
+    return max(first, last - MAX_PICK_LINES + 1), last
+
+
+def _items(text: str, lines: list[tuple[int, int]], spans: list[tuple[int, int]]) -> list[list]:
+    """The picks as items, each [first line, the whole lines as the file has them], those that touch or overlap
+    as one."""
+    merged: list[list[int]] = []
+    for first, last in sorted(spans):
+        if merged and first <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], last)
+        else:
+            merged.append([first, last])
+    return [[first, text[lines[first - 1][0] : lines[last - 1][1]]] for first, last in merged]
+
+
+def _env_reads() -> dict[str, list[list[str]]]:
+    """Each of ENV_READS as its tokens, by its last token."""
+    reads: dict[str, list[list[str]]] = {}
+    for read in ENV_READS:
+        words = re.findall(r"\w+|\S", read)
+        reads.setdefault(words[-1], []).append(words)
+    return reads
+
+
+_ENV_READS = _env_reads()
+
+
+def _step_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Every line with an address or a step word, with the lines it continues onto with a trailing `\\`."""
+    found = []
+    for k, (start, end) in enumerate(lines):
+        if _STEP_LINE.search(text, start, end):
+            last = k
+            while text[slice(*lines[last])].endswith("\\") and last + 1 < len(lines) and last - k + 1 < MAX_PICK_LINES:
+                last += 1
+            found.append((k + 1, last + 1))
+    return found
+
+
+def _python_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The picks of Python code, from Python's own tokenizer, fed the lines as `_lines` counts them. A decorator
+    is the line an `@` opens, and its arguments are the strings inside its brackets."""
+    rows = iter([text[start:end] + "\n" for start, end in lines])
+    spans: list[tuple[int, int]] = []
+    opened: list[int] = []  # the line of each bracket open
+    code: list[tuple[str | None, int, int | None]] = []  # each token: its text when a name or operator, line, bracket
+    statement, decorator, decorated = True, False, False
+    literal: list = []  # an f-string's literal part, as consecutive pieces: their text, first line, last line
+    tokens = list(tokenize.generate_tokens(lambda: next(rows, "")))  # TokenError or SyntaxError when it does not
+
+    def string(value: str, first: int, last: int, bracket: int | None) -> None:
+        nonlocal decorated
+        if decorator and bracket is not None:
+            decorated = True
+        elif not ADDRESS_LITERAL.match(value):
+            return
+        spans.append(_span(first, last, bracket))
+
+    for token in tokens:
+        kind, value, (row, _), (end_row, _) = token.type, token.string, token.start, token.end
+        if literal and kind != tokenize.FSTRING_MIDDLE:
+            string(
+                "".join(piece for piece, _, _ in literal), literal[0][1], literal[-1][2], opened[-1] if opened else None
+            )
+            literal = []
+        if kind in (tokenize.COMMENT, tokenize.NL, tokenize.ENCODING, tokenize.ENDMARKER):
+            continue
+        if kind == tokenize.NEWLINE:
+            statement, decorator = True, False
+            continue
+        if kind in (tokenize.INDENT, tokenize.DEDENT):
+            continue
+        if statement:
+            if kind == tokenize.OP and value == "@":
+                decorator = True
+            elif decorated:  # the declaration the decorators before it decorate
+                spans.append((row, row))
+                decorated = False
+            statement = False
+        bracket = opened[-1] if opened else None
+        code.append((value if kind in (tokenize.NAME, tokenize.OP) else None, row, bracket))
+        if kind == tokenize.OP and value in ("(", "[", "{"):
+            opened.append(row)
+        elif kind == tokenize.OP and value in (")", "]", "}") and opened:
+            opened.pop()
+        elif kind == tokenize.STRING:
+            quotes = re.match(r"[A-Za-z]*('''|\"\"\"|'|\")", value)
+            string(value[quotes.end() : len(value) - len(quotes[1])], row, end_row, bracket)
+        elif kind == tokenize.FSTRING_MIDDLE:
+            literal.append((value, row, end_row))
+        for words in _ENV_READS.get(code[-1][0], ()):
+            if [word for word, _, _ in code[-len(words) :]] == words:
+                _, first, bracket = code[-len(words)]
+                spans.append(_span(first, end_row, bracket))
+    return spans
+
+
+# Where a C# attribute list may open: first in a declaration or a parameter.
+_BEFORE_ATTRIBUTE = {"", ";", "{", "}", "]", "(", ","}
+
+
+def _code_picks(text: str, tokens: list, starts: list[int], language: str) -> list[tuple[int, int]]:
+    """The picks of TS/JS, Java, Kotlin or C# code, from the scanner's tokens. A decorator or annotation is
+    `@name(...)` (a dotted name, Kotlin's `@target:name` too), and a C# attribute list `[Name(...), ...]` where
+    a declaration or a parameter may start."""
+    word, kind = _reader(text, tokens)
+
+    def line(offset: int) -> int:
+        return bisect_right(starts, offset)
+
+    # The bracket each token is inside (its index), and where each bracket closes.
+    inside: list[int | None] = []
+    closes: dict[int, int] = {}
+    opened: list[int] = []
+    for j, (token, start, _) in enumerate(tokens):
+        inside.append(opened[-1] if opened else None)
+        if token == "punct" and text[start] in "([{":
+            opened.append(j)
+        elif token == "punct" and text[start] in ")]}" and opened:
+            closes[opened.pop()] = j
+
+    def annotation(j: int) -> tuple[int | None, int] | None:  # one at j: its `(` (None without arguments) and its end
+        if language == "cs":
+            if word(j) != "[" or word(j - 1) not in _BEFORE_ATTRIBUTE or j not in closes:
+                return None
+            k = j + 1 + 2 * (kind(j + 1) == "id" and word(j + 2) == ":")  # `assembly:`, `return:`
+            while kind(k) == "id":
+                while word(k + 1) == "." and kind(k + 2) == "id":
+                    k += 2
+                k += 1
+                if word(k) == "(" and k in closes:
+                    k = closes[k] + 1
+                if word(k) != ",":
+                    break
+                k += 1
+            return (j, closes[j] + 1) if k == closes[j] else None
+        if kind(j) != "id" or not word(j).startswith("@"):
+            return None
+        k = j
+        while word(k + 1) in (".", ":") and kind(k + 2) == "id":
+            k += 2
+        return (k + 1, closes[k + 1] + 1) if word(k + 1) == "(" and k + 1 in closes else (None, k + 1)
+
+    # The strings inside each decorator's arguments, with the token its declaration starts at.
+    declarations: dict[int, int] = {}
+    for j in range(len(tokens)):
+        if (found := annotation(j)) is None or found[0] is None:
+            continue
+        declaration = found[1]
+        while (after := annotation(declaration)) is not None:
+            declaration = after[1]
+        for k in range(found[0] + 1, closes[found[0]]):
+            declarations[k] = declaration
+
+    spans: list[tuple[int, int]] = []
+
+    def pick(first: int, last: int) -> None:  # tokens `first` to `last`
+        opened = None if inside[first] is None else line(tokens[inside[first]][1])
+        spans.append(_span(line(tokens[first][1]), line(max(tokens[last][1], tokens[last][2] - 1)), opened))
+
+    for j, (token, start, end) in enumerate(tokens):
+        if token in ("str", "text"):
+            value = text[start + 1 : end - 1] if token == "str" else text[start:end]
+            if j in declarations or ADDRESS_LITERAL.match(value):
+                pick(j, j)
+            if j in declarations and declarations[j] < len(tokens):
+                row = line(tokens[declarations[j]][1])
+                spans.append((row, row))
+        elif token in ("id", "punct"):
+            for words in _ENV_READS.get(word(j), ()):
+                first = j - len(words) + 1
+                if all(kind(k) in ("id", "punct") and word(k) == w for k, w in zip(range(first, j + 1), words)):
+                    pick(first, j)
+            if language == "js" and word(j) in ROUTE_EXPORTS and kind(j) == "id" and _exported(word, j):
+                pick(j, j)
+    return spans
+
+
+def _exported(word: Callable[[int], str], j: int) -> bool:
+    """Whether the name at j is what an `export` names: `export [async] function NAME`, `export const|let|var
+    NAME`, or `NAME` (or `x as NAME`) in an `export { ... }` list."""
+    if word(j - 1) == "function":
+        return word(j - 2) == "export" or word(j - 2) == "async" and word(j - 3) == "export"
+    if word(j - 1) in ("const", "let", "var"):
+        return word(j - 2) == "export"
+    if word(j + 1) == "as":
+        return False
+    k = j - 1 - (word(j - 1) == "as") * 2
+    while k >= 0 and word(k) not in ("{", "}", ";"):
+        k -= 1
+    return word(k) == "{" and word(k - 1) == "export"
+
+
+# --- Secrets in configuration files ----------------------------------------------------------------------
+
+_SECRET = "|".join(SECRET_WORDS)
+_SECRET_NAME = re.compile(rf"(?i){_SECRET}")
+# A URL's `user:password@`.
+_USERINFO = re.compile(r"(?<=://)[^\s/?#@\"'\\]*:[^\s/?#@\"'\\]*@")
+# A `key=value` pair inside a value or a comment: a connection string's, a query's, an argument's. Its value
+# ends at `;`, `&`, a quote, a backslash or white space, and is dropped, since a quote there would end the
+# string around it.
+_SECRET_PAIR = re.compile(rf"(?i)((?<![\w.-])[\w.-]*(?:{_SECRET})[\w.-]*[ \t]*=[ \t]*)[^;&\"'\\\s]+")
+# A line's value: a quoted string, or the rest of the line but a comment, never a key's closing `:`.
+_VALUE = r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s#](?:.*?[^\s:])?)?(?=[ \t]+#|[ \t]*\Z)"
+# A line that sets a secret: in YAML (a list item too), a properties file, `.env.example`, `.gitmodules`.
+_SECRET_LINE = re.compile(
+    rf"(?i)[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?(?P<key>([\"']?)[\w.-]*(?:{_SECRET})[\w.-]*\2)[ \t]*(?P<sep>[:=])[ \t]*"
+    + _VALUE
+)
+# A line of a YAML block under a secret key: its value, whatever its key.
+_BLOCK_LINE = re.compile(r"[ \t]*(?:-[ \t]+)*(?:[^\s#].*?:[ \t]+)?" + _VALUE)
+# A YAML block scalar's indicator (`|`, `>-`): the value is the more indented lines after it.
+_BLOCK_SCALAR = re.compile(r"[|>][-+0-9]*")
+# JSON with comments, as .NET reads appsettings: a comment, a string, punctuation, white space, the rest.
+_JSON_TOKEN = re.compile(r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|"(?:[^"\\\r\n]|\\.)*"|[{}\[\]:,]|\s+|[^\s{}\[\]:,"/]+|.', re.S)
+
+
+def blank_secrets(name: str, text: str) -> str:
+    """The configuration file's text with every value under a key whose name holds one of SECRET_WORDS, in any
+    case, written `""`, and every URL's `user:password@` and secret `key=value` pair's value dropped. Keys,
+    hosts, service names and images stay, and so does every line: the service reads those, never a secret.
+    Under a key is also everything a JSON object or array or a more indented YAML block holds."""
+    if name.endswith(".json"):
+        return _blank_json(text)
+    pieces = re.split(r"(\r\n|\r|\n)", text)
+    block = None  # the column of the secret YAML key whose more indented lines are its value
+    for k in range(0, len(pieces), 2):
+        line = pieces[k]
+        if block is not None and (not line.strip() or len(line) - len(line.lstrip(" \t")) > block):
+            found = _BLOCK_LINE.match(line)
+            if found and found["value"] and not _BLOCK_SCALAR.fullmatch(found["value"]):
+                line = line[: found.start("value")] + '""' + line[found.end("value") :]
+        elif found := _SECRET_LINE.match(line):
+            value, block = found["value"], None
+            if name.endswith(YAML) and found["sep"] == ":" and (value is None or _BLOCK_SCALAR.fullmatch(value)):
+                block = found.start("key")
+            elif value is not None:
+                line = line[: found.start("value")] + '""' + line[found.end("value") :]
+        else:
+            block = None
+        pieces[k] = _blank_inside(line)
+    return "".join(pieces)
+
+
+def _blank_inside(value: str) -> str:
+    """`value` without a URL's `user:password@` or a secret `key=value` pair's value."""
+    return _SECRET_PAIR.sub(r"\1", _USERINFO.sub("", value))
+
+
+def _blank_json(text: str) -> str:
+    """blank_secrets of JSON with comments, by its tokens: a secret key's value, and every value inside it when
+    it is an object or an array."""
+    tokens = _JSON_TOKEN.findall(text)
+    depth, secret, pending = 0, None, False  # the depth a secret value opened at; a secret key's value is next
+
+    def key(i: int) -> bool:  # whether the string at i is a key: a `:` comes next
+        for k in range(i + 1, len(tokens)):
+            if not (tokens[k].isspace() or tokens[k].startswith(("//", "/*"))):
+                return tokens[k] == ":"
+        return False
+
+    for i, token in enumerate(tokens):
+        if token in ("{", "["):
+            depth += 1
+            if pending:
+                secret, pending = depth, False
+        elif token in ("}", "]"):
+            secret = None if secret == depth else secret
+            depth -= 1
+        elif token in (":", ",") or token.isspace() or token.startswith(("//", "/*")):
+            continue
+        elif token.startswith('"') and key(i):
+            pending = secret is None and bool(_SECRET_NAME.search(token))
+        else:
+            tokens[i] = '""' if secret is not None or pending else _blank_inside(token)
+            pending = False
+    return "".join(tokens)
 
 
 if __name__ == "__main__":
