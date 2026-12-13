@@ -164,9 +164,11 @@ inputs:
       (with the merge base's as closed/interface.base.json), and the guide's
       request as sent as closed/bundle.json.xz. Merge risk is also summed up in a hidden line of
       the review comment. Sync also reads the interface and saves it as interface.json beside
-      analysis.json on codeboarding/baseline. A review that would send its pull request's last requests
-      again, to the same URL and as the same caller, reuses that run's answers and sends nothing. Set to
-      an empty string to disable all four.
+      analysis.json on codeboarding/baseline. Every interface is read after the run's analysis is
+      stored and kept as codeboarding-interface-<commit>-<tree>; a rerun reuses a final answer to an
+      equal request. A review that would send its pull request's last requests again, to the same URL
+      and as the same caller, reuses that run's answers and sends nothing. Set to an empty string to
+      disable all four.
       Sync's opt-in problem_history calls POST /v1/briefing on the same URL.
     required: false
     default: 'https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/'
@@ -588,27 +590,6 @@ runs:
         PARSING_MODEL_INPUT: ${{ inputs.parsing_model }}
       run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/sync-generate-baseline.sh"'
 
-    # Before delivery, so the baseline commit carries interface.json, and before the base is published,
-    # so reviews forking here find it. Uses production by default; an empty URL disables it. It never
-    # fails the run, and sends only the OIDC token: this job's github_token can write to the repository.
-    # in_place commits no interface, so it is read there only for the base GitHub.com publishes.
-    - name: Read the interface
-      id: interface
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != '' && (steps.guard.outputs.analysis_branch != '' || github.server_url == 'https://github.com')
-      continue-on-error: true
-      shell: bash
-      env:
-        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
-        CLOSED_FEATURES_SOURCE: ${{ inputs.closed_features_source }}
-        REPOSITORY: ${{ github.repository }}
-        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
-        ANALYSIS_DIR: ${{ steps.sync_analyze.outputs.analysis_dir }}
-        ANALYZED_SHA: ${{ steps.sync_analyze.outputs.analyzed_sha }}
-        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
-        GITHUB_TOKEN: ${{ inputs.github_token }}
-        LICENSE_KEY: ${{ inputs.license_key }}
-      run: python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py" sync
-
     - name: Generate review baseline
       id: review_baseline
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
@@ -678,6 +659,57 @@ runs:
         overwrite: false
         if-no-files-found: ignore
 
+    # After the analysis is stored, so a slow or failing service never delays or loses it, and before
+    # delivery, so the baseline commit carries interface.json. The interface store holds the answer and
+    # the request sent, so a rerun reuses a final answer and sends a request that got none again
+    # (interface_step in remote_features.py). Uses production by default; an empty URL disables it. It
+    # never fails the run, bounds itself, and sends only the OIDC token: this job's github_token can
+    # write to the repository. in_place commits no interface, so it is read there only where it is stored.
+    - name: Fetch the stored interface
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != '' && (steps.guard.outputs.analysis_branch != '' || github.server_url == 'https://github.com') && steps.state.outputs.interface_base_name != '' && inputs.fresh_analysis != 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        GH_ENTERPRISE_TOKEN: ${{ inputs.github_token }}
+        GH_HOST: ${{ github.server_url }}
+        REPOSITORY: ${{ github.repository }}
+        BASE_NAME: ${{ steps.state.outputs.interface_base_name }}
+        STORED_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/interface
+      run: "$GITHUB_ACTION_PATH/scripts/action/fetch-interface.sh"
+
+    - name: Read the interface
+      id: interface
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != '' && (steps.guard.outputs.analysis_branch != '' || github.server_url == 'https://github.com')
+      continue-on-error: true
+      shell: bash
+      env:
+        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
+        CLOSED_FEATURES_SOURCE: ${{ inputs.closed_features_source }}
+        MODE: sync
+        REPOSITORY: ${{ github.repository }}
+        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        BASE_SHA: ${{ steps.sync_analyze.outputs.analyzed_sha }}
+        BASE_ANALYSIS_PATH: ${{ steps.sync_analyze.outputs.analysis_dir }}/analysis.json
+        BASE_STORE_NAME: ${{ steps.state.outputs.interface_base_name }}
+        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
+        STORED_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/interface
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        LICENSE_KEY: ${{ inputs.license_key }}
+      run: python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py" interface
+
+    # A final answer under its name; any other as <name>-partial, which never replaces it.
+    - name: Store the interface
+      if: always() && steps.guard.outputs.is_fork != 'true' && steps.interface.outputs.base_store != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.interface.outputs.base_store }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/interface-base
+        retention-days: ${{ endsWith(steps.interface.outputs.base_store, '-partial') && 3 || 30 }}
+        overwrite: true
+        if-no-files-found: ignore
+
     - name: Deliver baseline
       id: sync_commit
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync'
@@ -692,9 +724,8 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github_token }}
         GITHUB_SERVER_URL: ${{ github.server_url }}
         REPOSITORY: ${{ github.repository }}
-        # read, off (turned off, or the step skipped) or failed (it tried and got none, or crashed before
-        # saying): on failed the baseline holds an error document, never an older commit's interface.
-        INTERFACE: ${{ steps.interface.outcome == 'skipped' && 'off' || steps.interface.outputs.interface || 'failed' }}
+        # Staged by the interface step; absent when it did not read one.
+        INTERFACE_PATH: ${{ runner.temp }}/cb-state/${{ github.action }}/out/interface-base/interface.json
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
 
     # Opt-in; never fails the run. A composite step cannot set timeout-minutes (the runner rejects
@@ -844,7 +875,7 @@ runs:
 
     # After the artifact holds the analysis and before it is uploaded: each feature is one more
     # file in it. Uses production by default; an empty URL disables it. It never fails the run.
-    - name: Generate review journeys, run architecture and merge-risk checks and read the interface
+    - name: Generate review journeys and run architecture and merge-risk checks
       id: remote_features
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && inputs.review_guide_url != ''
       continue-on-error: true
@@ -900,6 +931,72 @@ runs:
         name: codeboarding-service-pr${{ steps.guard.outputs.pr_number }}
         path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/service
         retention-days: ${{ inputs.warmstart_retention_days }}
+        overwrite: true
+        if-no-files-found: ignore
+
+    # After both analyses are stored, as in sync, and before the artifact is uploaded, which carries them
+    # as closed/interface.json and closed/interface.base.json. The base is the merge base's entry in the
+    # same store sync writes, so it is read once per commit. Never stores a fork's (fetch-state.sh never
+    # reads one either); a fork's head has no name and is read every time.
+    - name: Fetch the stored interfaces
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && inputs.review_guide_url != '' && steps.state.outputs.interface_base_name != '' && inputs.fresh_analysis != 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        GH_ENTERPRISE_TOKEN: ${{ inputs.github_token }}
+        GH_HOST: ${{ github.server_url }}
+        REPOSITORY: ${{ github.repository }}
+        BASE_NAME: ${{ steps.state.outputs.interface_base_name }}
+        HEAD_NAME: ${{ steps.state.outputs.interface_head_name }}
+        STORED_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/interface
+      run: "$GITHUB_ACTION_PATH/scripts/action/fetch-interface.sh"
+
+    - name: Read the interfaces
+      id: review_interface
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && inputs.review_guide_url != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
+        CLOSED_FEATURES_SOURCE: ${{ inputs.closed_features_source }}
+        MODE: review
+        REPOSITORY: ${{ github.repository }}
+        ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
+        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
+        HEAD_ANALYSIS_PATH: ${{ steps.review_analyze.outputs.analysis_path }}
+        HEAD_STORE_NAME: ${{ steps.state.outputs.interface_head_name }}
+        BASE_SHA: ${{ steps.guard.outputs.merge_base_sha }}
+        BASE_ANALYSIS_PATH: ${{ steps.review_baseline.outputs.base_analysis_path }}
+        BASE_STORE_NAME: ${{ steps.state.outputs.interface_base_name }}
+        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
+        STORED_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/interface
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        LICENSE_KEY: ${{ inputs.license_key }}
+      run: python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py" interface
+
+    - name: Store the base interface
+      if: always() && steps.guard.outputs.is_fork != 'true' && steps.review_interface.outputs.base_store != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.review_interface.outputs.base_store }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/interface-base
+        retention-days: ${{ endsWith(steps.review_interface.outputs.base_store, '-partial') && 3 || 30 }}
+        overwrite: true
+        if-no-files-found: ignore
+
+    # Kept as long as the head's analysis: only this pull request's later runs read it.
+    - name: Store the head interface
+      if: always() && steps.guard.outputs.is_fork != 'true' && steps.review_interface.outputs.head_store != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.review_interface.outputs.head_store }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/interface-head
+        retention-days: ${{ endsWith(steps.review_interface.outputs.head_store, '-partial') && 3 || inputs.warmstart_retention_days }}
         overwrite: true
         if-no-files-found: ignore
 
