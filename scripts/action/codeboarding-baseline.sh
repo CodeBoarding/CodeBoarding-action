@@ -126,11 +126,9 @@ save_to_codeboarding_baseline() {
   if [ -f "$interface" ]; then
     cp "$interface" "$tree/.codeboarding/interface.json"
   elif [ "${INTERFACE:-}" = failed ]; then
-    python3 -c 'import json,os,sys
-detail = "the interface step stopped before storing a result"
-document = {"repo": os.environ["REPOSITORY"], "sha": sys.argv[2], "error": "request_failed", "detail": detail}
-open(sys.argv[1], "w").write(json.dumps(document))' "$tree/.codeboarding/interface.json" "$BASE_SHA"
-    echo "::notice::Interface of ${BASE_SHA:0:7} failed: request_failed: the interface step stopped before storing a result."
+    # shellcheck disable=SC2153 # REPOSITORY comes from the step's env.
+    python3 "$ACTION_PATH/scripts/remote_features.py" interface-error "$tree/.codeboarding/interface.json" \
+      "$REPOSITORY" "$BASE_SHA" "the interface step stopped before storing a result"
   fi
   # Engine output is never edited; which commit it describes, and under which
   # configuration, lives here and in the commit's trailers only.

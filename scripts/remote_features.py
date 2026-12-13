@@ -3,6 +3,7 @@
 interface, and for the interface of each commit sync analyses (`remote_features.py sync`).
 `remote_features.py interface-request` writes the interface request for a checkout without sending it,
 and `interface-request --limits` the limits it is cut to, for tests run from outside.
+`remote_features.py interface-error` writes a request_failed error document, for sync's delivery.
 
 Runs after the review analysis. The four requests go out in parallel and independently: any one
 failing leaves the others alone, and nothing here fails the run. The guide is stored as
@@ -161,6 +162,8 @@ MERGE_RISK_UNCHECKED = {
 MAX_MARKER_CHARS = 8_000
 # The service parses and calls no model; past this the run stores an error document for the interface.
 INTERFACE_TIMEOUT = 180
+# The most an error document's detail and its log line keep of the reason, "..." included.
+MAX_DETAIL_CHARS = 500
 # The newest hundred tag names, one page: the service keeps the versions they release for a package it
 # publishes, and a version a product depends on is a recent one.
 TAGS_QUERY = """
@@ -991,27 +994,42 @@ def is_interface(document, sha: str) -> bool:
 
 
 def failed_interface(repo: str, sha: str, error: Exception) -> bytes:
-    """The error document stored in place of the interface of `sha` that the service did not give, after one
-    line in the log: {"repo", "sha", "error", "detail"}, where `error` is the service's own code when its
-    answer named one (too_many_entries, over_budget, ...) and request_failed for anything else (another error
-    answer, a network failure, a request that could not be built), and `detail` is one line for people.
-    too_many_entries alone also carries the service's `family`, after `error`, for readers to name it. A
-    refused caller and a request not sent (Skip: too large, no token) are a plain line, the rest a notice."""
-    code, detail = "request_failed", str(error) if isinstance(error, Skip) else f"{type(error).__name__}: {error}"
-    family = {}
-    if isinstance(error, HTTPError):
-        body = _error_body(error)
-        named = body.get("error") if isinstance(body.get("error"), str) else ""
-        code = named or code
-        if named == "too_many_entries":
-            family = {"family": body.get("family") if isinstance(body.get("family"), str) else ""}
-            detail = f"too many {family['family']} entries to read (the service answered {error.code})"
-        else:
-            detail = f"the service answered {error.code}: {body.get('message') or named or error.reason}"
-    detail = " ".join(detail.split())
+    """The error document (error_document) stored in place of the interface of `sha` that the service did
+    not give. Its code is the service's own when its error answer named one (too_many_entries, over_budget,
+    auth, failed, ...) and request_failed for anything else: an error answer that names none, an answer that
+    is no interface or a broken error answer (too_many_entries without its family), a network failure, a
+    request that could not be built. A refused caller and a request not sent (Skip: too large, no token)
+    are a plain line in the log, the rest a notice."""
+    body = _error_body(error) if isinstance(error, HTTPError) else {}
+    named = body.get("error") if isinstance(body.get("error"), str) else ""
+    if named == "too_many_entries" and not isinstance(body.get("family"), str):
+        # The service always names the family with this code, so an answer without it is a broken one.
+        error = ValueError(f"the service answered {error.code} too_many_entries without a family")
+    if not isinstance(error, HTTPError):
+        code, family = "request_failed", None
+        detail = str(error) if isinstance(error, Skip) else f"{type(error).__name__}: {error}"
+    elif named == "too_many_entries":
+        code, family = named, body["family"]
+        detail = f"too many {family} entries to read (the service answered {error.code})"
+    else:
+        code, family, message = named or "request_failed", None, body.get("message")
+        message = message if message is None or isinstance(message, str) else json.dumps(message, ensure_ascii=False)
+        detail = f"the service answered {error.code}: {message or named or error.reason}"
     quiet = isinstance(error, Skip) or isinstance(error, HTTPError) and error.code in (401, 402, 403, 404)
+    return error_document(repo, sha, code, detail, family, quiet)
+
+
+def error_document(repo: str, sha: str, code: str, detail: str, family: str | None = None, quiet=False) -> bytes:
+    """The error document stored in place of an interface, after one line in the log, a notice unless
+    `quiet`: {"repo", "sha", "error", "detail"}, where `error` is `code` and `detail` one line for people, at
+    most MAX_DETAIL_CHARS. too_many_entries alone also carries the service's `family`, after `error`, for
+    readers to name it."""
+    detail = " ".join(detail.split())
+    if len(detail) > MAX_DETAIL_CHARS:
+        detail = detail[: MAX_DETAIL_CHARS - 3] + "..."
     print(f"{'' if quiet else '::notice::'}Interface of {sha[:7]} failed, storing its error document: {code}: {detail}")
-    return json.dumps({"repo": repo, "sha": sha, "error": code, **family, "detail": detail}).encode()
+    named = {} if family is None else {"family": family}
+    return json.dumps({"repo": repo, "sha": sha, "error": code, **named, "detail": detail}).encode()
 
 
 @contextmanager
@@ -1048,9 +1066,10 @@ def run_interface(service_url: str, headers: dict | Exception, env: dict, artifa
     """The interface at the head, saved as closed/interface.json, and at the merge base as
     closed/interface.base.json: a copy of the one the base analysis carries when it is that commit's from the
     head's extractor (sync saves it there), else read from the service. Each that the service does not give
-    is saved as its error document (failed_interface), and an error document is never copied, so a failed
-    head reads the base from the service. `headers` is the error that kept the run from getting them when it
-    could not: then both are that error's documents. Without source neither is asked for."""
+    is saved as its error document (failed_interface), and an error document is never copied. A failed head
+    has no extractor for the base to match and nothing to compare it with, so the base is not asked for.
+    `headers` is the error that kept the run from getting them when it could not: then the head is that
+    error's document. Without source neither is asked for."""
     if not source_allowed(env):
         print("Interface skipped: source is off for this workflow")
         return
@@ -1059,18 +1078,18 @@ def run_interface(service_url: str, headers: dict | Exception, env: dict, artifa
         tags = repository_tags(env)
         head_sha = metadata["head_sha"]
         head_analysis, base_analysis = Path(env["HEAD_ANALYSIS_PATH"]), Path(env["BASE_ANALYSIS_PATH"])
-        extractor = None
+        closed.mkdir(parents=True, exist_ok=True)
         try:
             if isinstance(headers, Exception):
                 raise headers
             head = interface(service_url, headers, env, Path(env["CHECKOUT_DIR"]), head_sha, head_analysis, tags)
-            extractor = json.loads(head)["extractor"]
         except Exception as error:
-            head = failed_interface(repo, head_sha, error)
-        closed.mkdir(parents=True, exist_ok=True)
+            (closed / INTERFACE_NAME).write_bytes(failed_interface(repo, head_sha, error))
+            print("Base interface skipped: the head's interface failed")
+            return
         (closed / INTERFACE_NAME).write_bytes(head)
-        if extractor:
-            print(f"Interface: saved closed/{INTERFACE_NAME}.")
+        extractor = json.loads(head)["extractor"]
+        print(f"Interface: saved closed/{INTERFACE_NAME}.")
         base_sha = metadata.get("merge_base_sha") or metadata.get("base_sha")
         if not base_sha:
             print("Base interface skipped: the review's metadata names no merge base")
@@ -1080,19 +1099,16 @@ def run_interface(service_url: str, headers: dict | Exception, env: dict, artifa
             saved = json.loads(base)
         except (OSError, ValueError):
             saved = None
-        if extractor and is_interface(saved, base_sha) and saved["extractor"] == extractor:
+        if is_interface(saved, base_sha) and saved["extractor"] == extractor:
             source = "copied from the baseline"
         else:
             try:
-                if isinstance(headers, Exception):
-                    raise headers
                 with _worktree(env, base_sha) as checkout:
                     base = interface(service_url, headers, env, checkout, base_sha, base_analysis, tags)
             except Exception as error:
                 base, source = failed_interface(repo, base_sha, error), None
             else:
-                source = f"the baseline had no interface of {base_sha[:7]}"
-                source += f" from {extractor}" if extractor else ""
+                source = f"the baseline had no interface of {base_sha[:7]} from {extractor}"
         (closed / INTERFACE_BASE_NAME).write_bytes(base)
         if source:
             print(f"Interface: saved closed/{INTERFACE_BASE_NAME}: {source}.")
@@ -1249,4 +1265,10 @@ def interface_request_command(argv: list[str]) -> int:
 if __name__ == "__main__":
     if sys.argv[1:2] == ["interface-request"]:
         sys.exit(interface_request_command(sys.argv[2:]))
+    if sys.argv[1:2] == ["interface-error"]:
+        # `interface-error <path> <repo> <sha> <detail>`: the error document delivery stores for a sync whose
+        # interface step stopped before storing one.
+        path, repo, sha, detail = sys.argv[2:]
+        Path(path).write_bytes(error_document(repo, sha, "request_failed", detail))
+        sys.exit(0)
     sys.exit(sync() if sys.argv[1:] == ["sync"] else main())

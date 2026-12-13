@@ -1343,6 +1343,7 @@ class InterfaceSyncTests(unittest.TestCase):
 
         notice, plain = "::notice::Interface of", "Interface of"
         no_interface = f"ValueError: the service returned no interface of {self.sha[:7]}"
+        long = "the service answered 500: " + "x" * (remote_features.MAX_DETAIL_CHARS - 29) + "..."
         cases = {
             "server error": (
                 lambda p, b: (500, {"message": "broken"}),
@@ -1350,11 +1351,47 @@ class InterfaceSyncTests(unittest.TestCase):
                 "request_failed",
                 "the service answered 500: broken",
             ),
+            "a message over lines": (
+                lambda p, b: (500, {"message": "broken\n  at  one\r\n\tplace"}),
+                notice,
+                "request_failed",
+                "the service answered 500: broken at one place",
+            ),
+            "a message over the cap": (
+                lambda p, b: (500, {"message": "x" * 600}),
+                notice,
+                "request_failed",
+                long,
+            ),
+            "a message that is an object": (
+                lambda p, b: (500, {"message": {"why": "busy"}}),
+                notice,
+                "request_failed",
+                'the service answered 500: {"why": "busy"}',
+            ),
+            "an error answer that is no JSON": (
+                lambda p, b: (502, b"<html>bad gateway</html>"),
+                notice,
+                "request_failed",
+                "the service answered 502: Bad Gateway",
+            ),
+            "an error code that is no string": (
+                lambda p, b: (422, {"error": 5, "message": "five"}),
+                notice,
+                "request_failed",
+                "the service answered 422: five",
+            ),
             "too many entries": (
                 lambda p, b: (422, {"error": "too_many_entries", "family": "npm"}),
                 notice,
                 "too_many_entries",
                 "too many npm entries to read (the service answered 422)",
+            ),
+            "too many entries without the family": (
+                lambda p, b: (422, {"error": "too_many_entries"}),
+                notice,
+                "request_failed",
+                "ValueError: the service answered 422 too_many_entries without a family",
             ),
             "over budget": (
                 lambda p, b: (422, {"error": "over_budget"}),
@@ -1375,7 +1412,12 @@ class InterfaceSyncTests(unittest.TestCase):
                 "request_failed",
                 "the service answered 404: Not Found",
             ),
-            "garbage": (lambda p, b: (200, b"<html>bad gateway</html>"), notice, "request_failed", "JSONDecodeError: "),
+            "garbage": (
+                lambda p, b: (200, b"<html>bad gateway</html>"),
+                notice,
+                "request_failed",
+                "JSONDecodeError: Expecting value: line 1 column 1 (char 0)",
+            ),
             "no extractor": (lambda p, b: (200, {"sha": self.sha}), notice, "request_failed", no_interface),
             "another commit": (
                 lambda p, b: (200, {"extractor": EXTRACTOR, "sha": "other"}),
@@ -1383,16 +1425,16 @@ class InterfaceSyncTests(unittest.TestCase):
                 "request_failed",
                 no_interface,
             ),
-            "timeout": (slow, notice, "request_failed", ""),
+            "timeout": (slow, notice, "request_failed", "TimeoutError: timed out"),
         }
+        self.assertEqual(len(long), remote_features.MAX_DETAIL_CHARS)
         for case, (respond, line, code, detail) in cases.items():
             with self.subTest(case), mock.patch.object(remote_features, "INTERFACE_TIMEOUT", 0.2):
                 _service, printed = self.run_sync(respond, "failed")
                 document = self.error_document()
                 self.assertEqual(document["error"], code)
                 self.assertEqual(document.get("family"), "npm" if code == "too_many_entries" else None)
-                self.assertTrue(document["detail"].startswith(detail), document)
-                self.assertNotIn("\n", document["detail"])
+                self.assertEqual(document["detail"], detail)
                 self.assertEqual(len(printed), 1, printed)
                 self.assertTrue(printed[0].startswith(line), printed)
                 self.assertIn(f"{code}: {document['detail']}", printed[0])
@@ -1504,11 +1546,13 @@ class InterfaceReviewTests(unittest.TestCase):
                 saved.unlink(missing_ok=True)
                 if kept is not None:
                     saved.write_text(kept if isinstance(kept, str) else json.dumps(kept))
-                service, _ = self.run_interface(_interface_answer)
+                service, printed = self.run_interface(_interface_answer)
                 evidence = {_sent(r)["sha"]: _evidence(r) for r in service.requests}
                 self.assertEqual(
                     evidence[self.base]["manifests"], {"package.json": '{"version": "1"}'}, "at the merge base"
                 )
+                source = f"the baseline had no interface of {self.base[:7]} from {EXTRACTOR}"
+                self.assertEqual(printed[-1], f"Interface: saved closed/interface.base.json: {source}.")
                 self.assertEqual(evidence[self.base]["paths"], ["package.json"])
                 self.assertEqual(evidence[self.head]["manifests"], {"package.json": '{"version": "2"}'})
                 self.assertEqual(evidence[self.head]["statements"], {"a.py": [[1, "import os"]]})
@@ -1530,19 +1574,31 @@ class InterfaceReviewTests(unittest.TestCase):
     def stored(self, name: str) -> dict:
         return json.loads((self.artifact / "closed" / name).read_text())
 
-    def test_a_failed_head_or_base_is_stored_as_its_error_document(self):
+    def test_a_failed_head_is_stored_as_its_error_document_and_leaves_the_base_unasked(self):
+        # With no head there is no extractor to match and nothing to compare with, so the base is not
+        # read, nor copied from the baseline.
+        (self.base_dir / "interface.json").write_text(json.dumps({"sha": self.base, "extractor": EXTRACTOR}))
         too_many = (422, {"error": "too_many_entries", "family": "maven"})
-        _service, printed = self.run_interface(lambda p, b: too_many)
+        with mock.patch.object(remote_features, "_worktree") as worktree:
+            service, printed = self.run_interface(lambda p, b: too_many)
+        worktree.assert_not_called()
+        self.assertEqual([_sent(r)["sha"] for r in service.requests], [self.head])
+        self.assertEqual(self.closed(), ["interface.json"])
         detail = "too many maven entries to read (the service answered 422)"
-        for name, sha in (("interface.json", self.head), ("interface.base.json", self.base)):
-            stored = self.stored(name)
-            self.assertEqual(
-                stored, {"repo": "o/r", "sha": sha, "error": "too_many_entries", "family": "maven", "detail": detail}
-            )
-            self.assertEqual(list(stored), ["repo", "sha", "error", "family", "detail"], "family after error")
-        self.assertEqual(len(printed), 2, "one line each")
-        self.assertTrue(all(line.startswith("::notice::Interface of") for line in printed), printed)
+        stored = self.stored("interface.json")
+        self.assertEqual(
+            stored, {"repo": "o/r", "sha": self.head, "error": "too_many_entries", "family": "maven", "detail": detail}
+        )
+        self.assertEqual(list(stored), ["repo", "sha", "error", "family", "detail"], "family after error")
+        self.assertEqual(
+            printed,
+            [
+                f"::notice::Interface of {self.head[:7]} failed, storing its error document: too_many_entries: {detail}",
+                "Base interface skipped: the head's interface failed",
+            ],
+        )
 
+    def test_a_failed_base_is_stored_as_its_error_document(self):
         def base_fails(path, body):
             return (500, {}) if _sent({"body": body})["sha"] == self.base else _interface_answer(path, body)
 
@@ -1555,26 +1611,7 @@ class InterfaceReviewTests(unittest.TestCase):
         )
         self.assertTrue(printed[-1].startswith(f"::notice::Interface of {self.base[:7]} failed"), printed)
 
-    def test_a_failed_head_still_reads_the_base_and_never_copies_the_baseline(self):
-        # With no head there is no extractor to match, so the baseline's copy proves nothing.
-        (self.base_dir / "interface.json").write_text(json.dumps({"sha": self.base, "extractor": EXTRACTOR}))
-
-        def head_fails(path, body):
-            return (
-                (402, {"error": "quota"})
-                if _sent({"body": body})["sha"] == self.head
-                else _interface_answer(path, body)
-            )
-
-        service, _printed = self.run_interface(head_fails)
-        self.assertEqual(sorted(_sent(r)["sha"] for r in service.requests), sorted([self.head, self.base]))
-        self.assertEqual(self.stored("interface.json")["error"], "quota")
-        base = [r for r in service.requests if _sent(r)["sha"] == self.base][0]
-        self.assertEqual(
-            (self.artifact / "closed" / "interface.base.json").read_bytes(), _interface_answer("", base["body"])[1]
-        )
-
-    def test_no_credentials_store_both_error_documents_and_send_nothing(self):
+    def test_no_credentials_store_the_heads_error_document_and_send_nothing(self):
         service = _Server(_interface_answer)
         self.addCleanup(service.close)
         failure = RuntimeError("getting credentials failed: OSError: no token")
@@ -1583,10 +1620,11 @@ class InterfaceReviewTests(unittest.TestCase):
         worktree.assert_not_called()
         self.assertEqual(service.requests, [])
         detail = "RuntimeError: getting credentials failed: OSError: no token"
-        for name, sha in (("interface.json", self.head), ("interface.base.json", self.base)):
-            self.assertEqual(
-                self.stored(name), {"repo": "o/r", "sha": sha, "error": "request_failed", "detail": detail}
-            )
+        self.assertEqual(self.closed(), ["interface.json"])
+        self.assertEqual(
+            self.stored("interface.json"),
+            {"repo": "o/r", "sha": self.head, "error": "request_failed", "detail": detail},
+        )
 
     def test_a_base_that_cannot_be_checked_out_is_stored_as_its_error_document(self):
         with mock.patch.object(remote_features, "_worktree", side_effect=RuntimeError("could not fetch it")):
