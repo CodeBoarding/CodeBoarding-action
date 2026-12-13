@@ -5,10 +5,10 @@ collected on the runner.
 The service's /v1/interface rules read what a repository publishes and depends on from its manifests,
 lockfiles and install steps, what its code imports from its import-like statements, which modules a
 package ships from the repository's file list, and which routes it serves, which services, hosts and
-repositories it calls and which files it reads and writes from its configuration files and from the lines
-of code and steps that hold an address. So this sends exactly that and nothing else: manifests and
-configuration files whole, every import, package and namespace statement and every install line with its
-file and line, the lines picked by token (below), and every tracked path. Code leaves the runner only as
+repositories it calls and which files and formats it reads and writes from its configuration files, its
+JSON Schemas and the lines of code and steps that hold an address. So this sends exactly that and nothing
+else: manifests, configuration files and JSON Schemas whole, every import, package and namespace statement
+and every install line with its file and line, the lines picked by token (below), and every tracked path. Code leaves the runner only as
 those statements and picked lines, a pick at most MAX_RUN_LINES lines, secrets blanked, and a large
 repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz before lines.
 
@@ -25,9 +25,9 @@ repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz before line
   path marks a Python project, and running code is the only way to read what it declares.
 - Manifests are found by name (MANIFESTS). A lockfile in an example folder belongs to no product and is not
   sent at all.
-- Configuration files are found by name (CONFIG_FILES), and also are a YAML file with a line that starts
-  with `apiVersion:` and one that starts with `kind:` (Kubernetes, Helm templates) and a `values*.yaml`
-  beside a `Chart.yaml`. They go in `manifests` too. A `.env` or any `.env.*` but `.env.example` holds real
+- Configuration files are found by name (CONFIG_FILES; a JSON Schema, SCHEMAS, is one), and also are a YAML
+  file with a line that starts with `apiVersion:` and one that starts with `kind:` (Kubernetes, Helm
+  templates) and a `values*.yaml` beside a `Chart.yaml`. They go in `manifests` too. A `.env` or any `.env.*` but `.env.example` holds real
   values and is never read.
 - Statements are read from code (CODE): Python's with its own parser, and the others with a scanner that
   knows each language's comments and strings, so nothing inside either is ever a statement. Step files
@@ -43,9 +43,9 @@ repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz before line
   run up to MAX_RUN_LINES (_extent). An item is whole lines as the file has them but for their secrets,
   `[first line, text]`; picks that touch or overlap are one item. A line over MAX_LINE_CHARS is never
   picked, and its file is listed in `left_out`.
-- Secrets never leave the runner (blank_secrets, _blank_inside): every configuration file, every
-  statement and every picked line is sent with a secret key's value, a URL's userinfo and a bearer token
-  blanked, and a Kubernetes `Secret` document is not sent at all.
+- Secrets never leave the runner (blank_secrets, _blank_inside): every configuration file but a JSON Schema
+  (which holds no values), every statement and every picked line is sent with a secret key's value, a URL's
+  userinfo and a bearer token blanked, and a Kubernetes `Secret` document is not sent at all.
 - A file whose statements or lines cannot be read is listed in `left_out`, and whichever could be read
   is still sent.
 - A manifest, configuration or other YAML file over MAX_MANIFEST_BYTES, and a code or step file over
@@ -126,8 +126,11 @@ def _by_name(names: tuple[str, ...]) -> re.Pattern:
 
 
 MANIFESTS = _by_name(MANIFEST_NAMES)
-# What the service's HTTP, service and repository rules read whole, by file name at any depth. Never `.env`
-# or another `.env.*`: those hold real values.
+# What the service's artifact rules read whole: a JSON Schema's `$id` and properties.
+SCHEMA_NAME = "*.schema.json"
+SCHEMAS = _by_name((SCHEMA_NAME,))
+# What the service's HTTP, service, repository and artifact rules read whole, by file name at any depth. Never
+# `.env` or another `.env.*`: those hold real values.
 CONFIG_NAMES = (
     "docker-compose*.yml",
     "docker-compose*.yaml",
@@ -142,6 +145,7 @@ CONFIG_NAMES = (
     "bootstrap*.yaml",
     ".gitmodules",
     "CNAME",
+    SCHEMA_NAME,
 )
 CONFIG_FILES = _by_name(CONFIG_NAMES)
 # Read whole too, by what they hold or where they are: Kubernetes manifests and Helm templates, and a Helm
@@ -276,7 +280,7 @@ def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dic
         elif manifest:
             manifests[name] = text
         elif config:
-            manifests[name] = blank_secrets(name, text)
+            manifests[name] = text if SCHEMAS.search(name) else blank_secrets(name, text)
         elif program:
             found, picked, cut = _program(name, text)
             if found:

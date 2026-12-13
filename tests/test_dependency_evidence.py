@@ -755,6 +755,23 @@ class ConfigFileTests(unittest.TestCase):
         left_out = ["appsettings.json", "big.yaml", "compose.yaml"]
         self.assertEqual((evidence["manifests"], evidence["left_out"]), ({}, left_out))
 
+    def test_json_schemas_are_sent_whole_at_any_depth_but_not_from_tests(self):
+        schema = '{\n  "$id": "https://acme.dev/health_report.schema.json",\n  "properties": {"token": {"type": "string"}}\n}\n'
+        files = {"schemas/health_report.schema.json": schema, "order.schema.json": '{"$id": "order"}'}
+        files |= {"tests/fixtures/x.schema.json": "{}", "src/x_test/a.schema.json": "{}", "schema.json": "{}"}
+        files |= {"health_report.json": "{}", "a.schema.yaml": "$id: a\n"}
+        evidence = dependency_evidence.collect(_checkout(files, self.root))
+        self.assertEqual(
+            evidence["manifests"],
+            {
+                "schemas/health_report.schema.json": schema,
+                "order.schema.json": '{"$id": "order"}',
+                "src/x_test/a.schema.json": "{}",
+            },
+            "a schema holds no values: it is sent as it is, a property named like a secret too",
+        )
+        self.assertEqual(evidence["paths"], sorted(files))
+
     def test_package_manifests_are_sent_as_they_are(self):
         files = {"package.json": '{"dependencies": {"js-tokens": "^4.0.0"}, "secret": "kept"}\n'}
         evidence = dependency_evidence.collect(_checkout(files, self.root))
