@@ -4,24 +4,123 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: multi-repo-integration-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   request:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The tests repo is private and this one is public, so its action cannot be used here. As
+    # CodeBoarding-tests does for Core, the run is dispatched into the private repo, which checks
+    # this commit out and runs the request stage there; its logs stay private. A pull request from a
+    # fork gets no App key, so it runs only from a branch of this repository.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
-      - uses: actions/checkout@v4
+      # The token may only dispatch and read runs in the tests repo (`actions: write`), never read
+      # its contents. A client id (prefix "Iv") may be stored in CODEBOARDING_APP_ID; it is routed to
+      # client-id, as codeboarding-sync does.
+      - name: Mint a token for the tests repo (client id)
+        id: token-client-id
+        if: ${{ vars.CODEBOARDING_APP_CLIENT_ID != '' || startsWith(vars.CODEBOARDING_APP_ID, 'Iv') }}
+        uses: actions/create-github-app-token@v3
         with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
+          client-id: ${{ vars.CODEBOARDING_APP_CLIENT_ID != '' && vars.CODEBOARDING_APP_CLIENT_ID || vars.CODEBOARDING_APP_ID }}
+          private-key: ${{ secrets.CODEBOARDING_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: multi-repo-integration-tests
+          permission-actions: write
+
+      - name: Mint a token for the tests repo (app id)
+        id: token-app-id
+        if: ${{ vars.CODEBOARDING_APP_CLIENT_ID == '' && vars.CODEBOARDING_APP_ID != '' && !startsWith(vars.CODEBOARDING_APP_ID, 'Iv') }}
+        uses: actions/create-github-app-token@v3
         with:
-          python-version: '3.12'
-      # The request command reads analysis.json through Core's parser, as a run does.
-      - name: Install the pinned CodeBoarding release
-        run: python -m pip install --disable-pip-version-check "$(sed -n "s/.*'\(codeboarding==[^']*\)'.*/\1/p" action.yml)"
-      # The setups and expected requests, at a pinned commit: bump it to take new expectations.
-      - uses: CodeBoarding/multi-repo-integration-tests@e1af583d6f66a51f225076f73283cbb4ad359969
-        with:
-          stage: request
+          app-id: ${{ vars.CODEBOARDING_APP_ID }}
+          private-key: ${{ secrets.CODEBOARDING_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: multi-repo-integration-tests
+          permission-actions: write
+
+      - name: Dispatch and await the request stage
+        env:
+          GH_TOKEN: ${{ steps.token-client-id.outputs.token || steps.token-app-id.outputs.token }}
+          TESTS_REPO: CodeBoarding/multi-repo-integration-tests
+          WORKFLOW: request-stage.yml
+          # The setups and expected requests, at a pinned commit: bump it to take new expectations.
+          TESTS_SHA: 1adc00c20c50f259f7287877b4aeef6de5ef465b
+          # On a pull request github.sha is a merge commit, so name the branch's own head.
+          ACTION_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::Could not mint a CodeBoarding App token. Check CODEBOARDING_APP_CLIENT_ID (or CODEBOARDING_APP_ID) and CODEBOARDING_APP_PRIVATE_KEY."
+            exit 1
+          fi
+
+          # The run-name carries this id, so the run found is the one this job started.
+          dispatch_id="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          # --ref is required: without it gh looks the default branch up with `contents: read`,
+          # which the token does not have.
+          gh workflow run "$WORKFLOW" --repo "$TESTS_REPO" --ref main \
+            -f "action_sha=$ACTION_SHA" -f "tests_sha=$TESTS_SHA" -f "dispatch_id=$dispatch_id"
+
+          run_id=""
+          for _ in $(seq 1 24); do
+            sleep 5
+            run_id=$(gh run list --repo "$TESTS_REPO" --workflow "$WORKFLOW" --event workflow_dispatch --limit 30 \
+              --json databaseId,name,displayTitle \
+              -q "[.[] | select(((.name // \"\") + \" \" + (.displayTitle // \"\")) | contains(\"[$dispatch_id]\"))] | first | .databaseId" \
+              2>/dev/null || true)
+            [ -n "$run_id" ] && [ "$run_id" != "null" ] && break
+          done
+          if [ -z "$run_id" ] || [ "$run_id" = "null" ]; then
+            echo "::error::Dispatched the request stage but could not find its run."
+            exit 1
+          fi
+          run_url="https://github.com/$TESTS_REPO/actions/runs/$run_id"
+          echo "Request stage run: $run_url (logs stay in the private repo)"
+
+          # Polled, not `gh run watch`: watch needs checks:read, which an App token cannot grant. The
+          # token expires about an hour in, so polling stops at 25 minutes, and three API errors in a
+          # row count as lost contact, never as still running.
+          conclusion=""
+          fail_streak=0
+          for _ in $(seq 1 50); do
+            if result=$(gh run view "$run_id" --repo "$TESTS_REPO" --json status,conclusion \
+                  -q '"\(.status)|\(.conclusion // "")"' 2>/dev/null); then
+              fail_streak=0
+              if [ "${result%%|*}" = "completed" ]; then
+                conclusion="${result#*|}"
+                break
+              fi
+            else
+              fail_streak=$((fail_streak + 1))
+              if [ "$fail_streak" -ge 3 ]; then
+                echo "::error::Lost contact with the request stage run after repeated API errors: $run_url"
+                exit 1
+              fi
+            fi
+            sleep 30
+          done
+
+          {
+            echo "### Request stage: \`${conclusion:-unknown}\`"
+            echo ""
+            echo "Action commit \`$ACTION_SHA\`, tests commit \`$TESTS_SHA\`: [run $run_id]($run_url) (maintainers only)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -z "$conclusion" ]; then
+            echo "::error::The request stage run had not finished after 25 minutes: $run_url"
+            exit 1
+          fi
+          if [ "$conclusion" != "success" ]; then
+            echo "::error::The request stage concluded '$conclusion'. See $run_url"
+            exit 1
+          fi
