@@ -57,10 +57,11 @@ Protected tests:
   while running on another vendor's model and CodeBoarding's money, silently.
   Any change that reintroduces a credential fallback breaks this test.
 - `tests/test_depth_check.py::OneDepthContractTests` — every CodeBoarding step
-  in a repository runs at one `depth_cap`. A review reuses what sync saved only at
-  the same depth; a review at 4 next to a sync at the default 2 rebuilt its base
-  on every pull request while every run went green. Whenever two steps can run at
-  different depths, both must fail and name the steps.
+  in a repository runs at one `depth_cap`. Core replays a stored analysis made at
+  another depth to the run's depth, so a review at 4 next to a sync at the default
+  2 would pay for that replay on every pull request while every run went green
+  (before the replay, it rebuilt the base from scratch). Whenever two steps can run
+  at different depths, both must fail and name the steps.
 
 ## Releases
 
