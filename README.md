@@ -253,7 +253,8 @@ service can tell a cut interface from a whole one, and the log names how many an
 - In a review, the head's goes in the artifact as `closed/interface.json` and the merge base's as
   `closed/interface.base.json`. When the base analysis the review used holds the merge base's interface
   from the head's extractor version, which it does when sync saved it, that file is copied without asking
-  the service again. An error document is never copied.
+  the service again. An error document is never copied. When the head's interface failed, the base is not
+  asked for and no `closed/interface.base.json` is saved, since there is nothing to compare it with.
 - In sync, it is read after the analysis and before delivery, and saved beside `analysis.json` in the
   same commit on `codeboarding/baseline` (a rerun that changes nothing commits nothing) and in the base
   analysis published for reviews. With `codeboarding_analysis_location: in_place` it is not committed
@@ -272,13 +273,18 @@ would have been, so a reader can tell a failed read from none:
 {"repo": "owner/name", "sha": "<commit>", "error": "too_many_entries", "family": "npm", "detail": "too many npm entries to read (the service answered 422)"}
 ```
 
-`error` is the code the service's answer named (`too_many_entries`, the only one that also carries the
-service's `family`, `over_budget` and so on), and `request_failed` for anything else: another error answer, a refused caller
-(401, 402 or 403), a missing `/v1/interface` route (404), no answer within 3 minutes, an answer that is no
-interface of the commit asked about, a request too large to send, or in sync a missing `id-token: write`.
-Each is one line in the log, a notice unless the caller was refused or the request was too large; none
-fails the run or the step. A sync whose interface step crashed before saving anything stores a
-`request_failed` error document too, so `codeboarding/baseline` never keeps an older commit's interface.
+When the service answered with an error that names its code, `error` is that code as the service sent it:
+`auth` for a refused caller, `bad_bundle` for a request it could not read, `not_found` for a missing
+route, `over_budget` for an extraction over its time or memory, `too_many_entries` for a family over its
+cap on entries (the only code that also carries the service's `family`), `too_large` for an interface too
+large to answer and `failed` when the service broke. `error` is `request_failed` for anything else: an
+error answer that names no code, a `too_many_entries` answer without its family, no answer within 3
+minutes, an answer that is no interface of the commit asked about, a request too large to send, or in
+sync a missing `id-token: write`. `detail` is one line for people, at most 500 characters, a cut one
+ending in `...`. Each is one line in the log, a notice unless the service answered 401, 402, 403 or 404
+or the request was not sent; none fails the run or the step. A sync whose interface step crashed before
+saving anything stores a `request_failed` error document too, so `codeboarding/baseline` never keeps an
+older commit's interface.
 With `closed_features_source: false`, or an empty `review_guide_url`, it is not asked for and nothing is
 saved: a sync removes it from the baseline.
 

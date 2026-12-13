@@ -216,10 +216,12 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertIn("second", git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"))
         detail = "the interface step stopped before storing a result"
         self.assertEqual(
-            json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json")),
-            {"repo": "owner/repo", "sha": sha, "error": "request_failed", "detail": detail},
+            git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"),
+            json.dumps({"repo": "owner/repo", "sha": sha, "error": "request_failed", "detail": detail}),
+            "remote_features.py's error document, byte for byte",
         )
-        self.assertIn(f"::notice::Interface of {sha[:7]} failed: request_failed: {detail}.", result.stdout)
+        line = f"::notice::Interface of {sha[:7]} failed, storing its error document: request_failed: {detail}"
+        self.assertIn(line, result.stdout)
         _result, values = self._deliver(INTERFACE="failed")
         self.assertEqual(values["committed"], "false", "a rerun with the same error document adds nothing")
 
