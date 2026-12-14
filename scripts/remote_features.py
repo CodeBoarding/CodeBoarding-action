@@ -14,12 +14,14 @@ only the pull request's title, description and changed files with their patches,
 analysis, and neither patches nor description when the workflow turns source off, in which case the
 service answers with size and tests alone and says its checklist did not run.
 
-The interface (what a commit provides to and requires from other repositories) is a step of its own,
-after the run's analyses are stored. A review saves its head's as closed/interface.json, the service's
+The interface (what a commit provides to and requires from other repositories) is read after the run's
+analyses are stored: in a step of its own for sync, and for a review in a process of its own beside the
+three requests (start_interface). A review saves its head's as closed/interface.json, the service's
 answer byte for byte, and its merge base's as closed/interface.base.json; sync saves the analysed
 commit's for the baseline commit to carry. Each is kept in the interface store,
-codeboarding-interface-<commit>-<tree>, with the request that was sent, and a rerun for the same commit
-and tree reuses a final answer to an equal request without asking (see interface_step).
+codeboarding-interface-<commit>-<tree>, with the request that was sent and a key of its inputs, and a
+rerun for the same commit and tree reuses a final answer to equal inputs without asking (see
+interface_step).
 Its request sends the component tree (which component holds each file), the repository's newest tag
 names and dependency-evidence.json: the manifests, the import, package and namespace statements and the
 tracked paths the service reads, collected by dependency_evidence.py, never a function body. When the
@@ -93,7 +95,8 @@ warmstart_retention_days, and a push asks again.
 Environment: CLOSED_FUNCTIONS_URL, REPOSITORY, PR_NUMBER, ARTIFACT_DIR, HEAD_ANALYSIS_PATH,
 BASE_ANALYSIS_PATH, CHECKOUT_DIR, GITHUB_TOKEN, GITHUB_API_URL, GITHUB_OUTPUT, and optionally LICENSE_KEY,
 CLOSED_FEATURES_SOURCE, LLM, MODEL, AGENT_MODEL, <PROVIDER>_API_KEY, <PROVIDER>_BASE_URL,
-ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN, PREVIOUS_RESULTS_DIR, SAVE_RESULTS_DIR. The interface step reads
+ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN, PREVIOUS_RESULTS_DIR, SAVE_RESULTS_DIR, and what the interface
+process it starts reads. The interface step reads
 CLOSED_FUNCTIONS_URL, CLOSED_FEATURES_SOURCE, MODE, REPOSITORY, CHECKOUT_DIR, STAGE_DIR, STORED_DIR,
 BASE_SHA, BASE_ANALYSIS_PATH, BASE_STORE_NAME, and for a review HEAD_SHA, HEAD_ANALYSIS_PATH,
 HEAD_STORE_NAME and ARTIFACT_DIR, with GITHUB_TOKEN, LICENSE_KEY, ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN and
@@ -116,9 +119,8 @@ import signal
 import subprocess
 import sys
 import tempfile
-import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
@@ -186,6 +188,9 @@ MAX_MARKER_CHARS = 8_000
 INTERFACE_TIMEOUT = 180
 # The interface step's own bound, for evidence collection, git and the service call of every side together.
 INTERFACE_STEP_SECONDS = 300
+# Bump when interface_request changes what a request holds for the same analysis, tags and evidence rules
+# (see interface_key).
+INTERFACE_KEY_SCHEMA = 1
 # The error codes the same request always gets again (licensing-aws's interface handler): with an interface,
 # the only answers a rerun reuses rather than asks for again.
 FINAL_ERRORS = ("too_many_entries", "over_budget")
@@ -990,17 +995,17 @@ def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifa
 class Side:
     """One commit's interface in the interface step. `role` is `head` for a review's head and `base` for its
     merge base or for the commit sync analysed, as the analysis store names them (resolve-cache-keys.sh);
-    `name` is its name in the interface store, empty where nothing is stored (a fork's head, GitHub
+    `name` is its name in the interface store, empty where nothing is stored (a fork's run, GitHub
     Enterprise Server), and `stored` what the store held for it, by `final` and `partial` (see
-    stored_interface). Filled in as it is read, so a side the step's bound stops keeps the request it got
-    to."""
+    stored_interface). `answer` is set last, once the side is read: a side the step's bound stops has
+    none, and keeps the request it got to."""
 
     role: str
     sha: str
     analysis: Path
     name: str
     stored: dict
-    key: str | None = None
+    key: dict | None = None
     request: bytes | None = None
     answer: bytes | None = None
     reused: bool = False
@@ -1051,30 +1056,58 @@ def repository_tags(env: dict) -> list[str] | None:
         return None
 
 
-def read_interface(side: Side, service_url: str, env: dict, checkout: Path, tags, headers, extractor=None) -> None:
-    """Fills in `side` from the checkout of its commit at `checkout`. Its key is the digest of the request as
-    built, so the request is built every time and only the service call is saved: an equal key whose final
-    answer the store holds is that answer, reused without asking; an equal key without one sends the stored
-    request again; anything else sends the new one. `extractor`, when given, is the one the head's interface
-    came from: a review compares the two sides, so a stored base from another is asked for again. `headers`
-    is called only when a request goes out. An error answer raises HTTPError, for failed_interface."""
-    body, evidence = interface_request(env["REPOSITORY"], side.sha, tags, checkout, side.analysis)
-    side.key = _digest(json.dumps(body))
+def interface_key(service_url: str, tags: list[str] | None, analysis: Path) -> dict:
+    """What decides a side's request beyond its commit and tree, which its store's name holds: the service
+    asked, the tags sent, the analysis whose component tree it carries, and the rules its evidence is
+    collected and cut by (dependency_evidence.py, limits included). Built without collecting anything, so a
+    rerun decides on it first."""
+    return {
+        "schema": INTERFACE_KEY_SCHEMA,
+        "service": service_url,
+        "tags": tags,
+        "analysis": hashlib.sha256(analysis.read_bytes()).hexdigest(),
+        "evidence": hashlib.sha256(Path(dependency_evidence.__file__).read_bytes()).hexdigest(),
+    }
+
+
+def fits(answer: bytes, extractor: str | None) -> bool:
+    """Whether `answer` can stand beside an interface from `extractor` (None: beside anything). A review
+    compares its two sides, so an interface must come from the same extractor; an error document has none to
+    differ."""
+    return extractor is None or _extractor(answer) in (None, extractor)
+
+
+def read_interface(side: Side, service_url: str, env: dict, checkout, tags, headers, extractor=None) -> None:
+    """Fills in `side`, deciding on its key (interface_key) before any work: an equal key whose stored final
+    answer fits `extractor` is that answer, reused with nothing checked out or sent; an equal key without one
+    sends the stored request again as it is; any other checks the commit out (`checkout(sha)`, a context
+    manager of its path), collects its evidence and sends a new request. `headers()` is called only when a
+    request goes out. An error answer raises HTTPError, for failed_interface."""
+    side.key = interface_key(service_url, tags, side.analysis)
     final, partial = side.stored.get("final"), side.stored.get("partial")
-    if final and final["key"] == side.key and extractor in (None, _extractor(final["answer"])):
-        side.answer, side.reused = final["answer"], True
-        print(f"Interface: reused the stored interface of {side.sha[:7]}: its request is unchanged.")
+    if final and final["key"] == side.key and fits(final["answer"], extractor):
+        side.reused, side.answer = True, final["answer"]
+        print(f"Interface: reused the stored interface of {side.sha[:7]}: its inputs are unchanged.")
         return
     kept = next((stored for stored in (final, partial) if stored and stored["key"] == side.key), None)
     if kept:
         side.request = kept["request"]
         print(f"Interface: sending the stored request of {side.sha[:7]} again.")
     else:
+        if last := final or partial:
+            changed = sorted(
+                part for part in side.key.keys() | last["key"].keys() if side.key.get(part) != last["key"].get(part)
+            )
+            print(f"Interface: the stored interface of {side.sha[:7]} was for other inputs ({', '.join(changed)}).")
+        with checkout(side.sha) as path:
+            body, evidence = interface_request(env["REPOSITORY"], side.sha, tags, path, side.analysis)
         side.request = _encode(body, dependency_evidence.MAX_JSON_BYTES, "request", dependency_evidence.PRESET)
-    if left_out := evidence["left_out"]:
-        shown = ", ".join(left_out[:5]) + (", ..." if len(left_out) > 5 else "")
-        total = len(evidence["paths"])
-        print(f"Interface: {len(left_out)} of {total} paths' evidence left out of {side.sha[:7]}'s request: {shown}")
+        if left_out := evidence["left_out"]:
+            shown = ", ".join(left_out[:5]) + (", ..." if len(left_out) > 5 else "")
+            total = len(evidence["paths"])
+            print(
+                f"Interface: {len(left_out)} of {total} paths' evidence left out of {side.sha[:7]}'s request: {shown}"
+            )
     answer = _send(f"{service_url}/v1/interface", side.request, headers(), INTERFACE_TIMEOUT)
     if not is_interface(json.loads(answer), side.sha):
         raise ValueError(f"the service returned no interface of {side.sha[:7]}")
@@ -1148,11 +1181,19 @@ def _worktree(env: dict, sha: str):
         if subprocess.run(fetch, env={**os.environ, **config}, capture_output=True, timeout=300).returncode:
             raise RuntimeError(f"could not fetch {sha[:7]}")
     path = Path(tempfile.mkdtemp(prefix="codeboarding-interface-", dir=env.get("RUNNER_TEMP")))
-    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(path), sha], capture_output=True, check=True)
     try:
+        subprocess.run([*git, "worktree", "add", "-q", "--detach", str(path), sha], capture_output=True, check=True)
         yield path
     finally:
-        subprocess.run([*git, "worktree", "remove", "--force", str(path)], capture_output=True)
+        # Whatever stopped it, the step's bound included, git keeps no worktree of it: the bound's SIGALRM
+        # waits until this is done.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
+        try:
+            subprocess.run([*git, "worktree", "remove", "--force", str(path)], capture_output=True)
+            shutil.rmtree(path, ignore_errors=True)
+            subprocess.run([*git, "worktree", "prune"], capture_output=True)
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
 
 
 def is_final(answer: bytes, sha: str) -> bool:
@@ -1168,21 +1209,26 @@ def _extractor(answer: bytes) -> str | None:
     return json.loads(answer).get("extractor")
 
 
-def stored_interface(directory: Path, service_url: str) -> dict | None:
-    """What the interface store held, as fetch-interface.sh downloaded it to `directory`: the key of its request,
-    the request as sent and the answer. None when nothing was fetched, it cannot be read, or another service
-    answered it."""
+def stored_interface(directory: Path) -> dict | None:
+    """What the interface store held, as fetch-interface.sh downloaded it to `directory`: the key of its request
+    (interface_key), the request as sent and the answer. None when nothing was fetched or it cannot be read."""
     try:
-        metadata = json.loads((directory / "metadata.json").read_text())
-        if metadata["service"] != service_url:
-            return None
         return {
-            "key": metadata["key"],
+            "key": json.loads((directory / "metadata.json").read_text())["key"],
             "request": (directory / REQUEST_NAME).read_bytes(),
             "answer": (directory / INTERFACE_NAME).read_bytes(),
         }
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def handed_on(side: Side, extractor: str | None = None) -> bytes:
+    """What this run hands on for a read side: its answer when that is final, else the store's final answer
+    when it fits `extractor`, since a final answer is never replaced by one that is not, else its answer."""
+    final = side.stored.get("final")
+    if side.reused or is_final(side.answer, side.sha) or not (final and fits(final["answer"], extractor)):
+        return side.answer
+    return final["answer"]
 
 
 class OutOfTime(BaseException):
@@ -1192,22 +1238,6 @@ class OutOfTime(BaseException):
 
 def _out_of_time(_signum, _frame):
     raise OutOfTime(f"no interface within the step's {INTERFACE_STEP_SECONDS} seconds")
-
-
-def _bounded(deadline: float, work) -> None:
-    """`work()`, stopped by OutOfTime at `deadline` (time.monotonic()). A composite step cannot set
-    timeout-minutes, so the step bounds itself; SIGALRM stops evidence collection, git and the service call
-    alike."""
-    left = deadline - time.monotonic()
-    if left <= 0:
-        raise OutOfTime(f"no interface within the step's {INTERFACE_STEP_SECONDS} seconds")
-    previous = signal.signal(signal.SIGALRM, _out_of_time)
-    signal.setitimer(signal.ITIMER_REAL, left)
-    try:
-        work()
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
 
 
 def _guide_and_architecture(
@@ -1387,8 +1417,23 @@ def keep_results(env: dict, key: dict | None, artifact: Path, guide_status: str 
         print(f"::notice::The review service's answers were not kept for the next run: {type(error).__name__}: {error}")
 
 
+def start_interface(env: dict) -> subprocess.Popen:
+    """The review's interface step (interface_step) in a process of its own, started before the review
+    service's requests and waited for after them, so the review waits for it no longer than for them. Its
+    own process: the SIGALRM that bounds it needs a main thread."""
+    return subprocess.Popen([sys.executable, "-u", str(Path(__file__).resolve()), "interface"], env=env)
+
+
 def main(env: dict | None = None) -> int:
     env = dict(os.environ if env is None else env)
+    interface = start_interface(env)
+    try:
+        return _review_service(env)
+    finally:
+        interface.wait()
+
+
+def _review_service(env: dict) -> int:
     try:
         artifact = Path(env["ARTIFACT_DIR"])
         metadata = json.loads((artifact / "metadata.json").read_text())
@@ -1435,53 +1480,63 @@ def main(env: dict | None = None) -> int:
     return 0
 
 
-def stage_interface(side: Side, directory: Path, service_url: str, github_output: str | None) -> bytes:
-    """Lays out `side` in `directory` and returns its interface.json as this run hands it on: its answer, or
-    the store's final answer when this run's is not final, since a final answer is never replaced by one
-    that is not. When this run asked the service and the side has a name, `directory` is also what the
-    interface store keeps (the request as sent, the answer, metadata.json with the request's key and the
-    service), and the step output `<role>_store` names it: the side's name for a final answer,
-    `<name>-partial` for any other."""
+def stage_interface(side: Side, directory: Path, extractor: str | None, outputs: dict) -> bytes:
+    """Lays out a read side in `directory` and returns its interface.json, what this run hands on (handed_on).
+    When this run asked the service and the side has a name, `directory` is also what the interface store
+    keeps: the request as sent, the answer, and metadata.json with the request's key. `outputs` then gets
+    `<role>_store`, the name to store it under: the side's name for a final answer, `<name>-partial` for any
+    other, so it never replaces a final one."""
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
-    final = side.stored.get("final")
-    if not side.reused and final and not is_final(side.answer, side.sha):
+    answer = handed_on(side, extractor)
+    (directory / INTERFACE_NAME).write_bytes(answer)
+    if answer != side.answer:
         print(f"::notice::Interface of {side.sha[:7]}: kept the stored one, this run's answer is not final.")
-        (directory / INTERFACE_NAME).write_bytes(final["answer"])
-        return final["answer"]
-    (directory / INTERFACE_NAME).write_bytes(side.answer)
-    if not side.reused and is_interface(json.loads(side.answer), side.sha):
+        return answer
+    if not side.reused and is_interface(json.loads(answer), side.sha):
         print(f"Interface: read the interface of {side.sha[:7]}.")
     if side.name and side.request is not None:
         (directory / REQUEST_NAME).write_bytes(side.request)
-        metadata = {"kind": "interface", "commit": side.sha, "service": service_url, "key": side.key}
+        metadata = {"kind": "interface", "commit": side.sha, "key": side.key}
         (directory / "metadata.json").write_text(json.dumps(metadata, indent=1))
-        name = side.name if is_final(side.answer, side.sha) else f"{side.name}-partial"
-        if github_output:
-            with open(github_output, "a", encoding="utf-8") as output:
-                output.write(f"{side.role}_store={name}\n")
-    return side.answer
+        outputs[f"{side.role}_store"] = side.name if is_final(answer, side.sha) else f"{side.name}-partial"
+    return answer
 
 
 def interface_step(env: dict | None = None) -> int:
     """`remote_features.py interface`: the interface of each commit this run analysed, read after its analysis
-    is stored, so a slow or failing service never costs the analysis. Sync reads the commit it analysed;
-    a review its head and then its merge base, which it skips when the head has no interface, since there
-    is nothing to compare it with. Each side is read within the step's one bound, INTERFACE_STEP_SECONDS
-    (see read_interface for when the service is asked) and lands in STAGE_DIR/interface-<side>: its
-    interface.json is what this run hands on, which delivery commits and a review copies into its artifact
-    as closed/interface.json and closed/interface.base.json. A final answer of an earlier run is never
-    replaced by one that is not: when this run got no final answer and the store holds one for this commit,
-    that one is handed on (see stage_interface for what is stored). Sync sends only an OIDC token, since its
-    GITHUB_TOKEN can write to the repository. Without source nothing is read. Always exits 0."""
+    is stored, so a slow or failing service never costs the analysis. Sync reads the commit it analysed, as
+    a step of its own; a review its head and then its merge base, in a process the review-service step starts
+    beside its requests (start_interface). A review skips the base when the head has no interface, since
+    there is nothing to compare it with, and asks for the head again when the base came from another
+    extractor than a stored head. The whole step is bound by INTERFACE_STEP_SECONDS, with one SIGALRM:
+    a side it stops is its error document, a side already read keeps its answer. Each side lands in
+    STAGE_DIR/interface-<side> (see stage_interface for what is stored): its interface.json is what this
+    run hands on, which delivery commits and a review copies into its artifact as closed/interface.json and
+    closed/interface.base.json, the latter only beside a head from the same extractor. Sync sends only an
+    OIDC token, since its GITHUB_TOKEN can write to the repository. Without source nothing is read. Always
+    exits 0."""
     env = dict(os.environ if env is None else env)
     if not source_allowed(env):
         print("Interface skipped: source is off for this workflow")
         return 0
+    outputs: dict[str, str] = {}
     try:
         service_url, review = env["CLOSED_FUNCTIONS_URL"].strip().rstrip("/"), env["MODE"] == "review"
         repo, stage, fetched = env["REPOSITORY"], Path(env["STAGE_DIR"]), Path(env["STORED_DIR"])
-        deadline, tags = time.monotonic() + INTERFACE_STEP_SECONDS, []
+        here = lambda _sha: nullcontext(Path(env["CHECKOUT_DIR"]))  # noqa: E731
+        there = lambda sha: _worktree(env, sha)  # noqa: E731
+
+        def side(role: str) -> Side:
+            stored = ((kind, stored_interface(fetched / role / kind)) for kind in ("final", "partial"))
+            prefix = role.upper()
+            return Side(
+                role,
+                env[f"{prefix}_SHA"],
+                Path(env[f"{prefix}_ANALYSIS_PATH"]),
+                env.get(f"{prefix}_STORE_NAME", ""),
+                {kind: kept for kind, kept in stored if kept},
+            )
 
         def headers() -> dict:
             if not review and not (
@@ -1490,47 +1545,62 @@ def interface_step(env: dict | None = None) -> int:
                 raise Skip("the job cannot mint an OIDC token; add `id-token: write` to its permissions")
             return _bearer(env)
 
-        def read(role: str, checkout, extractor=None) -> bytes:
-            """Reads one side within the step's bound and stages it; see stage_interface."""
-            prefix = role.upper()
-            stored = ((kind, stored_interface(fetched / role / kind, service_url)) for kind in ("final", "partial"))
-            side = Side(
-                role,
-                env[f"{prefix}_SHA"],
-                Path(env[f"{prefix}_ANALYSIS_PATH"]),
-                env.get(f"{prefix}_STORE_NAME", ""),
-                {kind: kept for kind, kept in stored if kept},
-            )
-
-            def work() -> None:
-                if not tags:
-                    tags.append(repository_tags(env))
-                with checkout(side.sha) as path:
-                    read_interface(side, service_url, env, path, tags[0], headers, extractor)
-
+        def read(this: Side, checkout, tags, extractor=None) -> None:
             try:
-                _bounded(deadline, work)
-            except (Exception, OutOfTime) as error:
-                side.answer = failed_interface(repo, side.sha, error)
-            return stage_interface(side, stage / f"interface-{role}", service_url, env.get("GITHUB_OUTPUT"))
+                read_interface(this, service_url, env, checkout, tags, headers, extractor)
+            except Exception as error:
+                this.answer = failed_interface(repo, this.sha, error)
 
-        @contextmanager
-        def checked_out(_sha: str):
-            yield Path(env["CHECKOUT_DIR"])
-
+        head, base = (side("head"), side("base")) if review else (None, side("base"))
+        started = [base] if not review else [head]
+        previous = signal.signal(signal.SIGALRM, _out_of_time)
+        try:
+            try:
+                signal.setitimer(signal.ITIMER_REAL, INTERFACE_STEP_SECONDS)
+                tags = repository_tags(env)
+                if not review:
+                    read(base, here, tags)
+                else:
+                    read(head, here, tags)
+                    if (extractor := _extractor(handed_on(head))) is not None:
+                        started.append(base)
+                        read(base, there, tags, extractor)
+                        if (other := _extractor(handed_on(base, extractor))) not in (None, extractor):
+                            head = side("head")
+                            started.append(head)
+                            read(head, here, tags, other)
+            finally:
+                signal.setitimer(signal.ITIMER_REAL, 0)
+        # Outside the disarm, so an alarm that rings before it still lands here, where it only fills in the
+        # sides that have no answer yet.
+        except OutOfTime as error:
+            for stopped in started:
+                if stopped.answer is None:
+                    stopped.answer = failed_interface(repo, stopped.sha, error)
+        finally:
+            signal.signal(signal.SIGALRM, previous)
         if not review:
-            read("base", checked_out)
+            stage_interface(base, stage / "interface-base", None, outputs)
             return 0
         closed = Path(env["ARTIFACT_DIR"]) / "closed"
         closed.mkdir(parents=True, exist_ok=True)
-        head = read("head", checked_out)
-        (closed / INTERFACE_NAME).write_bytes(head)
-        if (extractor := _extractor(head)) is None:
+        answer = stage_interface(head, stage / "interface-head", None, outputs)
+        (closed / INTERFACE_NAME).write_bytes(answer)
+        if base not in started:
             print("Base interface skipped: the head's interface failed")
             return 0
-        (closed / INTERFACE_BASE_NAME).write_bytes(read("base", lambda sha: _worktree(env, sha), extractor))
+        extractor = _extractor(answer)
+        answer = stage_interface(base, stage / "interface-base", extractor, outputs)
+        if extractor is not None and fits(answer, extractor):
+            (closed / INTERFACE_BASE_NAME).write_bytes(answer)
+        else:
+            print("Base interface left out: the head's interface is from another extractor, or failed")
     except Exception as error:  # never fail the run over the interface
         print(f"::notice::interface failed: {type(error).__name__}: {error}")
+    finally:
+        if outputs and env.get("GITHUB_OUTPUT"):
+            with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                output.writelines(f"{name}={value}\n" for name, value in outputs.items())
     return 0
 
 

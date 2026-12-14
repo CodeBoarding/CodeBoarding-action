@@ -28,6 +28,8 @@ _SPEC = importlib.util.spec_from_file_location("remote_features", _SCRIPT)
 remote_features = importlib.util.module_from_spec(_SPEC)
 sys.modules[_SPEC.name] = remote_features
 _SPEC.loader.exec_module(remote_features)
+# The real one, which _ServiceCase stubs: StartInterfaceTests runs it.
+START_INTERFACE = remote_features.start_interface
 # Run alone, as tests.test_remote_features, the tests directory is not on the path.
 sys.path.insert(0, str(_SCRIPT.parent.parent / "tests"))
 from test_action_state import GH_STUB  # noqa: E402  the artifact store fetch-state.sh reads
@@ -444,6 +446,8 @@ class _ServiceCase(unittest.TestCase):
             ("read_analysis", {"return_value": (_analysis([]), {})}),
             # MergeRiskTests gives the pull request some files.
             ("merge_risk_pull", {"side_effect": remote_features.Skip("no files in this stub")}),
+            # InterfaceSyncTests and InterfaceReviewTests read it; StartInterfaceTests start it.
+            ("start_interface", {}),
         ):
             patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
@@ -1478,6 +1482,10 @@ class InterfaceRequestTests(unittest.TestCase):
         self.code = {f"src/m{i:02}.py": f"import m{rng.randbytes(1500).hex()}\n" for i in range(20)}
         _commit(self.checkout, {"package.json": "{}", **self.code})
         self.component = rng.randbytes(20_000).hex()  # an analysis that takes room the evidence alone had
+        elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(elsewhere.cleanup)
+        self.analysis = Path(elsewhere.name) / "analysis.json"
+        self.analysis.write_text("{}")
 
     def interface(self, limit: int) -> tuple[mock.Mock, dict]:
         """The request read_interface sends under a compressed limit of `limit`, and its evidence."""
@@ -1491,8 +1499,9 @@ class InterfaceRequestTests(unittest.TestCase):
             mock.patch.object(remote_features, "_send", return_value=answer) as send,
             mock.patch("builtins.print"),
         ):
-            side = remote_features.Side("base", "S", Path("a"), "", {})
-            remote_features.read_interface(side, "https://service", {"REPOSITORY": "o/r"}, self.checkout, ["v1"], dict)
+            side = remote_features.Side("base", "S", self.analysis, "", {})
+            checkout = lambda _sha: contextlib.nullcontext(self.checkout)  # noqa: E731
+            remote_features.read_interface(side, "https://service", {"REPOSITORY": "o/r"}, checkout, ["v1"], dict)
         files = json.loads(lzma.decompress(send.call_args.args[1]))["files"]
         return send, json.loads(files["dependency-evidence.json"])
 
@@ -1648,6 +1657,39 @@ class _InterfaceStepCase(unittest.TestCase):
                 shutil.rmtree(kept, ignore_errors=True)
                 shutil.copytree(self.staged(role), kept)
 
+    def fetch(self, stored: dict, **change) -> subprocess.CompletedProcess:
+        """fetch-interface.sh against a store holding `stored`, artifact name to the directory uploaded under
+        it, as the store steps upload a side's stage."""
+        archives, artifacts = {}, []
+        for number, (name, directory) in enumerate(stored.items(), start=1):
+            archive = self.root / f"{number}.zip"
+            with zipfile.ZipFile(archive, "w") as bundle:
+                for path in directory.iterdir():
+                    bundle.write(path, path.name)
+            archives[str(number)] = str(archive)
+            run = {"id": number, "repository_id": 1, "head_repository_id": 1}
+            artifact = {"id": number, "name": name, "expired": False, "workflow_run": run}
+            artifacts.append({**artifact, "created_at": "2026-12-01T00:00:00Z", "expires_at": "2026-12-30T00:00:00Z"})
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        (bin_dir / "gh").write_text(GH_STUB)
+        (bin_dir / "gh").chmod(0o755)
+        config = self.root / "gh.json"
+        config.write_text(json.dumps({"artifacts": artifacts, "zips": archives, **change.pop("gh", {})}))
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}:{os.environ['PATH']}",
+            "CB_GH_CONFIG": str(config),
+            "CB_GH_LOG": str(self.root / "gh.log"),
+            "STORED_DIR": self.env["STORED_DIR"],
+            "REPOSITORY": "o/r",
+            "GH_HOST": "github.com",
+            "RUNNER_TEMP": str(self.root),
+            **change,
+        }
+        script = _SCRIPT.parent / "action" / "fetch-interface.sh"
+        return subprocess.run([str(script)], env=env, check=True, capture_output=True, text=True)
+
 
 class InterfaceSyncTests(_InterfaceStepCase):
     def setUp(self):
@@ -1714,8 +1756,13 @@ class InterfaceSyncTests(_InterfaceStepCase):
         self.assertEqual(self.written(), _interface_answer("", request["body"])[1], "the answer byte for byte")
         self.assertEqual((self.staged("base") / "request.json.xz").read_bytes(), request["body"], "the request as sent")
         metadata = json.loads((self.staged("base") / "metadata.json").read_text())
-        key = hashlib.sha256(lzma.decompress(request["body"])).hexdigest()
-        self.assertEqual(metadata, {"kind": "interface", "commit": self.sha, "service": self.service.url, "key": key})
+        self.assertEqual((metadata["kind"], metadata["commit"]), ("interface", self.sha))
+        key = metadata["key"]
+        self.assertEqual(
+            sorted(key), ["analysis", "evidence", "schema", "service", "tags"], "the inputs, not the request"
+        )
+        self.assertEqual((key["service"], key["tags"]), (self.service.url, ["v1.0.0"]))
+        self.assertEqual(key["analysis"], hashlib.sha256((self.analysis / "analysis.json").read_bytes()).hexdigest())
         self.assertEqual(outputs, {"base_store": self.name}, "a final answer under the side's own name")
         self.assertFalse((self.analysis.parent / "interface.json").exists(), "never beside or in the analysis")
 
@@ -1864,11 +1911,12 @@ class InterfaceSyncTests(_InterfaceStepCase):
                 _requests, _printed, outputs = self.run_step(respond)
                 first = self.written()
                 self.carry(outputs)
-                requests, printed, outputs = self.run_step(lambda p, b: (500, {}))
+                # A checkout that is gone: nothing is collected before the reuse is decided.
+                requests, printed, outputs = self.run_step(lambda p, b: (500, {}), CHECKOUT_DIR=str(self.root / "gone"))
                 self.assertEqual(requests, [], "the service is not asked")
                 self.assertEqual(self.written(), first)
                 self.assertEqual(outputs, {}, "nothing new to store")
-                reused = f"Interface: reused the stored interface of {self.sha[:7]}: its request is unchanged."
+                reused = f"Interface: reused the stored interface of {self.sha[:7]}: its inputs are unchanged."
                 self.assertIn(reused, printed)
                 self.assertFalse((self.staged("base") / "request.json.xz").exists())
 
@@ -1877,8 +1925,8 @@ class InterfaceSyncTests(_InterfaceStepCase):
         self.assertEqual(outputs, {"base_store": f"{self.name}-partial"})
         stored = (self.staged("base") / "request.json.xz").read_bytes()
         self.carry(outputs)
-        with mock.patch.object(remote_features, "_encode", side_effect=AssertionError("encoded again")):
-            [request], printed, outputs = self.run_step()
+        # A checkout that is gone: the stored request is sent without collecting anything again.
+        [request], printed, outputs = self.run_step(CHECKOUT_DIR=str(self.root / "gone"))
         self.assertEqual(request["body"], stored, "the stored request, byte for byte")
         self.assertIn(f"Interface: sending the stored request of {self.sha[:7]} again.", printed)
         self.assertEqual(self.written(), _interface_answer("", stored)[1])
@@ -1896,6 +1944,9 @@ class InterfaceSyncTests(_InterfaceStepCase):
             ):
                 [request], printed, outputs = self.run_step(respond)
                 self.assertEqual(_sent(request)["tags"], ["v2"])
+                self.assertIn(
+                    f"Interface: the stored interface of {self.sha[:7]} was for other inputs (tags).", printed
+                )
                 self.assertEqual(self.written(), final, "the stored final answer is handed on")
                 self.assertEqual(outputs, {}, "and nothing is stored over it")
                 kept = f"::notice::Interface of {self.sha[:7]}: kept the stored one, this run's answer is not final."
@@ -1927,45 +1978,30 @@ class InterfaceSyncTests(_InterfaceStepCase):
         # The final answer under the side's name, and the newest other one under <name>-partial.
         _requests, _printed, outputs = self.run_step()
         final = self.written()
-        archives, artifacts = {}, []
-        for number, (name, staged) in enumerate(((self.name, final), (f"{self.name}-partial", None)), start=1):
-            archive = self.root / f"{number}.zip"
-            with zipfile.ZipFile(archive, "w") as bundle:
-                for path in self.staged("base").iterdir():
-                    bundle.write(path, path.name)
-            archives[str(number)] = str(archive)
-            run = {"id": number, "repository_id": 1, "head_repository_id": 1}
-            artifact = {"id": number, "name": name, "expired": False, "workflow_run": run}
-            artifacts.append({**artifact, "created_at": "2026-12-01T00:00:00Z", "expires_at": "2026-12-30T00:00:00Z"})
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        (bin_dir / "gh").write_text(GH_STUB)
-        (bin_dir / "gh").chmod(0o755)
-        config = self.root / "gh.json"
-        config.write_text(json.dumps({"artifacts": artifacts, "zips": archives}))
-        subprocess.run(
-            [str(_SCRIPT.parent / "action" / "fetch-interface.sh")],
-            env={
-                **os.environ,
-                "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                "CB_GH_CONFIG": str(config),
-                "CB_GH_LOG": str(self.root / "gh.log"),
-                "BASE_NAME": self.name,
-                "HEAD_NAME": "",
-                "STORED_DIR": self.env["STORED_DIR"],
-                "REPOSITORY": "o/r",
-                "GH_HOST": "github.com",
-                "RUNNER_TEMP": str(self.root),
-            },
-            check=True,
-            capture_output=True,
-        )
+        staged = self.staged("base")
+        fetched = self.fetch({self.name: staged, f"{self.name}-partial": staged}, BASE_NAME=self.name, HEAD_NAME="")
+        self.assertEqual(fetched.stdout, "", "an optional fetch says nothing about what it found")
         stored = Path(self.env["STORED_DIR"])
         self.assertEqual(sorted(path.name for path in stored.iterdir()), ["base"])
         for kind in ("final", "partial"):
             self.assertEqual((stored / "base" / kind / "interface.json").read_bytes(), final, kind)
         requests, _printed, outputs = self.run_step()
         self.assertEqual((requests, outputs, self.written()), ([], {}, final))
+
+    def test_a_store_that_cannot_be_listed_is_read_without(self):
+        _requests, _printed, outputs = self.run_step()
+        fetched = self.fetch(
+            {self.name: self.staged("base")}, BASE_NAME=self.name, HEAD_NAME="", gh={"fail": ["/actions/artifacts?"]}
+        )
+        missing = "Could not list the stored analyses in o/r."
+        self.assertEqual(
+            fetched.stdout.splitlines(),
+            [f"Going on without {self.name}: {missing}", f"Going on without {self.name}-partial: {missing}"],
+        )
+        self.assertNotIn("::error", fetched.stdout + fetched.stderr)
+        self.assertFalse(Path(self.env["STORED_DIR"]).exists())
+        [request], _printed, outputs = self.run_step()
+        self.assertEqual(outputs, {"base_store": self.name}, "asked again, as with nothing stored")
 
 
 class InterfaceReviewTests(_InterfaceStepCase):
@@ -2075,7 +2111,7 @@ class InterfaceReviewTests(_InterfaceStepCase):
         self.assertEqual([_sent(r)["sha"] for r in requests], [self.head], "the base is not asked for again")
         self.assertEqual((self.artifact / "closed" / "interface.base.json").read_bytes(), base)
         self.assertEqual(outputs, {"head_store": self.env["HEAD_STORE_NAME"]}, "the base is stored once")
-        self.assertIn(f"Interface: reused the stored interface of {self.base[:7]}: its request is unchanged.", printed)
+        self.assertIn(f"Interface: reused the stored interface of {self.base[:7]}: its inputs are unchanged.", printed)
 
     def test_a_rerun_reuses_both_sides(self):
         _requests, _printed, outputs = self.run_step()
@@ -2095,6 +2131,84 @@ class InterfaceReviewTests(_InterfaceStepCase):
         self.assertEqual(request["body"], (kept / "request.json.xz").read_bytes(), "only the base, its stored request")
         self.assertEqual(self.stored("interface.base.json")["extractor"], EXTRACTOR)
         self.assertEqual(outputs, {"base_store": self.env["BASE_STORE_NAME"]})
+
+    def test_a_head_and_base_from_two_extractors_are_never_handed_on_together(self):
+        _requests, _printed, outputs = self.run_step()
+        self.carry(outputs)
+        old = json.dumps({"sha": self.base, "extractor": "2025.1.1"})
+        (Path(self.env["STORED_DIR"]) / "base" / "final" / "interface.json").write_text(old)
+
+        def base_fails(path, body):
+            return (500, {}) if _sent({"body": body})["sha"] == self.base else _interface_answer(path, body)
+
+        # This run gets no final base and the stored one is from another extractor than the head's: the
+        # base handed on is this run's error document, never the stored one.
+        [request], printed, outputs = self.run_step(base_fails)
+        self.assertEqual(_sent(request)["sha"], self.base)
+        self.assertEqual(self.stored("interface.base.json")["error"], "request_failed")
+        self.assertEqual(json.loads((self.staged("base") / "interface.json").read_bytes())["error"], "request_failed")
+        self.assertFalse([line for line in printed if "kept the stored one" in line], printed)
+        self.assertEqual(outputs, {"base_store": f"{self.env['BASE_STORE_NAME']}-partial"})
+
+    def test_a_head_stored_from_an_older_extractor_is_asked_again_beside_a_new_base(self):
+        _requests, _printed, outputs = self.run_step()
+        self.carry(outputs)
+        stored = Path(self.env["STORED_DIR"])
+        old = json.dumps({"sha": self.head, "extractor": "2025.1.1"})
+        (stored / "head" / "final" / "interface.json").write_text(old)
+        shutil.rmtree(stored / "base")
+        # The base is asked for, the service now answers from another extractor, so the head is asked again
+        # with its stored request.
+        requests, _printed, outputs = self.run_step()
+        self.assertEqual([_sent(r)["sha"] for r in requests], [self.base, self.head])
+        self.assertEqual(requests[1]["body"], (stored / "head" / "final" / "request.json.xz").read_bytes())
+        for name in ("interface.json", "interface.base.json"):
+            self.assertEqual(self.stored(name)["extractor"], EXTRACTOR, name)
+        self.assertEqual(outputs, self.names)
+        # When the head cannot be asked again, the stored head is handed on and the base is left out.
+
+        def head_fails(path, body):
+            return (500, {}) if _sent({"body": body})["sha"] == self.head else _interface_answer(path, body)
+
+        shutil.rmtree(self.artifact / "closed")  # each run builds its artifact anew
+        _requests, printed, outputs = self.run_step(head_fails)
+        self.assertEqual(self.closed(), ["interface.json"])
+        self.assertEqual(self.stored("interface.json")["extractor"], "2025.1.1")
+        left_out = "Base interface left out: the head's interface is from another extractor, or failed"
+        self.assertIn(left_out, printed)
+        self.assertEqual(outputs, {"base_store": self.env["BASE_STORE_NAME"]}, "the base is still kept")
+
+    def test_a_final_base_error_is_reused_beside_the_head(self):
+        too_many = (422, {"error": "over_budget"})
+
+        def base_over_budget(path, body):
+            return too_many if _sent({"body": body})["sha"] == self.base else _interface_answer(path, body)
+
+        _requests, _printed, outputs = self.run_step(base_over_budget)
+        self.assertEqual(outputs, self.names, "a final error, under the base's own name")
+        first = self.stored("interface.base.json")
+        self.assertEqual(first["error"], "over_budget")
+        self.carry(outputs)
+        requests, _printed, outputs = self.run_step(lambda p, b: (500, {}))
+        self.assertEqual((requests, outputs), ([], {}), "neither side is asked again")
+        self.assertEqual(self.stored("interface.base.json"), first)
+
+    def test_fetch_interface_sh_fetches_both_sides_by_name(self):
+        _requests, _printed, outputs = self.run_step()
+        first = {name: self.stored(name) for name in self.closed()}
+        fetched = self.fetch(
+            {outputs["head_store"]: self.staged("head"), outputs["base_store"]: self.staged("base")},
+            BASE_NAME=self.env["BASE_STORE_NAME"],
+            HEAD_NAME=self.env["HEAD_STORE_NAME"],
+        )
+        self.assertEqual(fetched.stdout, "")
+        stored = Path(self.env["STORED_DIR"])
+        self.assertEqual(
+            sorted(p.relative_to(stored).as_posix() for p in stored.glob("*/*")), ["base/final", "head/final"]
+        )
+        requests, _printed, outputs = self.run_step(lambda p, b: (500, {}))
+        self.assertEqual((requests, outputs), ([], {}))
+        self.assertEqual({name: self.stored(name) for name in self.closed()}, first)
 
     def test_a_failed_head_is_stored_as_its_error_document_and_leaves_the_base_unasked(self):
         # With no head there is no extractor to match and nothing to compare with, so the base is not read.
@@ -2130,7 +2244,8 @@ class InterfaceReviewTests(_InterfaceStepCase):
         self.assertEqual(
             self.stored("interface.base.json")["detail"], "the service answered 500: Internal Server Error"
         )
-        self.assertTrue(printed[-1].startswith(f"::notice::Interface of {self.base[:7]} failed"), printed)
+        failed = [line for line in printed if line.startswith(f"::notice::Interface of {self.base[:7]} failed")]
+        self.assertEqual(len(failed), 1, printed)
         self.assertEqual(outputs, {**self.names, "base_store": f"{self.env['BASE_STORE_NAME']}-partial"})
 
     def test_no_credentials_store_the_heads_error_document_and_send_nothing(self):
@@ -2167,6 +2282,79 @@ class InterfaceReviewTests(_InterfaceStepCase):
         requests, printed, outputs = self.run_step(CLOSED_FEATURES_SOURCE="false")
         self.assertEqual((requests, self.closed(), outputs), ([], [], {}))
         self.assertEqual(printed, ["Interface skipped: source is off for this workflow"])
+
+
+class StartInterfaceTests(_ServiceCase):
+    """The review's interface is read in a process main starts before the review service's requests and waits
+    for after them."""
+
+    def test_main_starts_the_interface_first_and_waits_for_it_on_every_path(self):
+        events = []
+
+        class Process:
+            def wait(self):
+                events.append("waited")
+
+        def start(env):
+            events.append("started")
+            return Process()
+
+        def respond(path, body):
+            events.append(path)
+            return 200, {"guide": GUIDE, "usage": {}, "timingsMs": {}, "envelope": ENVELOPE}
+
+        with mock.patch.object(remote_features, "start_interface", side_effect=start):
+            self.run_service(respond)
+            self.assertEqual((events[0], events[-1]), ("started", "waited"))
+            self.assertEqual(len(events), 4, events)
+            events.clear()
+            with mock.patch.object(remote_features, "_bearer", side_effect=RuntimeError("no token")):
+                self.run_service(respond)
+            self.assertEqual(events, ["started", "waited"], "no requests, still waited for")
+
+    def test_the_interface_runs_beside_the_requests_in_the_review_service_step(self):
+        stage, stored = Path(self.env["RUNNER_TEMP"]) / "out", Path(self.env["RUNNER_TEMP"]) / "stored"
+        head, base = Path(self.env["HEAD_ANALYSIS_PATH"]), Path(self.env["BASE_ANALYSIS_PATH"])
+
+        def respond(path, body):
+            time.sleep(1)
+            if path == "/graphql":
+                return 200, {"data": {"repository": {"refs": {"nodes": [{"name": "v1"}]}}}}
+            return 200, {"guide": GUIDE, "usage": {}, "timingsMs": {}, "envelope": ENVELOPE}
+
+        service = _Server(respond)
+        self.addCleanup(service.close)
+        # Both sides stored for these inputs, so the process reads only the tags: no engine, no service call.
+        for role, sha, analysis in (("head", "H", head), ("base", "B", base)):
+            kept = stored / role / "final"
+            kept.mkdir(parents=True)
+            key = remote_features.interface_key(service.url, ["v1"], analysis)
+            (kept / "metadata.json").write_text(json.dumps({"kind": "interface", "commit": sha, "key": key}))
+            (kept / "request.json.xz").write_bytes(b"request")
+            (kept / "interface.json").write_text(json.dumps({"sha": sha, "extractor": EXTRACTOR}))
+        self.env.update(
+            MODE="review",
+            HEAD_SHA="H",
+            BASE_SHA="B",
+            HEAD_STORE_NAME="codeboarding-interface-H-t",
+            BASE_STORE_NAME="codeboarding-interface-B-t",
+            STAGE_DIR=str(stage),
+            STORED_DIR=str(stored),
+            GITHUB_GRAPHQL_URL=f"{service.url}/graphql",
+        )
+        self.env["CLOSED_FUNCTIONS_URL"] = service.url + "/"
+        with mock.patch.object(remote_features, "start_interface", START_INTERFACE), mock.patch("builtins.print"):
+            started = time.monotonic()
+            self.assertEqual(remote_features.main(self.env), 0)
+            elapsed = time.monotonic() - started
+        closed = Path(self.env["ARTIFACT_DIR"]) / "closed"
+        self.assertEqual(json.loads((closed / "interface.json").read_text())["sha"], "H", "done when main returns")
+        self.assertEqual(json.loads((closed / "interface.base.json").read_text())["sha"], "B")
+        self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
+        self.assertEqual(
+            sorted(r["path"] for r in service.requests), ["/graphql", "/v1/architecture", "/v1/review-guide"]
+        )
+        self.assertLess(elapsed, 1.9, "the interface waits beside the requests, not after them")
 
 
 if __name__ == "__main__":

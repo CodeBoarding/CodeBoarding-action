@@ -99,8 +99,8 @@ save_to_codeboarding_baseline() {
   # read it, or whose step was stopped before staging it, commits none: the branch never keeps an older
   # commit's interface.
   [ ! -f "${INTERFACE_PATH:?}" ] || cp "$INTERFACE_PATH" "$tree/.codeboarding/interface.json"
-  # Engine output is never edited; which commit it describes, and under which
-  # configuration, lives here and in the commit's trailers only.
+  # Engine output is never edited; which commit it describes lives here and in the
+  # commit's trailers only.
   python3 -c 'import datetime,json,os,sys
 json.dump({
     "schema": 1,

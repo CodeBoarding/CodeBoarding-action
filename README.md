@@ -267,24 +267,28 @@ service can tell a cut interface from a whole one, and the log names how many an
   only the run's OIDC token, never `github_token`, which can write to the repository, so the sync job
   needs `id-token: write`.
 
-Each interface is read in a step of its own, after the run's analyses are stored, so a slow or failing
-service never delays or loses an analysis. The step bounds itself to 5 minutes, evidence collection,
-checkout of the merge base and the service call included, and never fails the run. Every answer is kept
-in the interface store, a workflow artifact named `codeboarding-interface-<commit>-<tree>` beside the
-stored analysis of the same commit, with the request as sent (`request.json.xz`) and a key, the digest of
-that request. Sync and a review's merge base share it, so the base of a review is the one sync stored, or
-the one the first review of that base stored. A rerun for the same commit and tree builds the request
-again and compares keys:
+Each interface is read after the run's analyses are stored, so a slow or failing service never delays or
+loses an analysis: in sync in a step of its own before delivery, and in a review beside the journeys,
+architecture and merge-risk requests, so the review comment waits for it no longer than for them. It is
+bound to 5 minutes, evidence collection, checkout of the merge base and the service call included, and
+never fails the run. Every answer is kept in the interface store, a workflow artifact named
+`codeboarding-interface-<commit>-<tree>` beside the stored analysis of the same commit, with the request
+as sent (`request.json.xz`) and a key of what decides that request beyond the commit and tree: the
+service URL, the tags, the analysis it carries and the version of the evidence rules. Sync and a review's
+merge base share it, so the base of a review is the one sync stored, or the one the first review of that
+base stored. A rerun for the same commit and tree compares keys before it reads anything:
 
 - an equal key with a final answer (an interface, or `too_many_entries` or `over_budget`, which the same
-  request always gets again) reuses that answer without calling the service;
-- an equal key without one sends the stored request again;
-- any other key, such as a new tag, asks with the new request.
+  request always gets again) reuses that answer, with no checkout, no evidence and no call;
+- an equal key without one sends the stored request again as it is;
+- any other key, such as a new tag, collects the evidence and asks with a new request.
 
 Any other answer (a timeout, a 5xx, a network failure, a refused caller) is stored as
 `codeboarding-interface-<commit>-<tree>-partial` for 3 days and never replaces a final one: when a run
-gets no final answer and a final one is stored for its commit, that one is saved and committed. A final
-interface is kept 30 days, a review head's as long as its analysis. A fork's head is not stored, and
+gets no final answer and a final one is stored for its commit, that one is saved and committed, in a
+review only when it is from the head's extractor. A review's two interfaces always come from one
+extractor: a stored side from another is asked for again. A final interface is kept 30 days, a review
+head's as long as its analysis. A run on a fork stores neither its head nor its base, and
 `fresh_analysis: true` reuses nothing.
 
 **Sync now sends this repository's manifests, import statements and file list to the service on every push** while
