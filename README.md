@@ -215,35 +215,39 @@ repositories: the packages it publishes and depends on, the symbols it imports, 
 serves and calls, the services and hosts it runs or reaches, and the repositories and actions it uses.
 The service parses and calls no model, so no provider headers are sent. The request carries the
 analysis's component tree (which component holds each file, nothing more), the repository's newest 100
-tag names, and `dependency-evidence.json`: evidence of its dependencies, never its function bodies. It
-is every tracked path; the full text of its manifests and lockfiles (npm, yarn, pnpm, pyproject,
-setup.cfg, requirements, uv, poetry, Maven, Gradle with its properties and version catalogs, .NET project
-and package files) and TypeScript configs; the full text of its configuration files (Docker Compose
-files, `.env.example`, `appsettings*.json`, Spring's `application*` and `bootstrap*` files,
-`.gitmodules`, `CNAME`, Kubernetes manifests and Helm templates, and a Helm chart's `values*.yaml`),
-with every value under a key named like a password, secret, token, API key, credential or private key,
-and the `user:password@` of every URL, blanked first; the install lines (`pip`, `uv`, `npm`, `yarn`,
-`pnpm`, `dotnet` and the like, with their `\` continuations) of workflows, Dockerfiles, CI files and
-shell scripts; the import, package and namespace statements of `.py`, `.ts`, `.tsx`, `.mts`, `.cts`,
-`.js`, `.jsx`, `.mjs`, `.cjs`, `.java`, `.kt` and `.cs` files, each with its line, read past comments and
-strings (minified JS and TypeScript declarations are not read); and from the same files and the step
-files, the few lines that hold an address (a string with a `/` or a dotted name such as a host or a file
-name), a decorator's, annotation's or attribute's strings and what it decorates, an environment or
-configuration read, a route handler's export, or in a step file a URL or `uses`, `curl`, `git`, `docker`
-and the like, each with up to four lines before it that open its call. A `.env` file, or any `.env.*`
-but `.env.example`, is never read. Vendored directories and `dist/` are left out, and so is a path with
-a backslash or over 4,096 characters, which the service would refuse. A test path (in a test, fixture
-or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name) sends its
-path and nothing else, and so does a `setup.py` at any depth (its path marks a Python project), and an
-example folder's lockfiles are not sent. A manifest or configuration file over 8 MB, and a code file or
-step file over 1 MB, is not read, and a file whose statements or lines cannot be read does not send
-them; each is listed as left out rather than failing the request. A repository of 10,000 to 17,000
-files measured 0.6 to 0.8 MB compressed without lines. The request as sent must fit both of the
-service's limits, 4.3 MB compressed and 64 MiB of JSON; when it does not, lines are dropped one file at
-a time, then statements, then manifests, each from the end of path order. The request lists every path
-left out, so the service can tell a cut interface from a whole one, and the log names how many and
-which. The answer,
-`interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
+tag names, and `dependency-evidence.json`: evidence of its dependencies, which holds code only as the
+statements and the few picked lines below, each a few lines long. It is every tracked path; the full
+text of its manifests and lockfiles (npm, yarn, pnpm, pyproject, setup.cfg, requirements, uv, poetry,
+Maven, Gradle with its properties and version catalogs, .NET project and package files) and TypeScript
+configs; the full text of its configuration files (Docker Compose files, `.env.example`,
+`appsettings*.json`, Spring's `application*` and `bootstrap*` files, `.gitmodules`, `CNAME`, Kubernetes
+manifests and Helm templates, and a Helm chart's `values*.yaml`), but a Kubernetes `Secret` document,
+which is sent as empty lines; the install lines (`pip`, `uv`, `npm`, `yarn`, `pnpm`, `dotnet` and the
+like, with their `\` continuations) of workflows, Dockerfiles, CI files and shell scripts; the import,
+package and namespace statements of `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`,
+`.java`, `.kt` and `.cs` files, each with its line, read past comments and strings (minified JS and
+TypeScript declarations are not read); and from the same files and the step files, the few lines that
+hold an address (a string with a `/` or a dotted name such as a host or a file name), a decorator's,
+annotation's or attribute's strings and what it decorates, an environment or configuration read, a route
+handler's export, or in a step file a URL or `uses`, `curl`, `git`, `docker` and the like, each with the
+lines that open and close its call (five at most), or with its whole run of decorators and their
+declaration (twelve at most). A line over 2,000 characters is never sent. Every configuration file,
+statement and line is sent with its secrets blanked: the value of every key named like a password,
+secret, token, key, credential or signature (a Kubernetes env `value:` under such a `name:` too), the
+userinfo of every URL (`user:password@`, a DSN's key) and every bearer token. A `.env` file, or any
+`.env.*` but `.env.example`, is never read. Vendored directories and `dist/` are left out, and so is a
+path with a backslash or over 4,096 characters, which the service would refuse. A test path (in a test,
+fixture or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name)
+sends its path and nothing else, and so does a `setup.py` at any depth (its path marks a Python
+project), and an example folder's lockfiles are not sent. A manifest, configuration or other YAML file
+over 8 MB, and a code file or step file over 1 MB, is not read, and a file whose statements or lines
+cannot be read, or with a line too long to send, does not send them; each is listed as left out rather
+than failing the request. A repository of 10,000 to 17,000 files measured 0.6 to 0.8 MB compressed
+without lines. The request as sent must fit both of the service's limits, 4.3 MB compressed and 64 MiB
+of JSON; when it does not, lines are dropped one file at a time, then configuration files, then
+statements, then package manifests, each from the end of path order. The request lists every path left
+out, so the service can tell a cut interface from a whole one, and the log names how many and which. The
+answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
 
 - In a review, the head's goes in the artifact as `closed/interface.json` and the merge base's as
   `closed/interface.base.json`. When the base analysis the review used holds the merge base's interface
