@@ -8,8 +8,9 @@ package ships from the repository's file list, and which routes it serves, which
 repositories it calls and which files it reads and writes from its configuration files and from the lines
 of code and steps that hold an address. So this sends exactly that and nothing else: manifests and
 configuration files whole, every import, package and namespace statement and every install line with its
-file and line, the lines picked by token (below), and every tracked path. Function bodies never leave the
-runner, and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz before lines.
+file and line, the lines picked by token (below), and every tracked path. Code leaves the runner only as
+those statements and picked lines, a pick at most MAX_RUN_LINES lines, secrets blanked, and a large
+repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz before lines.
 
     {"paths": ["every kept tracked path, sorted"],
      "manifests": {"path": "the file's full text"},
@@ -26,28 +27,33 @@ runner, and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 
   sent at all.
 - Configuration files are found by name (CONFIG_FILES), and also are a YAML file with a line that starts
   with `apiVersion:` and one that starts with `kind:` (Kubernetes, Helm templates) and a `values*.yaml`
-  beside a `Chart.yaml`. They go in `manifests` too, with their secret values blanked (blank_secrets). A
-  `.env` or any `.env.*` but `.env.example` holds real values and is never read.
+  beside a `Chart.yaml`. They go in `manifests` too. A `.env` or any `.env.*` but `.env.example` holds real
+  values and is never read.
 - Statements are read from code (CODE): Python's with its own parser, and the others with a scanner that
   knows each language's comments and strings, so nothing inside either is ever a statement. Step files
   (STEP_FILES) send their install lines. A statement's line is that of its first character and its text
-  runs to its last, exactly as in the file. A line ends at `\r\n`, `\n` or a lone `\r`, as Python's parser
-  counts them.
+  runs to its last, as in the file but for its secrets. A line ends at `\r\n`, `\n` or a lone `\r`, as
+  Python's parser counts them.
 - Lines are picked from code (Python's with its own tokenizer, the others with the same scanner) and from
   step files: an address literal, a string inside a decorator's, annotation's or attribute's arguments
   with the whole run of decorators it is in and the declaration they decorate, an environment or
   configuration read (ENV_READS), a route handler's export (ROUTE_EXPORTS), and a step file's line with an
-  address or one of STEP_WORDS outside a comment (_picks). A pick reaches back to the `(` or `[` it is inside and on until the ones opened on its
-  lines close, at most MAX_PICK_LINES (_extent). An item is whole lines as the file has them, `[first line,
-  text]`; picks that touch or overlap are one item.
+  address or one of STEP_WORDS outside a comment (_picks). A pick reaches back to the `(` or `[` it is
+  inside and on until the ones opened on its lines close, at most MAX_PICK_LINES, or a decorator's whole
+  run up to MAX_RUN_LINES (_extent). An item is whole lines as the file has them but for their secrets,
+  `[first line, text]`; picks that touch or overlap are one item. A line over MAX_LINE_CHARS is never
+  picked, and its file is listed in `left_out`.
+- Secrets never leave the runner (blank_secrets, _blank_inside): every configuration file, every
+  statement and every picked line is sent with a secret key's value, a URL's userinfo and a bearer token
+  blanked, and a Kubernetes `Secret` document is not sent at all.
 - A file whose statements or lines cannot be read is listed in `left_out`, and whichever could be read
   is still sent.
-- A manifest or configuration file over MAX_MANIFEST_BYTES, and a code or step file over
+- A manifest, configuration or other YAML file over MAX_MANIFEST_BYTES, and a code or step file over
   MAX_PROGRAM_BYTES, is not read and is listed in `left_out`.
 - The request that carries the evidence fits both of the service's limits (fits). When it does not, lines
-  go one file at a time, then statements, then manifests, each in reverse path order, and every path that
-  went is listed in `left_out`, so the service can tell a cut interface from a whole one. The package
-  evidence a request carried before lines existed is the last to go.
+  go one file at a time, then configuration files, then statements, then package manifests, each in
+  reverse path order, and every path that went is listed in `left_out`, so the service can tell a cut
+  interface from a whole one. The package evidence a request carried before lines existed is the last to go.
 
 Run as `dependency_evidence.py <checkout>` to print a checkout's evidence.
 """
@@ -194,10 +200,16 @@ ROUTE_EXPORTS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
 STEP_WORDS = ("uses", "repository", "image", "tags", "curl", "wget", "gh", "git", "docker", "workflow_call")
 _STEP_LINE = re.compile(rf"://|\b(?:{'|'.join(STEP_WORDS)})\b")
 _STEP_COMMENT = re.compile(r"(?:^|(?<=\s))#")
-# The most lines one pick holds.
+# The most lines one pick holds, and a decorator's string with its run of decorators and their declaration.
 MAX_PICK_LINES = 5
-# A configuration value under a key whose name holds one of these is blanked before the file is sent.
-SECRET_WORDS = ("password", "passwd", "secret", "token", "apikey", "api_key", "credential", "private_key")
+MAX_RUN_LINES = 12
+# A line longer than this is generated or data: it is never picked.
+MAX_LINE_CHARS = 2000
+# A key is secret when, lower-cased and without `_`, `-` and `.`, it holds one of SECRET_WORDS, ends with
+# SECRET_SUFFIX or is one of SECRET_NAMES (_secret). Its value is blanked before anything is sent.
+SECRET_WORDS = ("password", "passwd", "pwd", "secret", "token", "credential", "apikey", "privatekey", "accountkey")
+SECRET_SUFFIX = "key"
+SECRET_NAMES = ("pass", "sig")
 # Where a line ends, in every language: Python's parser counts lines this way too.
 _LINE_END = re.compile(r"\r\n|\r|\n")
 # A line of Python that does not parse is an import when it starts like one.
@@ -256,22 +268,22 @@ def collect(checkout: Path, within: Callable[[dict], bool] | None = None) -> dic
         if text is None:
             continue
         paths.append(name)
-        if maybe_config:  # one too large to read is no configuration file this can tell of
-            if not too_large and all(line.search(text) for line in KUBERNETES):
-                manifests[name] = blank_secrets(name, text)
-        elif too_large:
+        if too_large:
             left_out.append(name)
+        elif maybe_config:
+            if all(line.search(text) for line in KUBERNETES):
+                manifests[name] = blank_secrets(name, text)
         elif manifest:
             manifests[name] = text
         elif config:
             manifests[name] = blank_secrets(name, text)
         elif program:
-            found, picked = _program(name, text)
+            found, picked, cut = _program(name, text)
             if found:
                 statements[name] = found
             if picked:
                 lines[name] = picked
-            if found is None or picked is None:
+            if found is None or picked is None or cut:
                 left_out.append(name)
     evidence = {"paths": paths, "manifests": manifests, "statements": statements, "lines": lines, "left_out": left_out}
     return fit(
@@ -303,14 +315,20 @@ def _helm_values(name: str, charts: set[str]) -> bool:
 
 
 def fit(evidence: dict, within: Callable[[dict], bool]) -> dict:
-    """`evidence`, or when `within` them is false, the fewest drops that make it true: a file's lines, then its
-    statements, then a manifest's text, each in reverse path order. Every path dropped joins `left_out`. The
-    cut is found by halving, since every drop makes the evidence smaller, so a repository of 20,000 files is
-    measured some fifteen times at most. When not even every drop is enough, all of them."""
+    """`evidence`, or when `within` them is false, the fewest drops that make it true: a file's lines, then a
+    configuration file's text, then a file's statements, then a package manifest's text, each in reverse path
+    order. Every path dropped joins `left_out`. The cut is found by halving, since every drop makes the
+    evidence smaller, so a repository of 20,000 files is measured some fifteen times at most. When not even
+    every drop is enough, all of them."""
     if within(evidence):
         return evidence
-    fields = ("lines", "statements", "manifests")
-    order = [(field, path) for field in fields for path in sorted(evidence[field], reverse=True)]
+    sent = sorted(evidence["manifests"], reverse=True)
+    order = [
+        *(("lines", path) for path in sorted(evidence["lines"], reverse=True)),
+        *(("manifests", path) for path in sent if not MANIFESTS.search(path)),
+        *(("statements", path) for path in sorted(evidence["statements"], reverse=True)),
+        *(("manifests", path) for path in sent if MANIFESTS.search(path)),
+    ]
 
     def without(count: int) -> dict:
         dropped = set(order[:count])
@@ -333,10 +351,11 @@ def fit(evidence: dict, within: Callable[[dict], bool]) -> dict:
 # --- Statements ------------------------------------------------------------------------------------
 
 
-def _program(name: str, text: str) -> tuple[list[list] | None, list[list] | None]:
+def _program(name: str, text: str) -> tuple[list[list] | None, list[list] | None, bool]:
     """The file's statements, each as [line, text], and its picked lines, each as [first line, text], in source
-    order; either is None when it cannot be read (a RecursionError on a deeply nested file, Python that does
-    not tokenize), and the other is still read."""
+    order, their secrets blanked, and whether a pick was left out for a line over MAX_LINE_CHARS. Statements
+    or lines are None when they cannot be read (a RecursionError on a deeply nested file, Python that does not
+    tokenize), and the other is still read."""
     text = text.removeprefix("\ufeff")  # a byte order mark is no character of the first line
     lines = _lines(text)
     starts = [start for start, _ in lines]
@@ -364,10 +383,10 @@ def _program(name: str, text: str) -> tuple[list[list] | None, list[list] | None
                 "js": lambda: _javascript(text, tokens),
             }[language]
             found, picked = read(statements), read(lambda: _code_picks(text, tokens, starts, language))
-    return (
-        None if found is None else [[bisect_right(starts, start), text[start:end]] for start, end in found],
-        None if picked is None else _items(text, lines, picked),
-    )
+    items, cut = _items(text, lines, picked or [])
+    if found is not None:
+        found = [[bisect_right(starts, start), _blank_inside(text[start:end])] for start, end in found]
+    return found, None if picked is None else items, cut
 
 
 def _lines(text: str) -> list[tuple[int, int]]:
@@ -745,35 +764,47 @@ def _csharp(text: str, tokens: list) -> list[tuple[int, int]]:
 
 # --- Lines ---------------------------------------------------------------------------------------------
 #
-# A pick is a token that makes its line evidence: an address literal, a string in a decorator's arguments
-# (which picks the whole run of decorators directly above the declaration they decorate, from the run's
-# first line down to the declaration, whichever of them holds the string), an environment read, a route export,
-# and in a step file a line with an address or a step word. Each is a span of line numbers, (first, last).
-# Only `(` and `[` are brackets here: a `{` opens a block as often as an object, and the scanner cannot tell
-# which. A pick inside a bracket opened on an earlier line starts at the line where the innermost one
-# opened, and it goes on until every bracket opened on its lines has closed, so a call split over lines
-# arrives whole; it holds at most MAX_PICK_LINES, its own last line and those before it first.
+# A pick is a token that makes its line evidence: an address literal, a string in a decorator's arguments, an
+# environment read, a route export, and in a step file a line with an address or a step word. Each is a span
+# of line numbers, (first, last). Only `(` and `[` are brackets here: a `{` opens a block as often as an
+# object, and the scanner cannot tell which. A pick inside a bracket opened on an earlier line starts at the
+# line where the innermost one opened, and it goes on until every bracket opened on its lines has closed, so a
+# call split over lines arrives whole; it holds at most MAX_PICK_LINES, its own first line always. A
+# decorator's string picks instead the whole run of decorators directly above the declaration they decorate,
+# from the run's first line to the declaration's, whichever of them holds the string; a run longer than
+# MAX_RUN_LINES sends the string's own pick and the declaration's line.
 
 
-def _extent(first: int, last: int, opened: int | None, reach: dict[int, int]) -> tuple[int, int]:
-    """The lines of a pick whose token starts on line `first` and that runs to line `last` (the token's last
-    line, or the declaration a decorator's string decorates), inside a bracket that opened on line `opened`;
-    `reach` is, by line, the last line a bracket opened on it closes on."""
-    start = max(first if opened is None else min(opened, first), last - MAX_PICK_LINES + 1)
+def _extent(
+    first: int, last: int, opened: int | None, run: tuple[int, int] | None, reach: dict[int, int]
+) -> list[tuple[int, int]]:
+    """The spans of a pick whose token runs from line `first` to line `last`, inside a bracket that opened on
+    line `opened`, and for a decorator's string, `run`: the run's first line and the declaration's. `reach` is,
+    by line, the last line a bracket opened on it closes on."""
+    if run is not None and run[1] - run[0] < MAX_RUN_LINES:
+        return [run]
+    start = min(first, max(first if opened is None else opened, last - MAX_PICK_LINES + 1))
     end = max(last, *(reach.get(k, last) for k in range(start, last + 1)))
-    return start, min(end, start + MAX_PICK_LINES - 1)
+    own = (start, min(end, start + MAX_PICK_LINES - 1))
+    return [own] if run is None else [own, (run[1], run[1])]
 
 
-def _items(text: str, lines: list[tuple[int, int]], spans: list[tuple[int, int]]) -> list[list]:
-    """The picks as items, each [first line, the whole lines as the file has them], those that touch or overlap
-    as one."""
+def _items(text: str, lines: list[tuple[int, int]], spans: list[tuple[int, int]]) -> tuple[list[list], bool]:
+    """The picks as items, each [first line, the whole lines as the file has them, secrets blanked], those that
+    touch or overlap as one, and whether a pick was left out for holding a line over MAX_LINE_CHARS."""
+    kept = [
+        (first, last)
+        for first, last in spans
+        if all(lines[k][1] - lines[k][0] <= MAX_LINE_CHARS for k in range(first - 1, last))
+    ]
     merged: list[list[int]] = []
-    for first, last in sorted(spans):
+    for first, last in sorted(kept):
         if merged and first <= merged[-1][1] + 1:
             merged[-1][1] = max(merged[-1][1], last)
         else:
             merged.append([first, last])
-    return [[first, text[lines[first - 1][0] : lines[last - 1][1]]] for first, last in merged]
+    items = [[first, _blank_inside(text[lines[first - 1][0] : lines[last - 1][1]])] for first, last in merged]
+    return items, len(kept) < len(spans)
 
 
 def _env_reads() -> dict[str, list[list[str]]]:
@@ -806,23 +837,22 @@ def _python_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, in
     """The picks of Python code, from Python's own tokenizer, fed the lines as `_lines` counts them. A decorator
     is the line an `@` opens, and its arguments are the strings inside its brackets."""
     rows = iter([text[start:end] + "\n" for start, end in lines])
-    picks: list[tuple[int, int, int | None]] = []  # each token's first line, last line and enclosing bracket's line
+    # Each pick's first line, last line, enclosing bracket's line and, for a decorator's string, its run's lines.
+    picks: list[tuple[int, int, int | None, tuple[int, int] | None]] = []
     opened: list[int] = []  # the line of each `(` and `[` open
     reach: dict[int, int] = {}
     code: list[tuple[str | None, int, int | None]] = []  # each token: its text when a name or operator, line, bracket
     statement, decorator = True, False
     run: int | None = None  # the first line of a run of decorators, until its declaration
-    decorated = False  # whether a decorator of the run has a string in its arguments
+    decorated: list[tuple[int, int, int | None]] = []  # the strings in the run's arguments, as picks without a run
     literal: list = []  # an f-string's literal part, as consecutive pieces: their text, first line, last line
     tokens = list(tokenize.generate_tokens(lambda: next(rows, "")))  # TokenError or SyntaxError when it does not
 
     def string(value: str, first: int, last: int, bracket: int | None) -> None:
-        nonlocal decorated
         if decorator and bracket is not None:
-            decorated = True
-        elif not ADDRESS_LITERAL.match(value):
-            return
-        picks.append((first, last, bracket))
+            decorated.append((first, last, bracket))
+        elif ADDRESS_LITERAL.match(value):
+            picks.append((first, last, bracket, None))
 
     for token in tokens:
         kind, value, (row, _), (end_row, _) = token.type, token.string, token.start, token.end
@@ -843,9 +873,8 @@ def _python_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, in
                 decorator = True
                 run = row if run is None else run
             elif run is not None:  # the declaration the run of decorators before it decorates
-                if decorated:
-                    picks.append((run, row, None))
-                run, decorated = None, False
+                picks += [(*found, (run, row)) for found in decorated]
+                run, decorated = None, []
             statement = False
         bracket = opened[-1] if opened else None
         code.append((value if kind in (tokenize.NAME, tokenize.OP) else None, row, bracket))
@@ -862,8 +891,9 @@ def _python_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, in
         for words in _ENV_READS.get(code[-1][0], ()):
             if [word for word, _, _ in code[-len(words) :]] == words:
                 _, first, bracket = code[-len(words)]
-                picks.append((first, end_row, bracket))
-    return [_extent(first, last, bracket, reach) for first, last, bracket in picks]
+                picks.append((first, end_row, bracket, None))
+    picks += [(*found, None) for found in decorated]  # decorators the file ends with decorate nothing
+    return [span for pick in picks for span in _extent(*pick, reach)]
 
 
 # Where a C# attribute list may open: first in a declaration or a parameter.
@@ -937,18 +967,19 @@ def _code_picks(text: str, tokens: list, starts: list[int], language: str) -> li
 
     spans: list[tuple[int, int]] = []
 
-    def pick(first: int, last: int, run: int | None = None, through: int | None = None) -> None:
-        # tokens `first` to `last`; a decorator's string from the run of decorators at token `run` to line `through`
+    def pick(first: int, last: int, run: tuple[int, int] | None = None) -> None:
+        # tokens `first` to `last`; for a decorator's string, the tokens its run and its declaration start at
         opened = None if inside[first] is None else line(tokens[inside[first]][1])
         end = line(max(tokens[last][1], tokens[last][2] - 1))
-        spans.append(_extent(line(tokens[first if run is None else run][1]), max(end, through or end), opened, reach))
+        decorators = None if run is None else (line(tokens[run[0]][1]), line(tokens[run[1]][1]))
+        spans.extend(_extent(line(tokens[first][1]), end, opened, decorators, reach))
 
     for j, (token, start, end) in enumerate(tokens):
         if token in ("str", "text"):
             value = text[start + 1 : end - 1] if token == "str" else text[start:end]
             if j in decorated:
-                run, declaration = decorated[j]
-                pick(j, j, run, line(tokens[declaration][1]) if declaration < len(tokens) else None)
+                run, declaration = decorated[j]  # decorators the file ends with decorate nothing
+                pick(j, j, (run, declaration) if declaration < len(tokens) else None)
             elif ADDRESS_LITERAL.match(value):
                 pick(j, j)
         elif token in ("id", "punct"):
@@ -976,61 +1007,132 @@ def _exported(word: Callable[[int], str], j: int) -> bool:
     return word(k) == "{" and word(k - 1) == "export"
 
 
-# --- Secrets in configuration files ----------------------------------------------------------------------
+# --- Secrets ----------------------------------------------------------------------------------------------
+#
+# Every pattern here runs in linear time: each run has one possessive quantifier, and nothing is matched lazily
+# up to a lookahead.
 
-_SECRET = "|".join(SECRET_WORDS)
-_SECRET_NAME = re.compile(rf"(?i){_SECRET}")
-# A URL's `user:password@`.
-_USERINFO = re.compile(r"(?<=://)[^\s/?#@\"'\\]*:[^\s/?#@\"'\\]*@")
-# A `key=value` pair inside a value or a comment: a connection string's, a query's, an argument's. Its value
-# ends at `;`, `&`, a quote, a backslash or white space, and is dropped, since a quote there would end the
-# string around it.
-_SECRET_PAIR = re.compile(rf"(?i)((?<![\w.-])[\w.-]*(?:{_SECRET})[\w.-]*[ \t]*=[ \t]*)[^;&\"'\\\s]+")
-# A line's value: a quoted string, or the rest of the line but a comment, never a key's closing `:`.
-_VALUE = r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^\s#](?:.*?[^\s:])?)?(?=[ \t]+#|[ \t]*\Z)"
-# A line that sets a secret: in YAML (a list item too), a properties file, `.env.example`, `.gitmodules`.
-_SECRET_LINE = re.compile(
-    rf"(?i)[ \t]*(?:-[ \t]+)?(?:export[ \t]+)?(?P<key>([\"']?)[\w.-]*(?:{_SECRET})[\w.-]*\2)[ \t]*(?P<sep>[:=])[ \t]*"
-    + _VALUE
+_UNSEPARATED = str.maketrans("", "", "_-.")
+# A URL's userinfo, `user:password@` or a DSN's `key@`, before its host (not an image's `name@sha256:`).
+_USERINFO = re.compile(r"(?<=://)[^\s/?#@\"'\\]*+@(?=[\w.-]++(?::\d++)?+(?![\w.:@-]))")
+# A bearer token, as an Authorization header carries it.
+_BEARER = re.compile(r"(?i)(?<![\w-])(bearer[ \t]++)[^\s\"'`\\]++")
+# A key and what joins it to a value: `=` (a connection string's, a query's, a shell's, `_authToken=`), or `=`
+# or `:` before a quoted string (`password = "pw"`, `"token": "abc"`, a JAAS `password=\"pw\"` inside a string).
+_PAIR = re.compile(r"(?<![\w.-])(?P<key>[\w.-]++)[\"']?+(?:(?P<bare>=)|[ \t]*+[=:][ \t]*+(?=\\?[\"']))")
+_QUOTED = re.compile(r"\"[^\"\\\r\n]*+(?:\\.[^\"\\\r\n]*+)*+\"|'[^'\r\n]*+'")
+_ESCAPED = re.compile(r'\\"[^"\\\r\n]*+\\"')
+# A pair's unquoted value: up to `;`, `&`, a quote, a backslash or white space.
+_BARE = re.compile(r"[^;&\"'\\\s=][^;&\"'\\\s]*+")
+# A line that sets a key, in YAML (a list item too), a properties file, `.env.example`, `.gitmodules`.
+_SETTING = re.compile(
+    r"[ \t]*+(?:-[ \t]++)?+(?:export[ \t]++)?+(?P<key>(?P<q>[\"']?+)[\w.-]++(?P=q))[ \t]*+(?P<sep>[:=])"
 )
-# A line of a YAML block under a secret key: its value, whatever its key.
-_BLOCK_LINE = re.compile(r"[ \t]*(?:-[ \t]+)*(?:[^\s#].*?:[ \t]+)?" + _VALUE)
+# A YAML line's list marks and its key, when it has one, with its `:`.
+_YAML_KEY = re.compile(
+    r"[ \t]*+(?P<item>(?:-[ \t]++)*+)(?:(?P<key>[^\s#:\"'][^:\r\n]*+(?::(?![ \t]|\Z)[^:\r\n]*+)*+):(?=[ \t]|\Z))?+"
+)
 # A YAML block scalar's indicator (`|`, `>-`): the value is the more indented lines after it.
 _BLOCK_SCALAR = re.compile(r"[|>][-+0-9]*")
+# A YAML document's start, and the line that makes one a Kubernetes Secret.
+_DOCUMENT = re.compile(r"---(?:[ \t]|\Z)")
+_KUBERNETES_SECRET = re.compile(r"kind:[ \t]*+(?P<q>[\"']?+)Secret(?P=q)[ \t]*+(?:#.*)?\Z")
 # JSON with comments, as .NET reads appsettings: a comment, a string, punctuation, white space, the rest.
 _JSON_TOKEN = re.compile(r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|"(?:[^"\\\r\n]|\\.)*"|[{}\[\]:,]|\s+|[^\s{}\[\]:,"/]+|.', re.S)
 
 
+def _secret(key: str) -> bool:
+    """Whether a value under this key is blanked (SECRET_WORDS)."""
+    name = key.strip("\"'").lower().translate(_UNSEPARATED)
+    return name.endswith(SECRET_SUFFIX) or name in SECRET_NAMES or any(word in name for word in SECRET_WORDS)
+
+
+def _blank_inside(text: str) -> str:
+    """`text` without a URL's userinfo, a bearer token, or a secret key's value in a `key=value` pair or before
+    a quoted string (which becomes `""`): what any file, line or statement sent is blanked by."""
+    text = _BEARER.sub(r"\1", _USERINFO.sub("", text))
+    parts, at = [], 0
+    for pair in _PAIR.finditer(text):
+        if pair.start() < at or not _secret(pair["key"]):
+            continue
+        value = (
+            _QUOTED.match(text, pair.end())
+            or _ESCAPED.match(text, pair.end())
+            or (pair["bare"] and _BARE.match(text, pair.end()))
+        )
+        if value:
+            parts += [text[at : pair.end()], {_BARE: "", _ESCAPED: '\\"\\"'}.get(value.re, '""')]
+            at = value.end()
+    return "".join(parts) + text[at:]
+
+
+def _value(line: str, at: int) -> tuple[int, int] | None:
+    """Where the value of a line from `at` on is: a quoted string, or the rest of the line but a comment (a `#`
+    after white space) and trailing white space; None when it has none."""
+    start = len(line) - len(line[at:].lstrip(" \t"))
+    if start == len(line) or line[start] == "#":
+        return None
+    quoted = _QUOTED.match(line, start)
+    if quoted and line[quoted.end() :].lstrip(" \t")[:1] in ("", "#"):
+        return start, quoted.end()
+    comments = (line.find(" #", start), line.find("\t#", start))
+    return start, len(line[: min((found for found in comments if found >= 0), default=len(line))].rstrip(" \t"))
+
+
 def blank_secrets(name: str, text: str) -> str:
-    """The configuration file's text with every value under a key whose name holds one of SECRET_WORDS, in any
-    case, written `""`, and every URL's `user:password@` and secret `key=value` pair's value dropped. Keys,
-    hosts, service names and images stay, and so does every line: the service reads those, never a secret.
-    Under a key is also everything a JSON object or array or a more indented YAML block holds."""
+    """The configuration file's text with every value under a secret key (_secret) written `""`, and every line
+    blanked inside (_blank_inside). Keys, hosts, service names and images stay, and so does every line: the
+    service reads those, never a secret. Under a key is also everything a JSON object or array or a more
+    indented YAML block holds, and every line of a block scalar. In YAML, a list item's `name:` that names a
+    secret key blanks the `value:` after it (a Kubernetes container's env), and a Kubernetes `Secret` document
+    is sent as empty lines, so the lines after it keep their numbers."""
     if name.endswith(".json"):
         return _blank_json(text)
     pieces = re.split(r"(\r\n|\r|\n)", text)
-    block = None  # the column of the secret YAML key whose more indented lines are its value
+    yaml = name.endswith(YAML)
+    if yaml:  # each document, between the lines that start one
+        marks = [-2, *(k for k in range(0, len(pieces), 2) if _DOCUMENT.match(pieces[k])), len(pieces) + 1]
+        for before, after in zip(marks, marks[1:]):
+            document = range(before + 2, after, 2)
+            if any(_KUBERNETES_SECRET.match(pieces[k]) for k in document):
+                for k in document:
+                    pieces[k] = ""
+    # The column of the secret YAML key whose more indented lines are its value, of the key of a block scalar in
+    # a secret value, and of a list item's `name:` that names a secret key.
+    block = scalar = named = None
     for k in range(0, len(pieces), 2):
         line = pieces[k]
-        if block is not None and (not line.strip() or len(line) - len(line.lstrip(" \t")) > block):
-            found = _BLOCK_LINE.match(line)
-            if found and found["value"] and not _BLOCK_SCALAR.fullmatch(found["value"]):
-                line = line[: found.start("value")] + '""' + line[found.end("value") :]
-        elif found := _SECRET_LINE.match(line):
-            value, block = found["value"], None
-            if name.endswith(YAML) and found["sep"] == ":" and (value is None or _BLOCK_SCALAR.fullmatch(value)):
+        indent = len(line) - len(line.lstrip(" \t"))
+        if scalar is not None and (not line.strip() or indent > scalar):
+            line = line[:indent] + '""' if line.strip() else line
+        elif block is not None and (not line.strip() or indent > block):
+            found = _YAML_KEY.match(line)
+            value, scalar = _value(line, found.end()), None
+            if value and _BLOCK_SCALAR.fullmatch(line[slice(*value)]):
+                scalar = found.end("item")
+            elif value:
+                line = line[: value[0]] + '""' + line[value[1] :]
+        elif (found := _SETTING.match(line)) and _secret(found["key"]):
+            value, block, scalar, named = _value(line, found.end()), None, None, None
+            if yaml and found["sep"] == ":" and (value is None or _BLOCK_SCALAR.fullmatch(line[slice(*value)])):
                 block = found.start("key")
-            elif value is not None:
-                line = line[: found.start("value")] + '""' + line[found.end("value") :]
+                scalar = None if value is None else block
+            elif value:
+                line = line[: value[0]] + '""' + line[value[1] :]
+        elif yaml:
+            found, block, scalar = _YAML_KEY.match(line), None, None
+            value, column = _value(line, found.end()), found.end("item")
+            if named is not None and line.strip() and (found["item"] or column < named):
+                named = None
+            elif named is not None and column == named and found["key"] == "value":
+                line = line if value is None else line[: value[0]] + '""' + line[value[1] :]
+                named = None
+            if found["item"] and found["key"] == "name" and value and _secret(line[slice(*value)]):
+                named = column
         else:
-            block = None
+            block = scalar = None
         pieces[k] = _blank_inside(line)
     return "".join(pieces)
-
-
-def _blank_inside(value: str) -> str:
-    """`value` without a URL's `user:password@` or a secret `key=value` pair's value."""
-    return _SECRET_PAIR.sub(r"\1", _USERINFO.sub("", value))
 
 
 def _blank_json(text: str) -> str:
@@ -1056,7 +1158,7 @@ def _blank_json(text: str) -> str:
         elif token in (":", ",") or token.isspace() or token.startswith(("//", "/*")):
             continue
         elif token.startswith('"') and key(i):
-            pending = secret is None and bool(_SECRET_NAME.search(token))
+            pending = secret is None and _secret(token[1:-1])
         else:
             tokens[i] = '""' if secret is not None or pending else _blank_inside(token)
             pending = False

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -457,6 +458,108 @@ class LinesTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(_lines(name, text), expected)
 
+    def test_a_run_of_up_to_twelve_lines_is_one_item_with_its_string_in_every_language(self):
+        responses = "".join(f"    [ProducesResponseType({code})]\n" for code in (200, 404, 401))
+        controller = f'public class OrdersController\n{{\n    [HttpGet("{{id}}")]\n{responses}    [Authorize]\n'
+        controller += "    public Order Get(int id) => null;\n}\n"
+        spring = '@GetMapping(value = "/orders/{id}")\n@Operation(\n  summary = "One",\n  tags = {"orders"}\n)\n'
+        spring += '@ApiResponse(responseCode = "200")\n@ApiResponse(responseCode = "404")\n@PreAuthorize("x")\n'
+        cases = {
+            "A.cs": (controller, 3, 8),
+            "A.java": (spring + "public Order get() { return null; }\n", 1, 9),
+            "A.kt": (spring + "fun get(): Order = TODO()\n", 1, 9),
+            "a.ts": ("@Get('/orders/:id')\n" + "@UseGuards(A)\n" * 10 + "find() {}\n", 1, 12),
+            "a.py": ('@router.get("/orders/{id}")\n' + "@cache\n" * 10 + "def get(id):\n    pass\n", 1, 12),
+        }
+        for name, (text, first, last) in cases.items():
+            with self.subTest(name):
+                lines = text.split("\n")
+                self.assertEqual(_lines(name, text), [[first, "\n".join(lines[first - 1 : last])]])
+
+    def test_a_run_longer_than_twelve_lines_sends_the_strings_own_pick_and_the_declaration(self):
+        # Each as its text, the run's first line, the string's own pick's lines and the declaration's line.
+        cs = 'class A\n{\n    [HttpGet("{id}")]\n' + "    [X]\n" * 11 + "    public Order Get() => null;\n}\n"
+        java = (
+            "class A {\n  @X\n" + '  @GetMapping(\n    value = "/{id}"\n  )\n' + "  @X\n" * 8 + "  Order get() {}\n}\n"
+        )
+        python = "@x\n" + '@router.get(\n    "/{id}",\n)\n' + "@x\n" * 8 + "def get(id):\n    pass\n"
+        cases = {"A.cs": (cs, 3, 3, 3, 15), "A.java": (java, 2, 3, 5, 14), "a.py": (python, 1, 2, 4, 13)}
+        for name, (text, run, first, last, declaration) in cases.items():
+            with self.subTest(name):
+                lines = text.split("\n")
+                self.assertEqual(declaration - run + 1, dependency_evidence.MAX_RUN_LINES + 1)
+                expected = [[first, "\n".join(lines[first - 1 : last])], [declaration, lines[declaration - 1]]]
+                self.assertEqual(_lines(name, text), expected)
+
+    def test_decorators_the_file_ends_with_send_their_strings_own_pick(self):
+        self.assertEqual(_lines("a.py", 'x = 1\n@router.get("x")\n'), [[2, '@router.get("x")']])
+        self.assertEqual(_lines("A.java", 'class A {}\n@Path("x")\n'), [[2, '@Path("x")']])
+
+    def test_a_pick_never_starts_below_its_own_first_line(self):
+        text = '@app.get(\n    "/x",\n    description="""\n' + "    text\n" * 14 + '""",\n)\n' + "@x\n" * 2
+        text += "def get():\n    pass\n"
+        lines = text.split("\n")
+        self.assertEqual(
+            _lines("a.py", text),
+            [[1, "\n".join(lines[:7])], [22, "def get():"]],
+            "the docstring's pick, lines 3 to 7, starts with it, not at line 13, 4 lines before its end",
+        )
+
+    def test_a_line_over_2000_characters_is_never_picked_and_its_file_is_left_out(self):
+        long = "data = '/" + "x" * 1991 + "'"
+        self.assertEqual(len(long), dependency_evidence.MAX_LINE_CHARS + 1)
+        text = f"u = '/api/one'\n\n{long}\n\nv = '/api/two'\nfetch(\n  '/api/three',\n  {'y' * 1999})\n"
+        self.assertEqual(
+            dependency_evidence._program("a.py", text)[1:], ([[1, "u = '/api/one'"], [5, "v = '/api/two'"]], True)
+        )
+        at_the_limit = "data = '/" + "x" * 1990 + "'"
+        self.assertEqual(dependency_evidence._program("a.py", at_the_limit + "\n")[1:], ([[1, at_the_limit]], False))
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        evidence = dependency_evidence.collect(_checkout({"a.py": text, "b.py": "w = '/api/w'\n"}, Path(tmp.name)))
+        self.assertEqual(
+            evidence["lines"], {"a.py": [[1, "u = '/api/one'"], [5, "v = '/api/two'"]], "b.py": [[1, "w = '/api/w'"]]}
+        )
+        self.assertEqual(evidence["left_out"], ["a.py"])
+
+    def test_picked_lines_and_statements_are_sent_with_their_secrets_blanked(self):
+        cases = {
+            "db.py": (
+                'engine = connect("postgres://admin:pw@db:5432/app")\n',
+                'engine = connect("postgres://db:5432/app")',
+            ),
+            "a.ts": (
+                'fetch(\'/api/orders\', {\n  headers: { "Authorization": "Bearer abc.def" },\n});\n',
+                'fetch(\'/api/orders\', {\n  headers: { "Authorization": "Bearer " },\n});',
+            ),
+            "A.cs": (
+                'var c = GetConnectionString("Default") ?? "Server=db;Password=pw;";\n',
+                'var c = GetConnectionString("Default") ?? "Server=db;Password=;";',
+            ),
+            "Kafka.java": (
+                'String jaas = "a.b.PlainLoginModule required username=\\"u\\" password=\\"pw\\";"; var h = "kafka.internal";\n',
+                'String jaas = "a.b.PlainLoginModule required username=\\"u\\" password=\\"\\";"; var h = "kafka.internal";',
+            ),
+            "A.kt": (
+                'val dsn = "https://abc123@o1.ingest.sentry.io/42"\n',
+                'val dsn = "https://o1.ingest.sentry.io/42"',
+            ),
+            "Dockerfile": (
+                "RUN curl -H 'Authorization: Bearer t0k' https://x/y\n",
+                "RUN curl -H 'Authorization: Bearer ' https://x/y",
+            ),
+        }
+        for name, (text, line) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), [[1, line]])
+        dockerfile = "RUN npm config set //registry.npmjs.org/:_authToken=npm_abc && npm ci\n"
+        self.assertEqual(
+            _statements("Dockerfile", dockerfile),
+            [[1, "RUN npm config set //registry.npmjs.org/:_authToken= && npm ci"]],
+        )
+        install = "pip install git+https://bot:ghp_x@github.com/acme/tools.git\n"
+        self.assertEqual(_statements("ci.sh", install), [[1, "pip install git+https://github.com/acme/tools.git"]])
+
     def test_environment_and_configuration_reads_by_token_never_in_comments_or_strings(self):
         cases = {
             "a.py": (
@@ -645,11 +748,12 @@ class ConfigFileTests(unittest.TestCase):
         with mock.patch.object(dependency_evidence, "MAX_MANIFEST_BYTES", len(compose)):
             evidence = dependency_evidence.collect(root)
         blanked = {"compose.yaml": compose.replace("hunter2", '""'), "appsettings.json": '{"ApiKey": ""}'}
-        self.assertEqual(evidence["manifests"], blanked, "a YAML file too large to read is no configuration file")
-        self.assertEqual(evidence["left_out"], [])
+        self.assertEqual(evidence["manifests"], blanked)
+        self.assertEqual(evidence["left_out"], ["big.yaml"], "a YAML file too large to read is left out")
         with mock.patch.object(dependency_evidence, "MAX_MANIFEST_BYTES", 10):
             evidence = dependency_evidence.collect(root)
-        self.assertEqual((evidence["manifests"], evidence["left_out"]), ({}, ["appsettings.json", "compose.yaml"]))
+        left_out = ["appsettings.json", "big.yaml", "compose.yaml"]
+        self.assertEqual((evidence["manifests"], evidence["left_out"]), ({}, left_out))
 
     def test_package_manifests_are_sent_as_they_are(self):
         files = {"package.json": '{"dependencies": {"js-tokens": "^4.0.0"}, "secret": "kept"}\n'}
@@ -703,7 +807,7 @@ class BlankSecretsTests(unittest.TestCase):
             '      - ""\n'
             "    Private_Key: |\n"
             '      ""\n'
-            '      abc: ""\n'
+            '      ""\n'
             "\n"
             "    credentials:\n"
             '      user: ""\n'
@@ -763,6 +867,94 @@ class BlankSecretsTests(unittest.TestCase):
             '[submodule "tools"]\n\tpath = tools\n\turl = https://github.com/acme/tools.git\n',
         )
         self.assertBlanked("CNAME", "docs.acme.dev\n", "docs.acme.dev\n")
+
+    def test_a_key_is_secret_by_the_word_list_lower_cased_without_separators(self):
+        secret = ["DB_PASSWORD", "passwd", "MYSQL_PWD", "client-secret", "AccessToken", "aws.credentials"]
+        secret += ["ApiKeys", "private_key", "Storage.AccountKey", "SIGNING_KEY", "key", "Pass", "sig", "'token'"]
+        kept = ["keyboard", "keys", "passage", "bypass", "signature", "name", "url", "ORDERS_API_URL"]
+        for key in secret:
+            self.assertTrue(dependency_evidence._secret(key), key)
+        for key in kept:
+            self.assertFalse(dependency_evidence._secret(key), key)
+        text = "".join(f"{key}: v\n" for key in secret + kept)
+        expected = "".join(f'{key}: ""\n' for key in secret) + "".join(f"{key}: v\n" for key in kept)
+        self.assertBlanked("application.yml", text, expected)
+
+    def test_quoted_pairs_connection_strings_urls_and_bearer_tokens_inside_any_value(self):
+        text = (
+            'jaas: org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="pw";\n'
+            "storage: DefaultEndpointsProtocol=https;AccountName=acme;AccountKey=abc+/==;EndpointSuffix=core.windows.net\n"
+            "blob: https://acme.blob.core.windows.net/c?sv=2022-11-02&sig=abc%3D&se=2026\n"
+            "dsn: https://abc123@o1.ingest.sentry.io/42\n"
+            "db: postgres://admin:pw@db:5432/app\n"
+            "header: 'Authorization: Bearer eyJ.abc'\n"
+            "image: docker://alpine@sha256:0123abcd\n"
+            "git: ssh://git@github.com/acme/tools.git\n"
+        )
+        expected = (
+            'jaas: org.apache.kafka.common.security.plain.PlainLoginModule required username="u" password="";\n'
+            "storage: DefaultEndpointsProtocol=https;AccountName=acme;AccountKey=;EndpointSuffix=core.windows.net\n"
+            "blob: https://acme.blob.core.windows.net/c?sv=2022-11-02&sig=&se=2026\n"
+            "dsn: https://o1.ingest.sentry.io/42\n"
+            "db: postgres://db:5432/app\n"
+            "header: 'Authorization: Bearer '\n"
+            "image: docker://alpine@sha256:0123abcd\n"
+            "git: ssh://github.com/acme/tools.git\n"
+        )
+        self.assertBlanked("application.yml", text, expected)
+
+    def test_a_kubernetes_env_name_blanks_the_value_after_it(self):
+        text = (
+            "spec:\n  containers:\n    - name: api\n      env:\n"
+            "        - name: DB_PASSWORD\n          value: hunter2\n"
+            '        - name: "STRIPE_KEY"\n          # the key\n          value: "sk_live"\n'
+            "        - name: ORDERS_URL\n          value: http://orders\n"
+            "        - name: API_TOKEN\n          valueFrom:\n            configMapKeyRef: {name: c, key: k}\n"
+            "        - name: NEXT\n          value: kept\n"
+        )
+        expected = (
+            "spec:\n  containers:\n    - name: api\n      env:\n"
+            '        - name: DB_PASSWORD\n          value: ""\n'
+            '        - name: "STRIPE_KEY"\n          # the key\n          value: ""\n'
+            "        - name: ORDERS_URL\n          value: http://orders\n"
+            "        - name: API_TOKEN\n          valueFrom:\n            configMapKeyRef: {name: c, key: k}\n"
+            "        - name: NEXT\n          value: kept\n"
+        )
+        self.assertBlanked("k8s/deploy.yaml", text, expected)
+
+    def test_a_kubernetes_secret_document_is_sent_as_empty_lines_and_the_others_are_kept(self):
+        service = "apiVersion: v1\nkind: Service\nmetadata:\n  name: orders\n"
+        secret = "apiVersion: v1\nkind: Secret\nmetadata:\n  name: db\nstringData:\n  url: postgres://db\n"
+        text = f"{service}---\n{secret}--- # next\n{service}"
+        self.assertBlanked("k8s/all.yaml", text, f"{service}---\n" + "\n" * 6 + f"--- # next\n{service}")
+        self.assertBlanked("k8s/secret.yaml", secret, "\n" * 6)
+        quoted = "kind: 'Secret'  # db\napiVersion: v1\n"
+        self.assertBlanked("k8s/q.yaml", quoted, "\n\n")
+        self.assertBlanked("k8s/sealed.yaml", "kind: SealedSecret\n", "kind: SealedSecret\n")
+
+    def test_a_secret_block_scalar_is_blanked_whole(self):
+        text = "tls:\n  privateKey: |\n    -----BEGIN KEY-----\n    a: b\n\n    c\n  cert: x\n"
+        self.assertBlanked("values.yaml", text, 'tls:\n  privateKey: |\n    ""\n    ""\n\n    ""\n  cert: x\n')
+
+    def test_blanking_is_linear_on_megabyte_inputs(self):
+        size = 1 << 20
+        cases = {
+            "colons.yaml": "k: " + "a: " * (size // 3),
+            "block.yaml": "password:\n  " + "x: " * (size // 3) + "\n",
+            "spaces.yaml": "token: a" + " " * size + "b\n",
+            "comments.yaml": "token: a" + " #" * (size // 2) + "\n",
+            "lines.yaml": "password:\n" + "  - a: b\n" * (size // 9),
+            "names.yaml": "- name: DB_PASSWORD\n" * (size // 20),
+            "application.properties": "a=" * (size // 2),
+            ".env.example": 'TOKEN="' * (size // 7),
+            "appsettings.json": '{"a": "' + "Password=x;" * (size // 11) + '"}',
+            "CNAME": "://a:b" * (size // 6) + "Bearer " * (size // 7),
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                started = time.monotonic()
+                dependency_evidence.blank_secrets(name, text)
+                self.assertLess(time.monotonic() - started, 5, "a 48 KB line once took 11.6 s")
 
 
 class TestPathTests(unittest.TestCase):
@@ -833,7 +1025,9 @@ class TestPathTests(unittest.TestCase):
 
 
 class FitTests(unittest.TestCase):
-    def test_lines_go_first_then_statements_then_manifests_each_from_the_end_and_no_more_than_needed(self):
+    def test_lines_then_configuration_files_then_statements_then_package_manifests_from_the_end_no_more_than_needed(
+        self,
+    ):
         rng = random.Random(190)
 
         def noise() -> str:
@@ -843,12 +1037,13 @@ class FitTests(unittest.TestCase):
         lines |= {"Dockerfile": [[2, f"RUN curl {noise()}"]]}
         statements = {f"src/m{i}.py": [[1, f"import {noise()}"]] for i in range(4)}
         statements |= {"Dockerfile": [[1, f"RUN pip install {noise()}"]], "src/a.ts": [[1, f"import '{noise()}'"]]}
-        manifests = {"a/package.json": noise(), "b/compose.yaml": noise()}
+        manifests = {"a/package.json": noise(), "b/compose.yaml": noise(), "z/pom.xml": noise(), "k8s/a.yaml": noise()}
         paths = sorted([*statements, *manifests, "README.md"])
         evidence = {"paths": paths, "manifests": manifests, "statements": statements, "lines": lines, "left_out": []}
         order = [("lines", "src/m2.py"), ("lines", "src/m1.py"), ("lines", "src/m0.py"), ("lines", "Dockerfile")]
+        order += [("manifests", "k8s/a.yaml"), ("manifests", "b/compose.yaml")]
         order += [("statements", path) for path in ["src/m3.py", "src/m2.py", "src/m1.py", "src/m0.py", "src/a.ts"]]
-        order += [("statements", "Dockerfile"), ("manifests", "b/compose.yaml"), ("manifests", "a/package.json")]
+        order += [("statements", "Dockerfile"), ("manifests", "z/pom.xml"), ("manifests", "a/package.json")]
 
         def without(count: int) -> dict:
             dropped = set(order[:count])

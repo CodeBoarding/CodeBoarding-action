@@ -20,9 +20,10 @@ closed/interface.json, the service's answer byte for byte, and the merge base's 
 closed/interface.base.json, copied from the base analysis when that carries the commit's from the same
 extractor.
 Its request sends the component tree (which component holds each file), the repository's newest tag
-names and dependency-evidence.json: the manifests and configuration files, the import, package and namespace
-statements, the lines that hold an address, and the tracked paths the service reads, collected by
-dependency_evidence.py, never a function body. Sync saves
+names and dependency-evidence.json, collected by dependency_evidence.py: the manifests, configuration files,
+import, package and namespace statements and tracked paths the service reads, and the few lines of code and
+steps around each address, decorator and configuration read, all but the package manifests with their
+secrets blanked. No other code leaves the runner. Sync saves
 the analysed commit's beside the analysis directory, for the baseline commit to carry. When the service
 gives no interface (any refusal or error, a network failure, a request that could not be built), an
 error document is stored in its place (see failed_interface). Without source it is not asked for.
