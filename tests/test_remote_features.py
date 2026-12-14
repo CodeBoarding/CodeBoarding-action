@@ -1250,9 +1250,11 @@ class InterfaceCommandTests(unittest.TestCase):
         self.assertRegex("src/tests/test_app.py", limits["test_paths"])
         self.assertIn("appsettings*.json", limits["config_files"])
         self.assertNotIn(".env", limits["config_files"])
+        self.assertIn("values*.yaml", limits["config_files"])
         self.assertIn("Configuration[", limits["env_reads"])
         self.assertEqual(
-            limits["step_words"], ["curl", "docker", "gh", "git", "image", "repository", "tags", "uses", "wget"]
+            limits["step_words"],
+            ["curl", "docker", "gh", "git", "image", "repository", "tags", "uses", "wget", "workflow_call"],
         )
         self.assertEqual(limits["route_exports"], ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"])
         self.assertRegex("https://api.stripe.com/v1/charges", limits["address_literal"])
