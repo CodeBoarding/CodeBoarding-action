@@ -35,9 +35,9 @@ runner, and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 
   counts them.
 - Lines are picked from code (Python's with its own tokenizer, the others with the same scanner) and from
   step files: an address literal, a string inside a decorator's, annotation's or attribute's arguments
-  with the lines down to the declaration it decorates, an environment or configuration read (ENV_READS), a
-  route handler's export (ROUTE_EXPORTS), and a step file's line with an address or one of STEP_WORDS outside
-  a comment (_picks). A pick reaches back to the `(` or `[` it is inside and on until the ones opened on its
+  with the whole run of decorators it is in and the declaration they decorate, an environment or
+  configuration read (ENV_READS), a route handler's export (ROUTE_EXPORTS), and a step file's line with an
+  address or one of STEP_WORDS outside a comment (_picks). A pick reaches back to the `(` or `[` it is inside and on until the ones opened on its
   lines close, at most MAX_PICK_LINES (_extent). An item is whole lines as the file has them, `[first line,
   text]`; picks that touch or overlap are one item.
 - A file whose statements or lines cannot be read is listed in `left_out`, and whichever could be read
@@ -746,7 +746,8 @@ def _csharp(text: str, tokens: list) -> list[tuple[int, int]]:
 # --- Lines ---------------------------------------------------------------------------------------------
 #
 # A pick is a token that makes its line evidence: an address literal, a string in a decorator's arguments
-# (which also picks the lines down to the declaration it decorates), an environment read, a route export,
+# (which picks the whole run of decorators directly above the declaration they decorate, from the run's
+# first line down to the declaration, whichever of them holds the string), an environment read, a route export,
 # and in a step file a line with an address or a step word. Each is a span of line numbers, (first, last).
 # Only `(` and `[` are brackets here: a `{` opens a block as often as an object, and the scanner cannot tell
 # which. A pick inside a bracket opened on an earlier line starts at the line where the innermost one
@@ -810,14 +811,15 @@ def _python_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, in
     reach: dict[int, int] = {}
     code: list[tuple[str | None, int, int | None]] = []  # each token: its text when a name or operator, line, bracket
     statement, decorator = True, False
-    decorated: int | None = None  # the first line of a decorator's string, until its declaration
+    run: int | None = None  # the first line of a run of decorators, until its declaration
+    decorated = False  # whether a decorator of the run has a string in its arguments
     literal: list = []  # an f-string's literal part, as consecutive pieces: their text, first line, last line
     tokens = list(tokenize.generate_tokens(lambda: next(rows, "")))  # TokenError or SyntaxError when it does not
 
     def string(value: str, first: int, last: int, bracket: int | None) -> None:
         nonlocal decorated
         if decorator and bracket is not None:
-            decorated = first if decorated is None else decorated
+            decorated = True
         elif not ADDRESS_LITERAL.match(value):
             return
         picks.append((first, last, bracket))
@@ -839,9 +841,11 @@ def _python_picks(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, in
         if statement:
             if kind == tokenize.OP and value == "@":
                 decorator = True
-            elif decorated is not None:  # the declaration the decorators before it decorate
-                picks.append((decorated, row, None))
-                decorated = None
+                run = row if run is None else run
+            elif run is not None:  # the declaration the run of decorators before it decorates
+                if decorated:
+                    picks.append((run, row, None))
+                run, decorated = None, False
             statement = False
         bracket = opened[-1] if opened else None
         code.append((value if kind in (tokenize.NAME, tokenize.OP) else None, row, bracket))
@@ -916,29 +920,35 @@ def _code_picks(text: str, tokens: list, starts: list[int], language: str) -> li
             k += 2
         return (k + 1, closes[k + 1] + 1) if word(k + 1) == "(" and k + 1 in closes else (None, k + 1)
 
-    # The strings inside each decorator's arguments, with the token its declaration starts at.
-    declarations: dict[int, int] = {}
-    for j in range(len(tokens)):
-        if (found := annotation(j)) is None or found[0] is None:
+    # The tokens inside the arguments of each run of decorators directly above a declaration (annotations nested
+    # in them included), each with the token the run starts at and the token its declaration starts at.
+    decorated: dict[int, tuple[int, int]] = {}
+    j = 0
+    while j < len(tokens):
+        if annotation(j) is None:
+            j += 1
             continue
-        declaration = found[1]
-        while (after := annotation(declaration)) is not None:
-            declaration = after[1]
-        for k in range(found[0] + 1, closes[found[0]]):
-            declarations[k] = declaration
+        run, arguments = j, []
+        while (found := annotation(j)) is not None:
+            if found[0] is not None:
+                arguments += range(found[0] + 1, closes[found[0]])
+            j = found[1]
+        decorated.update(dict.fromkeys(arguments, (run, j)))
 
     spans: list[tuple[int, int]] = []
 
-    def pick(first: int, last: int, through: int | None = None) -> None:  # tokens `first` to `last`, to line `through`
+    def pick(first: int, last: int, run: int | None = None, through: int | None = None) -> None:
+        # tokens `first` to `last`; a decorator's string from the run of decorators at token `run` to line `through`
         opened = None if inside[first] is None else line(tokens[inside[first]][1])
         end = line(max(tokens[last][1], tokens[last][2] - 1))
-        spans.append(_extent(line(tokens[first][1]), max(end, through or end), opened, reach))
+        spans.append(_extent(line(tokens[first if run is None else run][1]), max(end, through or end), opened, reach))
 
     for j, (token, start, end) in enumerate(tokens):
         if token in ("str", "text"):
             value = text[start + 1 : end - 1] if token == "str" else text[start:end]
-            if j in declarations:
-                pick(j, j, line(tokens[declarations[j]][1]) if declarations[j] < len(tokens) else None)
+            if j in decorated:
+                run, declaration = decorated[j]
+                pick(j, j, run, line(tokens[declaration][1]) if declaration < len(tokens) else None)
             elif ADDRESS_LITERAL.match(value):
                 pick(j, j)
         elif token in ("id", "punct"):

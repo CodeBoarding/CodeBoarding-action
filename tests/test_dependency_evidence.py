@@ -410,8 +410,9 @@ class LinesTests(unittest.TestCase):
                 "  public String get() { return null; }\n}\n",
                 [
                     [
-                        2,
-                        '@RequestMapping("api")\npublic class A {\n  @GetMapping(value = "{id}")\n  @Override\n  public String get() { return null; }',
+                        1,
+                        '@RestController\n@RequestMapping("api")\npublic class A {\n  @GetMapping(value = "{id}")\n  @Override\n'
+                        "  public String get() { return null; }",
                     ]
                 ],
             ),
@@ -423,9 +424,33 @@ class LinesTests(unittest.TestCase):
                 '[ApiController]\n[Route("api/[controller]")]\n[Authorize]\npublic class OrdersController\n{\n'
                 '    [HttpGet("{id}")] public Order Get([FromQuery("q")] string q) => null;\n    var x = a[Index("no")];\n}\n',
                 [
-                    [2, '[Route("api/[controller]")]\n[Authorize]\npublic class OrdersController'],
+                    [1, '[ApiController]\n[Route("api/[controller]")]\n[Authorize]\npublic class OrdersController'],
                     [6, '    [HttpGet("{id}")] public Order Get([FromQuery("q")] string q) => null;'],
                 ],
+            ),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), expected)
+
+    def test_a_decorator_pick_covers_the_whole_run_above_its_declaration_whichever_line_holds_the_string(self):
+        cases = {
+            "R.java": (
+                'public class R {\n  @GET\n  @Path("{id}")\n  public Order get() { return null; }\n}\n',
+                [[2, '  @GET\n  @Path("{id}")\n  public Order get() { return null; }']],
+            ),
+            "first.py": (
+                '@router.get("/orders/{id}")\n@login_required\n@cache\ndef get(id):\n    pass\n',
+                [[1, '@router.get("/orders/{id}")\n@login_required\n@cache\ndef get(id):']],
+            ),
+            "last.py": (
+                'x = 1\n@login_required\n@cache\n@router.get("/orders/{id}")\ndef get(id):\n    pass\n',
+                [[2, '@login_required\n@cache\n@router.get("/orders/{id}")\ndef get(id):']],
+            ),
+            "A.cs": (
+                'public class OrdersController\n{\n    [HttpGet]\n    [Authorize]\n    [Route("{id}")]\n'
+                "    public Order Get(int id) => null;\n}\n",
+                [[3, '    [HttpGet]\n    [Authorize]\n    [Route("{id}")]\n    public Order Get(int id) => null;']],
             ),
         }
         for name, (text, expected) in cases.items():
