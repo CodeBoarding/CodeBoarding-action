@@ -103,20 +103,18 @@ def _run_command(args: list[str], output_dir: Path) -> str:
         process.stderr.close()
     stdout = "".join(stdout_lines)
     if return_code != 0:
-        # Exit 2 is Core refusing a key and also argparse refusing the call, as an older Core does
-        # --depth-cap: only Core's own message tells them apart, so without one the last line says.
-        last = next((line.strip() for line in reversed(stderr_lines) if line.strip()), "no message")
-        fallback = {2: f"The CodeBoarding CLI refused the call (exit code 2): {last}", 3: QUOTA_EXHAUSTED}
-        if return_code in fallback:
-            said = next(
-                (
-                    line.partition(ENGINE_ERROR_PREFIX)[2].strip()
-                    for line in reversed(stderr_lines)
-                    if ENGINE_ERROR_PREFIX in line
-                ),
-                "",
+        if return_code in (2, 3):
+            # Exit 2 is Core refusing a key, and also argparse refusing the call (as an older Core does
+            # --depth-cap). Only Core prints its reason after the prefix, so that wins; without it, the
+            # last stderr line is the best message we have.
+            reasons = [
+                line.split(ENGINE_ERROR_PREFIX, 1)[1].strip() for line in stderr_lines if ENGINE_ERROR_PREFIX in line
+            ]
+            last = next((line.strip() for line in reversed(stderr_lines) if line.strip()), "no message")
+            fallback = (
+                QUOTA_EXHAUSTED if return_code == 3 else f"The CodeBoarding CLI refused the call (exit code 2): {last}"
             )
-            raise _refused(said or fallback[return_code])
+            raise _refused((reasons[-1] if reasons else "") or fallback)
         details = stdout.strip() or f"exit code {return_code}; see command logs above"
         raise AnalysisError(f"Command failed ({' '.join(args)}): {details}")
 
@@ -165,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         analysis_path, mode, reuse = output_dir / "analysis.json", "full", "full"
         if not analysis_path.is_file():
             raise AnalysisError(f"Full analysis did not produce: {analysis_path}")
+    # The step's outputs, not a log: the callers append stdout to $GITHUB_OUTPUT.
     print(f"analysis_mode={mode}")
     print(f"reuse={reuse}")
     print(f"analysis_path={analysis_path}")

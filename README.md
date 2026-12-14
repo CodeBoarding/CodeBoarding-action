@@ -106,9 +106,7 @@ copy per run would store the same bytes over and over. Read
 this review used, since two can share a name and disagree.
 
 Every artifact the action publishes carries a `metadata.json` with a `kind`: `review`
-for the review artifact, `base` for every stored analysis. Check it rather than
-inferring from the payload: a stored analysis is otherwise indistinguishable from a
-review artifact.
+for the review artifact, `base` for every stored analysis.
 
 The action requests 14-day retention for it; a repository or organisation policy can shorten that, so treat an artifact's own `expired` flag as the truth rather than any fixed window. When a pull request outlives its review artifact, `/codeboarding` regenerates it at the cost of one incremental over the pull request — the base graph is kept longer and does not need re-analyzing.
 
