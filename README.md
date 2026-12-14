@@ -283,11 +283,9 @@ The answer, `interface.json`, is saved byte for byte, so an unchanged repository
   the service again. An error document is never copied. When the head's interface failed, the base is not
   asked for and no `closed/interface.base.json` is saved, since there is nothing to compare it with.
 - In sync, it is read after the analysis and before delivery, and saved beside `analysis.json` in the
-  same commit on `codeboarding/baseline` (a rerun that changes nothing commits nothing) and in the base
-  analysis published for reviews. With `codeboarding_analysis_location: in_place` it is not committed
-  to the code branch, since the commit it names changes on every push and every push would become a
-  commit; on GitHub Enterprise Server, which publishes no base analysis, in_place does not read it at
-  all. Sync sends only the run's OIDC token, never `github_token`, which can write to the repository,
+  same commit, wherever sync commits the analysis: on `codeboarding/baseline`, or with
+  `codeboarding_analysis_location: in_place` under `.codeboarding/` on the code branch itself (a rerun
+  that changes nothing commits nothing), and in the base analysis published for reviews. Sync sends only the run's OIDC token, never `github_token`, which can write to the repository,
   so the sync job needs `id-token: write`.
 
 **Sync now sends this repository's manifests and configuration files (secrets blanked), import statements, address lines and file list to the service on every push** while
@@ -310,10 +308,10 @@ minutes, an answer that is no interface of the commit asked about, a request too
 sync a missing `id-token: write`. `detail` is one line for people, at most 500 characters, a cut one
 ending in `...`. Each is one line in the log, a notice unless the service answered 401, 402, 403 or 404
 or the request was not sent; none fails the run or the step. A sync whose interface step crashed before
-saving anything stores a `request_failed` error document too, so `codeboarding/baseline` never keeps an
+saving anything stores a `request_failed` error document too, so the committed analysis never keeps an
 older commit's interface.
-With an empty `review_guide_url` it is not asked for and nothing is saved: a sync removes it from the
-baseline.
+With an empty `review_guide_url` it is not asked for and nothing is saved: a sync removes the last
+one it committed.
 
 ### Providers
 
@@ -525,7 +523,7 @@ The update runs after the baseline is saved, stops itself after 10 minutes and n
 | `github_token` | both | `${{ github.token }}` | Token for comments and sync delivery. |
 | `codeboarding_analysis_location` | both | `codeboarding_branch` | Where the synced branch's analysis is stored: `codeboarding_branch` (on `codeboarding/baseline`, for the default branch; the code is never written) or `in_place` (committed as `.codeboarding/` on the synced branch). Sync saves it there and review reads it from there. |
 | `warmstart_retention_days` | review | `5` | Days to keep a pull request head's analysis. Only the pull request's next runs read it; one idle for longer starts again from the base. |
-| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Base URL for `/v1/review-guide` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, its Flow review as `warnings.json`, the guide's request (`closed/bundle.json.xz`), `closed/interface.json` and `closed/interface.base.json` in the review artifact; sync saves `interface.json` beside `analysis.json` on `codeboarding/baseline`. Set to `''` to disable them all. Never fails the run. |
+| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Base URL for `/v1/review-guide` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, its Flow review as `warnings.json`, the guide's request (`closed/bundle.json.xz`), `closed/interface.json` and `closed/interface.base.json` in the review artifact; sync commits `interface.json` beside `analysis.json`, wherever it commits the analysis. Set to `''` to disable them all. Never fails the run. |
 | `problem_history` | sync | `false` | Opt-in. With `'true'`, each sync sends this repository's issues and merged pull requests to `review_guide_url` and commits the returned problem list as `problems.json` on the orphan branch `codeboarding/briefing`. Needs `contents: write`, `issues: read`, `pull-requests: read`, `actions: read` and `id-token: write` on the sync job. See [Problem history](#problem-history). Never fails the run. |
 
 `target_branch` and `sync_strategy` are deprecated, and read as the `codeboarding_analysis_location` they stand for, with a warning: `sync_strategy: push` as `in_place`, `sync_strategy: pull_request` as `codeboarding_branch`. `target_branch` is accepted only when it names the branch the run is on: the push trigger picks the branch. `force_full: true` is ignored with a warning. Anything the new input cannot express fails, linking to [moving an existing setup](#moving-an-existing-setup).

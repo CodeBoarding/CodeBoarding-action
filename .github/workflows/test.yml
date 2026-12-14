@@ -75,6 +75,7 @@ jobs:
           ACTION_PATH: ${{ github.workspace }}
           ANALYSIS_DIR: ${{ runner.temp }}/sync-analysis
           CHECKOUT_DIR: ${{ runner.temp }}/sync-checkout
+          INTERFACE: 'off'
         run: |
           mkdir -p "$ANALYSIS_DIR" "$CHECKOUT_DIR"
           printf '{"components": []}\n' > "$ANALYSIS_DIR/analysis.json"

@@ -161,8 +161,9 @@ inputs:
       receives the component tree with the manifests and source it reads. Defaults to production.
       The guide is stored as review_guide.json, its Flow review as warnings.json, its request as
       sent as closed/bundle.json.xz, and the interface as closed/interface.json (the merge base's as
-      closed/interface.base.json). Sync also reads the interface and saves it as interface.json
-      beside analysis.json on codeboarding/baseline. Set to an empty string to disable them all.
+      closed/interface.base.json). Sync also reads the interface and commits it as interface.json
+      beside analysis.json, wherever it commits the analysis. Set to an empty string to disable them
+      all.
       Sync's opt-in problem_history calls POST /v1/briefing on the same URL.
     required: false
     default: 'https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/'
@@ -627,14 +628,13 @@ runs:
         CURRENT: ${{ steps.sync_analyze.outputs.current || steps.review_baseline.outputs.current }}
       run: "$GITHUB_ACTION_PATH/scripts/action/stage-analysis.sh"
 
-    # Before delivery, so the baseline commit carries interface.json, and between staging the analysis and
-    # storing it, so reviews forking here find it in the stored analysis. Uses production by default; an
-    # empty URL disables it. It never fails the run, and sends only the OIDC token: this job's
-    # github_token can write to the repository.
-    # in_place commits no interface, so it is read there only for the base GitHub.com publishes.
+    # Before delivery, so the commit carrying the analysis carries interface.json too, wherever it goes,
+    # and between staging the analysis and storing it, so reviews forking here find it in the stored
+    # analysis. Uses production by default; an empty URL disables it. It never fails the run, and sends
+    # only the OIDC token: this job's github_token can write to the repository.
     - name: Read the interface
       id: interface
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != '' && (steps.guard.outputs.analysis_branch != '' || github.server_url == 'https://github.com')
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != ''
       continue-on-error: true
       shell: bash
       env:
@@ -680,7 +680,7 @@ runs:
         GITHUB_SERVER_URL: ${{ github.server_url }}
         REPOSITORY: ${{ github.repository }}
         # read, off (turned off, or the step skipped) or failed (it tried and got none, or crashed before
-        # saying): on failed the baseline holds an error document, never an older commit's interface.
+        # saying): on failed the commit holds an error document, never an older commit's interface.
         INTERFACE: ${{ steps.interface.outcome == 'skipped' && 'off' || steps.interface.outputs.interface || 'failed' }}
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
 

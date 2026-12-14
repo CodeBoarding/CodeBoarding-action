@@ -838,5 +838,20 @@ class SyncTests(StoreTestCase):
         self.assertEqual((self.calls()[0]["seed"], self.calls()[0]["static"]), (None, "kept static"))
 
 
+class InterfaceWiringTests(unittest.TestCase):
+    def _steps(self) -> list[str]:
+        return (ROOT / "action.yml").read_text(encoding="utf-8").split("\n    - name: ")
+
+    def test_sync_reads_the_interface_wherever_it_commits_the_analysis(self) -> None:
+        # in_place commits interface.json beside analysis.json too, on GitHub Enterprise Server as on GitHub.com.
+        names = [s.split("\n", 1)[0] for s in self._steps()]
+        step = next(s for s in self._steps() if s.startswith("Read the interface\n"))
+        self.assertLess(names.index("Read the interface"), names.index("Deliver baseline"))
+        condition = next(line for line in step.splitlines() if line.strip().startswith("if:"))
+        self.assertIn("inputs.review_guide_url != ''", condition)
+        self.assertNotIn("analysis_branch", condition)
+        self.assertNotIn("server_url", condition)
+
+
 if __name__ == "__main__":
     unittest.main()
