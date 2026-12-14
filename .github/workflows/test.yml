@@ -40,6 +40,20 @@ jobs:
             exit 1
           fi
           python -m pip install --disable-pip-version-check "$requirement"
+      # Every analysis is one of these calls (scripts/analyze_repository.py); a release that
+      # refuses one fails every run.
+      - name: Check the installed release takes the action's analysis calls
+        shell: bash
+        run: |
+          set -euo pipefail
+          for call in "incremental --depth-cap" "full --depth-cap" "full --force"; do
+            read -r command flag <<< "$call"
+            help="$(codeboarding "$command" --help)"
+            if ! grep -q -- "$flag" <<< "$help"; then
+              echo "::error::The pinned CodeBoarding release has no 'codeboarding $command $flag', which the action calls."
+              exit 1
+            fi
+          done
       - name: Check one depth across CodeBoarding steps with the installed release's PyYAML
         run: python -m unittest tests.test_depth_check -v
       - name: Check the provider table against the installed release

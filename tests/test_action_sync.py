@@ -368,7 +368,6 @@ class SyncDeliveryTests(unittest.TestCase):
         self._git(self.checkout, "add", "-A")
         self._git(self.checkout, "commit", "-m", "initial")
         self._git(self.checkout, "push", "--quiet", "origin", "main")
-        self.analyzed_sha = self._git(self.checkout, "rev-parse", "HEAD")
 
         # What the engine left behind for this run.
         self.analysis = self.root / "analysis"
@@ -419,17 +418,6 @@ class SyncDeliveryTests(unittest.TestCase):
         )
         hook.chmod(0o755)
 
-    def test_it_publishes_the_analysis_under_both_commits(self) -> None:
-        result, values = self._deliver()
-
-        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-        self.assertEqual(values["committed"], "true")
-        # The analysis describes the tree it ran on and the baseline commit
-        # written on top, which differs only in files the fingerprint ignores.
-        # A pull request branched either side of that commit must hit the cache.
-        self.assertEqual(values["baseline_sha"], self._git(self.checkout, "rev-parse", "HEAD"))
-        self.assertNotEqual(values["baseline_sha"], self.analyzed_sha)
-
     def test_a_protected_default_branch_says_to_save_the_analysis_elsewhere(self) -> None:
         self._protect_main()
 
@@ -439,7 +427,7 @@ class SyncDeliveryTests(unittest.TestCase):
         reason = values["failure_reason"]
         self.assertIn("Remove `codeboarding_analysis_location: in_place`", reason)
         self.assertIn("#keep-the-baseline-current", reason)
-        self.assertIn(f"::error::{reason}", result.stdout)
+        self.assertIn(f"::error::{reason}", result.stderr)
 
     def test_a_protected_branch_other_than_the_default_names_the_bypass(self) -> None:
         # codeboarding/baseline holds only the default branch's analysis, so moving there fails too.

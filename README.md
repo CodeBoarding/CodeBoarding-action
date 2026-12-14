@@ -105,19 +105,25 @@ copy per run would store the same bytes over and over. Read
 `analysis.json`, and `metadata.base_artifact_id` records exactly which artifact
 this review used, since two can share a name and disagree.
 
-Every bundle the action publishes carries a `metadata.json` with a `kind` of
-`review`, `base` or `warmstart`. Check it rather than inferring from the
-payload: a base bundle is otherwise indistinguishable from a head one.
+Every artifact the action publishes carries a `metadata.json` with a `kind`: `review`
+for the review artifact, `base` for every stored analysis, `service` for the review
+service's answers. Check it rather than
+inferring from the payload: a stored analysis is otherwise indistinguishable from a
+review artifact.
 
 The action requests 14-day retention for it; a repository or organisation policy can shorten that, so treat an artifact's own `expired` flag as the truth rather than any fixed window. When a pull request outlives its review artifact, `/codeboarding` regenerates it at the cost of one incremental over the pull request — the base graph is kept longer and does not need re-analyzing.
 
 ### Reused analysis
 
-Each review seeds the head analysis from this pull request's own previous run, so a run only covers the commits pushed since it. That analysis is published as a workflow artifact named for the pull request, and the next run fetches it by name. With nothing to fetch, the run seeds from the merge base's analysis instead, which `sync` publishes for every commit it processes.
+Every analysis a run makes is stored as a workflow artifact named `codeboarding-base-<commit>-<tree>`, for the commit it describes and that commit's tree without the analysis files `sync` commits. A run hands Core the nearest stored analysis it may use, and Core brings it up to date: nothing to do when nothing changed, a replay when the depth changed, a regrouping when the CodeBoarding version or the model changed, otherwise an incremental update of the files that changed.
 
-Everything here is best-effort. A missing artifact, an expired one, or a token without `actions: read` all mean the run derives from the base instead — which is what every run did before any of this existed. Stored analyses are read only when the run that produced them worked on this repository's own code, so a fork cannot leave one behind for a later run to load. On GitHub Enterprise Server, where `actions/upload-artifact@v4` is unsupported, nothing is stored or reused and every review derives from the committed baseline.
+Each review seeds the head analysis from this pull request's own previous run, so a run only covers the commits pushed since it; a small `codeboarding-warmstart-pr<N>` artifact points the next run at it. With nothing to continue, the head starts from the merge base's analysis: the one stored for that commit, the analysis branch's entry for it, or the analysis of the base branch fewest files away from it, older or newer. Only when there is none is the base built from scratch, once: a second review that needs the same base waits for the first one's job instead: it takes the base when that job has stored it, fails with a link to that run when it failed, and builds the base itself only when that run was cancelled or timed out. Sync continues from the analysis branch's latest entry, or from a stored analysis of the same files grown from it, such as a pull request's head after a squash merge. A run that fails keeps its static analysis briefly, so the next one starting from scratch does not redo it. `fresh_analysis: true` reuses nothing.
 
-Because artifacts are readable and writable from every trigger, all paths behave the same: an automatic run, a `/codeboarding` command and a manual dispatch each reuse the previous analysis and publish their own. A stored analysis is discarded, and the head re-derived from the base, whenever the pinned CodeBoarding version, `.codeboardingignore`, the model selection, the analysis depth or the merge base changes — or when the base graph it grew from is not the one this run compares against.
+A missing artifact, an expired one, or a token without `actions: read` all mean the run looks further, and at worst analyzes from scratch. Any other GitHub API error is retried once, and then fails the run rather than paying for an analysis from scratch. The token is `github_token`, even when the workflow also exports `GH_TOKEN`. Stored analyses are read only when the run that produced them worked on this repository's own code, so a fork cannot leave one behind for a later run to load. On GitHub Enterprise Server, where `actions/upload-artifact@v4` is unsupported, nothing is stored or reused and every review derives from the committed baseline.
+
+Because artifacts are readable and writable from every trigger, all paths behave the same: an automatic run, a `/codeboarding` command and a manual dispatch each reuse the previous analysis and publish their own. A head analysis is continued only when it grew from the very base graph this run compares against: two analyses of one commit need not name components alike.
+
+The review service's answers (journeys, architecture and merge-risk checks) are kept per pull request as `codeboarding-service-pr<N>`, when all three answered as fully as asking again could make them, under a key of what the three requests send (both analyses as the service reads them, the head and merge base, the pull request's text, changed files and source), the service URL and who calls it (hosted, license or the run's own provider and model). A review whose key is equal, such as a rerun, a `/codeboarding` command or a reopen with nothing pushed, puts those answers in its artifact and comment and sends the service nothing. The service reports no version before it answers, so a redeployment at the same URL is not noticed until a push or the artifact's expiry.
 
 Fork pull requests never carry an analysis forward. They are reviewed on request, each review starts from the base, and nothing they produce is read by a run on this repository's own code: untrusted code must not shape state that a later run loads. The action also accepts `pull_request_target`, which runs on the base branch ref and lets both share one chain; that trigger has its own trade-offs (a PR that adds this workflow will not run it until merged, and the fork gate becomes load-bearing), so `pull_request` remains the recommended default.
 
@@ -266,17 +272,39 @@ tell a cut interface from a whole one, and the log names how many and which.
 The answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
 
 - In a review, the head's goes in the artifact as `closed/interface.json` and the merge base's as
-  `closed/interface.base.json`. When the base analysis the review used holds the merge base's interface
-  from the head's extractor version, which it does when sync saved it, that file is copied without asking
-  the service again. An error document is never copied. When the head's interface failed, the base is not
-  asked for and no `closed/interface.base.json` is saved, since there is nothing to compare it with.
-- In sync, it is read after the analysis and before delivery, and saved beside `analysis.json` in the
-  same commit on `codeboarding/baseline` (a rerun that changes nothing commits nothing) and in the base
-  analysis published for reviews. With `codeboarding_analysis_location: in_place` it is not committed
+  `closed/interface.base.json`. The two are compared, so a stored base interface from another extractor
+  version than the head's is asked for again. When the head's interface failed, the base is not asked
+  for and no `closed/interface.base.json` is saved, since there is nothing to compare it with.
+- In sync, it is saved beside `analysis.json` in the same commit on `codeboarding/baseline` (a rerun that
+  changes nothing commits nothing). With `codeboarding_analysis_location: in_place` it is not committed
   to the code branch, since the commit it names changes on every push and every push would become a
-  commit; on GitHub Enterprise Server, which publishes no base analysis, in_place does not read it at
-  all. Sync sends only the run's OIDC token, never `github_token`, which can write to the repository,
-  so the sync job needs `id-token: write`.
+  commit; on GitHub Enterprise Server, which stores nothing, in_place does not read it at all. Sync sends
+  only the run's OIDC token, never `github_token`, which can write to the repository, so the sync job
+  needs `id-token: write`.
+
+Each interface is read after the run's analyses are stored, so a slow or failing service never delays or
+loses an analysis: in sync in a step of its own before delivery, and in a review beside the journeys,
+architecture and merge-risk requests, so the review comment waits for it no longer than for them. It is
+bound to 5 minutes, evidence collection, checkout of the merge base and the service call included, and
+never fails the run. Every answer is kept in the interface store, a workflow artifact named
+`codeboarding-interface-<commit>-<tree>` beside the stored analysis of the same commit, with the request
+as sent (`request.json.xz`) and a key of what decides that request beyond the commit and tree: the
+service URL, the tags, the analysis it carries and the version of the evidence rules. Sync and a review's
+merge base share it, so the base of a review is the one sync stored, or the one the first review of that
+base stored. A rerun for the same commit and tree compares keys before it reads anything:
+
+- an equal key with a final answer (an interface, or `too_many_entries` or `over_budget`, which the same
+  request always gets again) reuses that answer, with no checkout, no evidence and no call;
+- an equal key without one sends the stored request again as it is;
+- any other key, such as a new tag, collects the evidence and asks with a new request.
+
+Any other answer (a timeout, a 5xx, a network failure, a refused caller) is stored as
+`codeboarding-interface-<commit>-<tree>-partial` for 3 days and never replaces a final one: when a run
+gets no final answer and a final one is stored for its commit, that one is saved and committed, in a
+review only when it is from the head's extractor. A review's two interfaces always come from one
+extractor: a stored side from another is asked for again. A final interface is kept 30 days, a review
+head's as long as its analysis. A run on a fork stores neither its head nor its base, and
+`fresh_analysis: true` reuses nothing.
 
 **Sync now sends this repository's manifests, configuration files (secrets blanked), import statements, address lines and file list to the service on every push** while
 `closed_features_source` is on, which is the default. Set it to `false` to keep them on the runner.
@@ -294,11 +322,11 @@ route, `over_budget` for an extraction over its time or memory, `too_many_entrie
 cap on entries (the only code that also carries the service's `family`), `too_large` for an interface too
 large to answer and `failed` when the service broke. `error` is `request_failed` for anything else: an
 error answer that names no code, a `too_many_entries` answer without its family, no answer within 3
-minutes, an answer that is no interface of the commit asked about, a request too large to send, or in
-sync a missing `id-token: write`. `detail` is one line for people, at most 500 characters, a cut one
-ending in `...`. Each is one line in the log, a notice unless the service answered 401, 402, 403 or 404
-or the request was not sent; none fails the run or the step. A sync whose interface step crashed before
-saving anything stores a `request_failed` error document too, so `codeboarding/baseline` never keeps an
+minutes, an answer that is no interface of the commit asked about, a request too large to send, the
+step's 5 minutes running out, or in sync a missing `id-token: write`. `detail` is one line for people, at
+most 500 characters, a cut one ending in `...`. Each is one line in the log, a notice unless the service
+answered 401, 402, 403 or 404 or the request was not sent; none fails the run or the step. A sync whose
+interface step was killed before saving anything commits none, so `codeboarding/baseline` never keeps an
 older commit's interface.
 With `closed_features_source: false`, or an empty `review_guide_url`, it is not asked for and nothing is
 saved: a sync removes it from the baseline.
@@ -508,11 +536,12 @@ The update runs after the baseline is saved, stops itself after 10 minutes and n
 | `model` | both | empty | Default model for both analysis and parsing. |
 | `agent_model` | both | empty | Analysis-only override for `model`. |
 | `parsing_model` | both | empty | Parsing-only override for `model`. |
-| `depth_cap` | both | `2` | Positive integer maximum analysis depth, including full-analysis fallbacks. Write it as a positive whole number (`4`, not `04` or an expression), the same on every CodeBoarding step in the repository; the action refuses to run otherwise. Changing it rebuilds incompatible state. |
+| `depth_cap` | both | `2` | Positive integer maximum analysis depth. Write it as a positive whole number (`4`, not `04` or an expression), the same on every CodeBoarding step in the repository; the action refuses to run otherwise. Changing it re-analyses each stored analysis to the new depth as it is next used. |
+| `fresh_analysis` | both | `false` | With `'true'`, the run reuses nothing stored, not even static analysis, and stores what it builds as usual. A review's head still grows from the base it built. |
 | `github_token` | both | `${{ github.token }}` | Token for comments and sync delivery. |
 | `codeboarding_analysis_location` | both | `codeboarding_branch` | Where the synced branch's analysis is stored: `codeboarding_branch` (on `codeboarding/baseline`, for the default branch; the code is never written) or `in_place` (committed as `.codeboarding/` on the synced branch). Sync saves it there and review reads it from there. |
-| `warmstart_retention_days` | review | `5` | Days to keep the reusable analysis. Only the next run reads it; a pull request idle for longer re-derives from the base. |
-| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Shared base URL for `/v1/review-guide`, `/v1/architecture`, `/v1/merge-risk` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, `closed/architecture.json`, `closed/merge_risk.json`, `closed/interface.json` and `closed/interface.base.json` and the guide's request (`closed/bundle.json.xz`) in the review artifact; sync saves `interface.json` beside `analysis.json` on `codeboarding/baseline`. Set to `''` to disable them all. Never fails the run. |
+| `warmstart_retention_days` | review | `5` | Days to keep a pull request head's analysis. Only the pull request's next runs read it; one idle for longer starts again from the base. |
+| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Shared base URL for `/v1/review-guide`, `/v1/architecture`, `/v1/merge-risk` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, `closed/architecture.json`, `closed/merge_risk.json`, `closed/interface.json` and `closed/interface.base.json` and the guide's request (`closed/bundle.json.xz`) in the review artifact; sync saves `interface.json` beside `analysis.json` on `codeboarding/baseline`. Interfaces are kept as `codeboarding-interface-<commit>-<tree>` and reused by a rerun. Set to `''` to disable them all. Never fails the run. |
 | `closed_features_source` | both | `true` | Whether architecture checks and the interface may read this repository's source. Only the architecture and interface requests carry it, capped in size, and the service keeps nothing. The model sees code around a finding, never the tree. With `false`, source-dependent checks and model review do not run, and the result says so; merge risk sends the changed files' paths and line counts without their patches, and not the pull request's description; the interface is not read, in review or sync. It does not change what the review guide's request carries. |
 | `problem_history` | sync | `false` | Opt-in. With `'true'`, each sync sends this repository's issues and merged pull requests to `review_guide_url` and commits the returned problem list as `problems.json` on the orphan branch `codeboarding/briefing`. Needs `contents: write`, `issues: read`, `pull-requests: read`, `actions: read` and `id-token: write` on the sync job. See [Problem history](#problem-history). Never fails the run. |
 
@@ -520,18 +549,16 @@ The update runs after the baseline is saved, stops itself after 10 minutes and n
 
 The `/codeboarding` command, comment heading, Mermaid direction (`LR`), hosted webview URL, commit message, and CodeBoarding 0.16.0 version are intentionally fixed rather than exposed as configuration.
 
-Review mode needs no sync job or committed `.codeboarding` directory. If no
-usable merge-base analysis exists, it runs full analysis there directly, then
-seeds an incremental analysis of the PR head and publishes both states. Later
-runs prefer compatible prior PR state for incremental updates, while the review
-still compares the merge base with the current head.
+Review mode needs no sync job or committed `.codeboarding` directory. If nothing
+stored is near the merge base, it analyses the merge base from scratch, then grows
+the PR head's analysis from it and stores both. Later runs continue the PR head's
+analysis, while the review still compares the merge base with the current head.
 
 Set `depth_cap` in the action's `with:` block (for example, `depth_cap: 4`), as a
 positive whole number, and set the same value on every CodeBoarding step: the review job, the
-sync job, and any other workflow that uses the action. Every stored analysis is named for
-the depth it was made at, so a review only starts from what sync saved when the two match;
-a review at depth 4 next to a sync at the default 2 would analyse every base from scratch
-while every run looked fine. So both modes read the workflows GitHub started the run from
+sync job, and any other workflow that uses the action. A stored analysis made at another
+depth is re-analysed to the run's depth before use, so a review at depth 4 next to a sync at
+the default 2 would pay for that on every base while every run looked fine. So both modes read the workflows GitHub started the run from
 (for a `pull_request` run, the pull request merged into its base, so a branch made before a
 depth change still passes; for `pull_request_target` and a `/codeboarding` comment, the base
 branch, so a pull request that changes one job's depth fails from the first run after merge)
@@ -539,9 +566,8 @@ and fail, naming each step and its depth, unless every
 `CodeBoarding/CodeBoarding-action` step has the depth the run was given. Jobs and steps
 marked `if: false` are skipped. A step without `depth_cap` counts as the default 2. An expression is
 refused, even when every step writes the same one, because it can resolve differently in each job.
-This configuration is authoritative: stored `metadata.depth_cap` is checked for
-compatibility, not inherited, and legacy `metadata.depth_level` is not used as a
-fallback. Missing or incompatible baseline depth triggers a rebuild.
+This configuration is authoritative: every Core call gets `--depth-cap`, and Core replays a
+stored analysis to it, deeper or shallower; a stored `metadata.depth_cap` is never inherited.
 
 `metadata.depth_cap` records the configured maximum; `metadata.depth_level`
 records the depth actually reached, which can be shallower. Comparing the cap

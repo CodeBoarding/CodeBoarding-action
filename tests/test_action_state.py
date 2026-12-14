@@ -1,22 +1,30 @@
-"""Tests for the stored-analysis reuse boundary owned by the action."""
+"""Tests for the analysis store: the names, the lookups by role and what each run stores."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts" / "action"
-STATE_NAMES = SCRIPTS / "resolve-cache-keys.sh"
-# The analysis steps of each mode, in the order action.yml runs them.
+NAMES = SCRIPTS / "resolve-cache-keys.sh"
+STAGE = SCRIPTS / "stage-analysis.sh"
+# The analysis steps of each mode, in the order action.yml runs them: each script, the
+# state directory it leaves for its stage step, the kind it is staged as, and the name
+# it is stored under. A head is staged only when its analysis finished.
 STEPS = {
-    "review": (SCRIPTS / "review-generate-baseline.sh", SCRIPTS / "review-analyze-head.sh"),
-    "sync": (SCRIPTS / "sync-generate-baseline.sh",),
+    "review": (
+        (SCRIPTS / "review-generate-baseline.sh", "codeboarding-review/base-state", "base", "BASE_NAME"),
+        (SCRIPTS / "review-analyze-head.sh", "codeboarding-review/head-state", "head", "HEAD_NAME"),
+    ),
+    "sync": ((SCRIPTS / "sync-generate-baseline.sh", "codeboarding-sync/analysis", "base", "BASE_NAME"),),
 }
 
 
@@ -29,595 +37,130 @@ def read_outputs(output: Path) -> dict[str, str]:
 
 
 def run_steps(env: dict[str, str], output: Path) -> tuple[int, str, dict[str, str]]:
-    """Runs one mode's analysis steps as action.yml does, each seeing the outputs before it.
+    """Runs one mode's analysis steps as action.yml does, each seeing the outputs before it,
+    and after each its stage step, as action.yml does even when the analysis failed.
 
-    Returns the first failing exit code (or 0), everything the steps logged, and their outputs.
+    Returns the first failing exit code (or 0), everything the steps logged, and their
+    outputs; a stage step's store_name is <kind>_store_name.
     """
     env = dict(env)
-    kind = env.pop("ANALYSIS_KIND", "review")
-    output.write_text("", encoding="utf-8")
+    mode = env.pop("ANALYSIS_KIND", "review")
+    values: dict[str, str] = {}
     log = ""
-    for script in STEPS[kind]:
-        base = read_outputs(output).get("base_analysis_path", "")
+    for script, state, kind, name in STEPS[mode]:
+        output.write_text("", encoding="utf-8")
         result = subprocess.run(
             [str(script)],
-            env={**env, "GITHUB_OUTPUT": str(output), "BASE_ANALYSIS_PATH": base},
+            env={**env, "GITHUB_OUTPUT": str(output), "BASE_ANALYSIS_PATH": values.get("base_analysis_path", "")},
             capture_output=True,
             text=True,
             check=False,
         )
         log += result.stdout + result.stderr
-        if result.returncode != 0:
-            return result.returncode, log, read_outputs(output)
-    return 0, log, read_outputs(output)
+        step = read_outputs(output)
+        values.update(step)
+        ok = result.returncode == 0
+        if "STAGE_DIR" in env and (ok or kind == "base"):
+            staged = output.with_name(output.name + "-stage")
+            staged.write_text("", encoding="utf-8")
+            stage = {
+                "STATE_DIR": f"{env['RUNNER_TEMP']}/{state}",
+                "KIND": kind,
+                "NAME": env.get(name, ""),
+                "OK": "true" if ok else "false",
+                "CURRENT": step.get("current", ""),
+                "GITHUB_OUTPUT": str(staged),
+            }
+            subprocess.run([str(STAGE)], env={**env, **stage}, check=True)
+            values.update({f"{kind}_{key}": value for key, value in read_outputs(staged).items()})
+        if not ok:
+            return result.returncode, log, values
+    return 0, log, values
 
 
 ENGINE_STUB = '''#!/usr/bin/env python3
-"""CodeBoarding CLI stand-in: records each call and writes a minimal analysis."""
+"""CodeBoarding CLI stand-in: records what each call was given, and continues from it."""
 import json, os, sys
 
 argv = sys.argv[1:]
 output = argv[argv.index("--output-dir") + 1]
 os.makedirs(output, exist_ok=True)
+analysis = os.path.join(output, "analysis.json")
+static = os.path.join(output, "static_analysis.pkl")
+seed = json.load(open(analysis)) if os.path.isfile(analysis) else None
+role = os.environ.get("CODEBOARDING_RUN_ID", "").rsplit("-", 1)[-1]
 with open(os.environ["CB_ENGINE_LOG"], "a") as log:
     log.write(json.dumps({
         "mode": argv[0],
+        "force": "--force" in argv,
         "checkout": argv[argv.index("--local") + 1],
         "depth": argv[argv.index("--depth-cap") + 1] if "--depth-cap" in argv else None,
         "run_id": os.environ.get("CODEBOARDING_RUN_ID", ""),
+        "seed": seed and seed.get("id"),
+        "static": open(static).read() if os.path.isfile(static) else None,
+        "config": sorted(f for f in (".codeboardingignore", "health/health_config.json", "health/.healthignore")
+                         if os.path.isfile(os.path.join(output, f))),
     }) + "\\n")
-analysis = os.path.join(output, "analysis.json")
-metadata = json.load(open(analysis))["metadata"] if os.path.isfile(analysis) else {}
-if argv[0] == "incremental" and os.environ.get("CB_REQUIRE_FULL") == "true":
-    print(json.dumps({"requiresFullAnalysis": True}))
+if role in os.environ.get("CB_REFUSE", "").split(","):
+    sys.exit(2)  # refused before doing anything, as argparse refuses an unknown flag
+with open(static, "w") as handle:
+    handle.write(f"static of the {role}")
+if role in os.environ.get("CB_FAIL", "").split(","):
+    sys.exit(1)
+reuse = "full" if seed is None else os.environ.get("CB_REUSE", "incremental")
+if reuse != "unchanged":
+    with open(analysis, "w") as handle:
+        json.dump({"id": f"{role} analysis", "metadata": {"depth_cap": int(argv[argv.index("--depth-cap") + 1])}}, handle)
+mode = "full" if reuse in ("full", "regrouped") else "incremental"
+print(json.dumps({"requiresFullAnalysis": False, "analysis_path": analysis, "mode": mode, "reuse": reuse}))
+'''
+
+GH_STUB = '''#!/usr/bin/env python3
+"""gh stand-in: an artifact store, the compare API and a progress comment, from a JSON config."""
+import json, os, subprocess, sys
+from urllib.parse import parse_qs, urlparse
+
+argv = sys.argv[1:]
+config = json.load(open(os.environ["CB_GH_CONFIG"]))
+with open(os.environ["CB_GH_LOG"], "a") as log:
+    log.write(f"token={os.environ.get('GH_TOKEN', '')} " + " ".join(argv) + "\\n")
+path = next(a for a in argv if a.startswith("repos/"))
+url = urlparse(path)
+query = parse_qs(url.query)
+if any(part in path for part in config.get("fail", [])):
+    sys.exit("gh: Server Error (HTTP 502)")
+if any(part in path for part in config.get("deny", [])):
+    sys.exit("gh: Resource not accessible by integration (HTTP 403)")
+if url.path.endswith("/zip"):
+    sys.stdout.buffer.write(open(config["zips"][url.path.split("/")[-2]], "rb").read())
     sys.exit(0)
-if argv[0] == "full":
-    metadata = {"depth_cap": int(argv[argv.index("--depth-cap") + 1])}
-with open(analysis, "w") as handle:
-    json.dump({"metadata": metadata, "components": [], "components_relations": []}, handle)
-print(json.dumps({"requiresFullAnalysis": False, "analysis_path": analysis}))
+if url.path.endswith("/actions/artifacts"):
+    artifacts = [a for a in config["artifacts"] if "name" not in query or a["name"] == query["name"][0]]
+    page = int(query.get("page", ["1"])[0])
+    body = {"artifacts": artifacts[(page - 1) * 100 : page * 100]}
+elif "/compare/" in url.path:
+    body = {"behind_by": config.get("behind", {}).get(url.path.split("/compare/")[1].split("...")[0], 0)}
+elif url.path.endswith("/comments"):
+    body = [{"id": 77, "body": "### CodeBoarding review <!-- Sticky Pull Request Commentcodeboarding-review -->"}]
+else:
+    body = {}
+if "--jq" in argv:
+    expr = argv[argv.index("--jq") + 1]
+    sys.stdout.write(subprocess.run(["jq", "-r", expr], input=json.dumps(body), capture_output=True, text=True).stdout)
+else:
+    print(json.dumps(body))
 '''
 
 
-def _digest(path: Path) -> str:
-    """Mirrors analysis_digest in analyze.sh: sha256 of the file, first 16 hex chars."""
-    import hashlib
+def digest(data: bytes) -> str:
+    """analysis_digest in analysis-state.sh: sha256 of the file, first 16 hex characters."""
+    return hashlib.sha256(data).hexdigest()[:16]
 
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
 
-
-def _state(directory: Path, depth: int = 2, cap: int | None = 2, **origin: object) -> Path:
-    directory.mkdir(parents=True, exist_ok=True)
-    metadata: dict[str, int] = {"depth_level": depth}
-    if cap is not None:
-        metadata["depth_cap"] = cap
-    (directory / "analysis.json").write_text(
-        json.dumps({"metadata": metadata, "components": [], "components_relations": []}),
-        encoding="utf-8",
-    )
-    (directory / "static_analysis.pkl").write_text("pickle", encoding="utf-8")
-    (directory / "static_analysis.lock").write_text("", encoding="utf-8")
-    (directory / "logs").mkdir(exist_ok=True)
-    (directory / "logs" / "run.log").write_text("noise\n", encoding="utf-8")
-    (directory / "static_analysis.lock").write_text("", encoding="utf-8")
-    (directory / "logs").mkdir(exist_ok=True)
-    (directory / "logs" / "run.log").write_text("noise\n", encoding="utf-8")
-    if origin:
-        (directory / "origin.json").write_text(json.dumps(origin), encoding="utf-8")
-    return directory
-
-
-class CacheKeyTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp_dir.name)
-        self.checkout = self.root / "checkout"
-        (self.checkout / ".codeboarding").mkdir(parents=True)
-        self.output = self.root / "github-output"
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
-    def _run(self, **extra: str) -> dict[str, str]:
-        self.output.write_text("", encoding="utf-8")
-        result = subprocess.run(
-            [str(STATE_NAMES)],
-            env={
-                "PATH": os.environ["PATH"],
-                "GITHUB_OUTPUT": str(self.output),
-                "CHECKOUT_DIR": str(self.checkout),
-                "ENGINE_VERSION": "0.13.8",
-                "MERGE_BASE_SHA": "mergebasesha",
-                "PR_NUMBER": "42",
-                "IS_FORK": "false",
-                "LLM_PROVIDER": "openrouter",
-                "MODEL": "",
-                "AGENT_MODEL_INPUT": "",
-                "PARSING_MODEL_INPUT": "",
-                **extra,
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-        values: dict[str, str] = {}
-        for line in self.output.read_text(encoding="utf-8").splitlines():
-            key, _, value = line.partition("=")
-            values[key] = value
-        return values
-
-    def test_names_pin_the_pull_request_and_the_merge_base(self) -> None:
-        values = self._run()
-
-        self.assertEqual(values["warmstart_name"], f"codeboarding-warmstart-{values['cfg_hash']}-pr42")
-        self.assertEqual(values["base_name"], f"codeboarding-base-{values['cfg_hash']}-mergebasesha")
-
-    def test_a_fork_never_gets_a_reusable_analysis(self) -> None:
-        # Untrusted code must not shape a pickle a later run loads, and there is
-        # no platform boundary here to lean on, so forks simply have no lineage.
-        fork = self._run(IS_FORK="true")
-
-        self.assertNotIn("warmstart_name", fork)
-        self.assertIn("base_name", fork)
-
-    def test_analysis_scope_and_engine_version_change_the_identity(self) -> None:
-        baseline = self._run()
-        self.assertEqual(baseline["cfg_hash"], self._run()["cfg_hash"])
-
-        self.assertNotEqual(baseline["cfg_hash"], self._run(ENGINE_VERSION="0.14.0")["cfg_hash"])
-
-        (self.checkout / ".codeboarding" / ".codeboardingignore").write_text("docs/\n", encoding="utf-8")
-        self.assertNotEqual(baseline["cfg_hash"], self._run()["cfg_hash"])
-
-    def test_model_selection_changes_the_identity(self) -> None:
-        baseline = self._run()
-
-        self.assertNotEqual(baseline["cfg_hash"], self._run(DEPTH_CAP="4")["cfg_hash"])
-        self.assertNotEqual(baseline["cfg_hash"], self._run(MODEL="gpt-5")["cfg_hash"])
-        self.assertNotEqual(baseline["cfg_hash"], self._run(AGENT_MODEL_INPUT="gpt-5")["cfg_hash"])
-        self.assertNotEqual(baseline["cfg_hash"], self._run(PARSING_MODEL_INPUT="gpt-5")["cfg_hash"])
-        self.assertNotEqual(baseline["cfg_hash"], self._run(LLM_PROVIDER="anthropic")["cfg_hash"])
-
-    def test_an_unresolvable_engine_version_fails_instead_of_disabling_reuse(self) -> None:
-        stub_bin = self.root / "bin"
-        stub_bin.mkdir()
-        python_stub = stub_bin / "python3"
-        python_stub.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-        python_stub.chmod(0o755)
-
-        result = subprocess.run(
-            [str(STATE_NAMES)],
-            env={
-                "PATH": f"{stub_bin}:{os.environ['PATH']}",
-                "GITHUB_OUTPUT": str(self.output),
-                "CHECKOUT_DIR": str(self.checkout),
-                "ENGINE_VERSION": "",
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Could not read the installed CodeBoarding version", result.stdout)
-
-
-class ReviewChainTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp_dir.name)
-        self.bin_dir = self.root / "bin"
-        self.bin_dir.mkdir()
-        stub = self.bin_dir / "codeboarding"
-        stub.write_text(ENGINE_STUB, encoding="utf-8")
-        stub.chmod(0o755)
-        self.engine_log = self.root / "engine.log"
-        self.engine_log.write_text("", encoding="utf-8")
-        self.output = self.root / "github-output"
-        self.runner_temp = self.root / "runner"
-        self.runner_temp.mkdir()
-        self.checkout = self.root / "checkout"
-        self.checkout.mkdir()
-        self.base_dir = self.root / "state" / "base"
-        self.warmstart_dir = self.root / "state" / "warmstart"
-        self.stage_dir = self.root / "state" / "out"
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
-    def _analyze(self, **extra: str) -> dict[str, str]:
-        code, self.log, values = run_steps(
-            {
-                "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
-                "RUNNER_TEMP": str(self.runner_temp),
-                "CB_ENGINE_LOG": str(self.engine_log),
-                "ACTION_PATH": str(ROOT),
-                "GITHUB_RUN_ID": "1",
-                "CHECKOUT_DIR": str(self.checkout),
-                "REVIEW_BASE_SHA": "merge-base-sha",
-                "REVIEW_HEAD_SHA": "head-sha",
-                "REVIEW_BASE_REPO": "owner/repo",
-                "GITHUB_SERVER_URL": "https://github.com",
-                "PR_NUMBER": "42",
-                "ENGINE_VERSION": "0.13.8",
-                "CFG_HASH": "cfg",
-                "BASE_DIR": str(self.base_dir),
-                "WARMSTART_DIR": str(self.warmstart_dir),
-                "STAGE_DIR": str(self.stage_dir),
-                **extra,
-            },
-            self.output,
-        )
-        self.assertEqual(code, 0, self.log)
-        return values
-
-    def _engine_calls(self) -> list[dict[str, str]]:
-        return [json.loads(line) for line in self.engine_log.read_text(encoding="utf-8").splitlines()]
-
-    def _base_modes(self) -> list[str]:
-        """How the base was obtained, read the way telemetry reads it: no base run means reused."""
-        return [c["mode"] for c in self._engine_calls() if c["run_id"].endswith("-base")]
-
-    def _bind(self, **origin: object) -> None:
-        """Chain fixture bound to the base it was derived from."""
-        _state(self.warmstart_dir, base_digest=_digest(self.base_dir / "analysis.json"), **origin)
-
-    def test_a_stored_analysis_means_only_the_head_is_analyzed(self) -> None:
-        _state(self.base_dir)
-        self._bind(chain_depth=3, seed_source="pr-chain")
-
-        values = self._analyze()
-
-        self.assertEqual(values["seed_source"], "pr-chain")
-        self.assertEqual(values["chain_depth"], "4")
-        self.assertEqual(values["publish_base"], "false")
-        calls = self._engine_calls()
-        self.assertEqual(len(calls), 1, f"only the head should be analyzed, got {calls}")
-        self.assertEqual(calls[0]["checkout"], str(self.checkout))
-
-    def test_a_published_base_without_a_stored_head_seeds_from_the_base(self) -> None:
-        _state(self.base_dir)
-
-        values = self._analyze()
-
-        self.assertEqual(values["seed_source"], "base")
-        self.assertEqual(values["chain_depth"], "1")
-        self.assertEqual(len(self._engine_calls()), 1)
-
-    def test_depth_change_discards_the_stored_analysis(self) -> None:
-        _state(self.base_dir, depth=2)
-        _state(self.warmstart_dir, depth=1, cap=1, chain_depth=3)
-
-        values = self._analyze()
-
-        self.assertEqual(values["seed_source"], "base")
-
-    def _commit_base(self, cap: int | None = None, legacy: bool = False) -> str:
-        if cap is not None or legacy:
-            _state(self.checkout / ".codeboarding", depth=1, cap=cap)
-        (self.checkout / "code.py").write_text("pass\n")
-        for args in (
-            ("init",),
-            ("add", "."),
-            (
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "-m",
-                "test: base",
-            ),
-        ):
-            subprocess.run(["git", "-C", str(self.checkout), *args], check=True, capture_output=True)
-        return subprocess.check_output(["git", "-C", str(self.checkout), "rev-parse", "HEAD"], text=True).strip()
-
-    def test_missing_baseline_runs_full_then_incremental_at_configured_depth(self) -> None:
-        sha = self._commit_base()
-        values = self._analyze(REVIEW_BASE_SHA=sha, DEPTH_CAP="4")
-        calls = self._engine_calls()
-        self.assertEqual([c["mode"] for c in calls], ["full", "incremental"])
-        self.assertEqual(calls[0]["depth"], "4")
-        self.assertEqual(calls[1]["checkout"], str(self.checkout))
-        self.assertEqual(values["publish_base"], "true")
-        for kind in ("base", "warmstart"):
-            analysis = json.loads((self.stage_dir / kind / "analysis.json").read_text())
-            self.assertEqual(analysis["metadata"]["depth_cap"], 4)
-
-    def test_compatible_committed_baseline_runs_incrementally(self) -> None:
-        sha = self._commit_base(cap=4)
-        self._analyze(REVIEW_BASE_SHA=sha, DEPTH_CAP="4")
-        self.assertEqual([c["mode"] for c in self._engine_calls()], ["incremental", "incremental"])
-
-    def test_engine_runs_are_tagged_with_the_run_and_the_analysis_they_belong_to(self) -> None:
-        sha = self._commit_base(cap=4)
-        self._analyze(REVIEW_BASE_SHA=sha, DEPTH_CAP="4", GITHUB_RUN_ID="991", GITHUB_RUN_ATTEMPT="2")
-        self.assertEqual([c["run_id"] for c in self._engine_calls()], ["gh-991-2-base", "gh-991-2-head"])
-
-    def test_a_reused_base_leaves_only_head_engine_runs(self) -> None:
-        _state(self.base_dir)
-        self._analyze(GITHUB_RUN_ID="991", GITHUB_RUN_ATTEMPT="1")
-        self.assertEqual([c["run_id"] for c in self._engine_calls()], ["gh-991-1-head"])
-
-    def test_legacy_committed_depth_is_not_inherited(self) -> None:
-        sha = self._commit_base(legacy=True)
-        self._analyze(REVIEW_BASE_SHA=sha, DEPTH_CAP="4")
-        self.assertEqual([c["mode"] for c in self._engine_calls()], ["full", "incremental"])
-        self.assertEqual(self._engine_calls()[0]["depth"], "4")
-
-    def test_changed_configuration_rebuilds_the_base(self) -> None:
-        sha = self._commit_base(cap=2)
-        _state(self.base_dir, cap=2)
-        self._analyze(REVIEW_BASE_SHA=sha, DEPTH_CAP="4")
-        self.assertEqual([c["mode"] for c in self._engine_calls()], ["full", "incremental"])
-        self.assertEqual(self._engine_calls()[0]["depth"], "4")
-
-    def test_head_full_fallback_uses_configured_cap(self) -> None:
-        _state(self.base_dir, depth=1, cap=4)
-        self._analyze(DEPTH_CAP="4", CB_REQUIRE_FULL="true")
-        self.assertEqual([c["mode"] for c in self._engine_calls()], ["incremental", "full"])
-        self.assertEqual(self._engine_calls()[1]["depth"], "4")
-
-    def test_base_and_head_fallbacks_keep_configured_depth(self) -> None:
-        sha = self._commit_base(cap=4)
-        self._analyze(REVIEW_BASE_SHA=sha, DEPTH_CAP="4", CB_REQUIRE_FULL="true")
-        calls = self._engine_calls()
-        self.assertEqual([c["mode"] for c in calls], ["incremental", "full", "incremental", "full"])
-        self.assertEqual([c["depth"] for c in calls if c["mode"] == "full"], ["4", "4"])
-
-    # How the base was obtained is reported, not just used: the review comment and
-    # the webview explain a slow run by it.
-
-    def _git(self, *args: str) -> str:
-        return subprocess.run(
-            [
-                "git",
-                "-C",
-                str(self.checkout),
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.com",
-                "-c",
-                "commit.gpgsign=false",
-                *args,
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-
-    def _commit(self, message: str, files: dict[str, str], *, bot: bool = False) -> str:
-        for name, content in files.items():
-            (self.checkout / name).parent.mkdir(parents=True, exist_ok=True)
-            (self.checkout / name).write_text(content, encoding="utf-8")
-        self._git("add", "-A")
-        committer = ("-c", "user.email=codeboarding-review[bot]@users.noreply.github.com") if bot else ()
-        self._git(*committer, "commit", "-q", "-m", message)
-        return self._git("rev-parse", "HEAD")
-
-    def test_a_saved_base_is_reused(self) -> None:
-        _state(self.base_dir)
-
-        self._analyze()
-
-        self.assertEqual(self._base_modes(), [])
-        self.assertIn("Using the published analysis of merge-b.", self.log)
-
-    def test_a_base_with_nothing_to_seed_it_is_a_full_analysis(self) -> None:
-        sha = self._commit_base()
-
-        self._analyze(REVIEW_BASE_SHA=sha)
-
-        self.assertEqual(self._base_modes(), ["full"])
-
-    def _assert_incompatible(self, _values: dict[str, str]) -> None:
-        self.assertEqual(self._base_modes()[-1:], ["full"])
-
-    def test_a_committed_baseline_with_another_depth_is_incompatible(self) -> None:
-        sha = self._commit_base(legacy=True)
-
-        self._assert_incompatible(self._analyze(REVIEW_BASE_SHA=sha))
-
-    def test_a_saved_base_with_another_depth_is_incompatible(self) -> None:
-        sha = self._commit_base()
-        _state(self.base_dir, cap=1)
-
-        self._assert_incompatible(self._analyze(REVIEW_BASE_SHA=sha))
-
-    def test_an_engine_that_demands_a_full_run_makes_the_baseline_incompatible(self) -> None:
-        sha = self._commit_base(cap=2)
-
-        self._assert_incompatible(self._analyze(REVIEW_BASE_SHA=sha, CB_REQUIRE_FULL="true"))
-
-    def _progress_stub(self) -> Path:
-        calls = self.root / "gh-calls"
-        gh = self.bin_dir / "gh"
-        gh.write_text(
-            "#!/usr/bin/env bash\n"
-            f'printf "%s\\n----\\n" "$*" >> "{calls}"\n'
-            'case "$*" in *"/comments?per_page"*) echo 77 ;; esac\n',
-            encoding="utf-8",
-        )
-        gh.chmod(0o755)
-        return calls
-
-    def test_building_the_base_from_scratch_rewrites_the_progress_comment(self) -> None:
-        calls = self._progress_stub()
-        sha = self._commit_base()
-
-        self._analyze(
-            REVIEW_BASE_SHA=sha,
-            PROGRESS_HEADER="codeboarding-review",
-            REPOSITORY="owner/repo",
-            BASE_REF="develop",
-            GIT_TOKEN="token",
-        )
-
-        patches = [call for call in calls.read_text().split("\n----\n") if "PATCH" in call]
-        self.assertEqual(len(patches), 2, calls.read_text())
-        self.assertIn("repos/owner/repo/issues/comments/77", patches[0])
-        self.assertIn(f"Building the diagram of `develop` @{sha[:7]} from scratch", patches[0])
-        self.assertIn("`develop` has no saved diagram this review can start from", patches[0])
-        self.assertIn("2. ⏳ Analysing this PR's changes", patches[-1])
-        # The sticky-comment action finds its comment by this line on the final write.
-        self.assertIn("<!-- Sticky Pull Request Commentcodeboarding-review -->", patches[-1])
-
-    def test_a_saved_base_leaves_the_progress_comment_alone(self) -> None:
-        calls = self._progress_stub()
-        _state(self.base_dir)
-
-        self._analyze(PROGRESS_HEADER="codeboarding-review", REPOSITORY="owner/repo", GIT_TOKEN="token")
-
-        self.assertFalse(calls.exists())
-
-    def test_invalid_depth_fails_before_analysis(self) -> None:
-        result = subprocess.run(
-            [str(STEPS["review"][0])],
-            env={"PATH": os.environ["PATH"], "DEPTH_CAP": "-1"},
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("depth_cap must be a positive integer", result.stdout)
-        self.assertEqual(self._engine_calls(), [])
-
-    def test_sync_without_baseline_uses_configured_depth_directly(self) -> None:
-        # Sync always runs on a checkout of the synced branch.
-        self._git("init", "-q")
-        self._commit("code", {"app.py": "pass\n"})
-        self._analyze(ANALYSIS_KIND="sync", DEPTH_CAP="4")
-        self.assertEqual([c["mode"] for c in self._engine_calls()], ["full"])
-        self.assertEqual(self._engine_calls()[0]["depth"], "4")
-
-    def test_a_run_that_stopped_short_of_its_cap_keeps_the_chain(self) -> None:
-        # Core resolves incremental depth from depth_cap, so a realized
-        # depth_level below the cap is not a scope change.
-        _state(self.base_dir, depth=2, cap=2)
-        _state(self.warmstart_dir, depth=1, cap=2, chain_depth=3, base_digest=_digest(self.base_dir / "analysis.json"))
-
-        values = self._analyze()
-
-        self.assertEqual(values["seed_source"], "pr-chain")
-
-    def test_a_stored_analysis_from_a_different_base_is_discarded(self) -> None:
-        # Two runs of the engine over the same commit need not name components
-        # identically, so diffing a head grown from one against the other would
-        # report changes nobody made.
-        _state(self.base_dir)
-        _state(self.warmstart_dir, chain_depth=3, base_digest="0000000000000000")
-
-        values = self._analyze()
-
-        self.assertEqual(values["seed_source"], "base")
-
-    def test_a_stored_analysis_with_no_recorded_base_is_discarded(self) -> None:
-        _state(self.base_dir)
-        _state(self.warmstart_dir, chain_depth=3)
-
-        values = self._analyze()
-
-        self.assertEqual(values["seed_source"], "base")
-
-    def test_each_bundle_says_what_it_is(self) -> None:
-        # A base bundle is otherwise an analysis.json and nothing else, which
-        # unpacks exactly like a head artifact and would be rendered as one.
-        _state(self.base_dir)
-        self._analyze()
-
-        warmstart = json.loads((self.stage_dir / "warmstart" / "metadata.json").read_text())
-        self.assertEqual(warmstart["kind"], "warmstart")
-        self.assertEqual(warmstart["merge_base_sha"], "merge-base-sha")
-        # A warm-start bundle belongs to one pull request; a base does not.
-        self.assertEqual(warmstart["pr_number"], "42")
-
-    def test_a_base_is_not_labelled_with_the_run_that_computed_it(self) -> None:
-        # One base serves every pull request forking from that commit, so the
-        # run that happened to build it is not part of what the bundle is.
-        _state(self.base_dir)
-        self._analyze(RENEW_BASE="true")
-
-        base = json.loads((self.stage_dir / "base" / "metadata.json").read_text())
-        self.assertEqual(base["kind"], "base")
-        self.assertEqual(base["merge_base_sha"], "merge-base-sha")
-        self.assertNotIn("pr_number", base)
-        self.assertNotIn("head_sha", base)
-
-    def test_a_bundle_never_inherits_the_label_of_its_seed(self) -> None:
-        # A fetched base bundle carries kind=base, and the head is seeded by
-        # copying that directory. A marker that travelled with the files would
-        # publish this pull request's analysis labelled as a base graph.
-        _state(self.base_dir)
-        (self.base_dir / "metadata.json").write_text(json.dumps({"kind": "base"}), encoding="utf-8")
-
-        self._analyze()
-
-        self.assertEqual(json.loads((self.stage_dir / "warmstart" / "metadata.json").read_text())["kind"], "warmstart")
-
-    def test_scratch_files_are_not_published(self) -> None:
-        # Run logs and lock files are the engine's working area. No reader
-        # inflates them and every fetch pays for them.
-        _state(self.base_dir)
-        self._analyze()
-
-        staged = self.stage_dir / "warmstart"
-        self.assertTrue((staged / "analysis.json").is_file())
-        self.assertFalse((staged / "logs").exists())
-        self.assertEqual(list(staged.glob("*.lock")), [])
-
-    def test_analysis_is_staged_for_publication(self) -> None:
-        _state(self.base_dir)
-        self._bind()
-
-        self._analyze()
-
-        staged = self.stage_dir / "warmstart"
-        self.assertTrue((staged / "analysis.json").is_file())
-        origin = json.loads((staged / "origin.json").read_text(encoding="utf-8"))
-        self.assertEqual(origin["merge_base_sha"], "merge-base-sha")
-        self.assertEqual(origin["head_sha"], "head-sha")
-        self.assertEqual(origin["engine_version"], "0.13.8")
-        self.assertEqual(origin["base_digest"], _digest(self.base_dir / "analysis.json"))
-        self.assertFalse((self.stage_dir / "base").exists(), "a published base needs no republishing")
-
-
-GH_STUB = """#!/usr/bin/env python3
-\"\"\"gh stand-in: serves an artifact listing and one zip from a JSON config.\"\"\"
-import json, os, sys
-from urllib.parse import parse_qs, urlparse
-
-config = json.load(open(os.environ["CB_GH_CONFIG"]))
-with open(os.environ["CB_GH_LOG"], "a") as log:
-    log.write(" ".join(sys.argv[1:]) + "\\n")
-path = next(a for a in sys.argv[1:] if a.startswith("repos/"))
-url = urlparse(path)
-query = parse_qs(url.query)
-if url.path.endswith("/zip"):
-    sys.stdout.buffer.write(open(config["zip"], "rb").read())
-elif url.path.endswith("/actions/artifacts"):
-    artifacts = config["artifacts"]
-    if "name" in query:
-        artifacts = [a for a in artifacts if a["name"] == query["name"][0]]
-    page = int(query.get("page", ["1"])[0])
-    if "name" not in query and "pages" in config:
-        pages = config["pages"]
-        print(json.dumps({"artifacts": pages[page - 1] if page <= len(pages) else []}))
-    else:
-        print(json.dumps({"artifacts": artifacts if page == 1 else []}))
-"""
-
-
-class AncestorSeedTests(unittest.TestCase):
-    """With no saved base for the merge base and nothing committed there, a review
-    catches up from the nearest saved ancestor on the base branch's first-parent
-    history instead of analyzing the merge base from scratch."""
+class StoreTestCase(unittest.TestCase):
+    """A repository with a remote, a checkout of it, and an artifact store served by the gh stub."""
 
     def setUp(self) -> None:
-        import zipfile
-
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         self.bin_dir = self.root / "bin"
@@ -629,624 +172,590 @@ class AncestorSeedTests(unittest.TestCase):
         self.engine_log.write_text("", encoding="utf-8")
         self.gh_log = self.root / "gh.log"
         self.gh_log.write_text("", encoding="utf-8")
-        self.gh_config = self.root / "gh.json"
+        self.gh = {"artifacts": [], "zips": {}, "behind": {}}
         self.output = self.root / "github-output"
         self.runner_temp = self.root / "runner"
         self.runner_temp.mkdir()
-        self.stage_dir = self.root / "state" / "out"
-        self.origin = self.root / "origin"
-        self.origin.mkdir()
-        self.bundle = self.root / "bundle.zip"
-        with zipfile.ZipFile(self.bundle, "w") as archive:
-            archive.writestr("analysis.json", json.dumps({"metadata": {"depth_cap": 2}, "components": []}))
-            archive.writestr("static_analysis.pkl", "pickle")
-            archive.writestr("metadata.json", json.dumps({"kind": "base", "merge_base_sha": "ancestor"}))
+        self.stage_dir = self.root / "out"
+        self.base_dir = self.root / "fetched-base"
+        self.remote = self.root / "owner" / "repo.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.remote)], check=True)
+        self.work = self.root / "work"
+        self._git(self.root, "clone", "-q", str(self.remote), str(self.work))
+        self.checkout = self.root / "checkout"
 
     def tearDown(self) -> None:
         self.temp_dir.cleanup()
 
-    def _history(self, commits: int) -> list[str]:
-        """A base branch of `commits` code commits, oldest first, in origin/ (the checkout)."""
-        git = ["git", "-C", str(self.origin), "-c", "user.name=T", "-c", "user.email=t@example.com"]
-        subprocess.run([*git, "init", "-q"], check=True)
-        shas = []
-        for index in range(commits):
-            (self.origin / f"file{index}.py").write_text("pass\n", encoding="utf-8")
-            subprocess.run([*git, "add", "-A"], check=True)
-            subprocess.run([*git, "-c", "commit.gpgsign=false", "commit", "-q", "-m", f"c{index}"], check=True)
-            shas.append(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip())
-        return shas
+    def _git(self, where: Path, *args: str) -> str:
+        identity = ["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+        return subprocess.run(
+            ["git", "-C", str(where), *identity, *args], capture_output=True, text=True, check=True
+        ).stdout.strip()
 
-    @staticmethod
-    def _artifact(name: str, *, fork: bool = False) -> dict:
+    def commit(self, files: dict[str, str | None]) -> str:
+        """Commits `files` on main, None deleting one, pushes it and returns its sha."""
+        for name, content in files.items():
+            path = self.work / name
+            if content is None:
+                path.unlink()
+                continue
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        self._git(self.work, "add", "-A")
+        self._git(self.work, "commit", "-q", "--allow-empty", "-m", "change")
+        self._git(self.work, "push", "-q", "origin", "HEAD:main")
+        return self._git(self.work, "rev-parse", "HEAD")
+
+    def check_out(self, sha: str) -> None:
+        if not self.checkout.exists():
+            self._git(self.root, "clone", "-q", str(self.remote), str(self.checkout))
+        self._git(self.checkout, "fetch", "-q", "origin")
+        self._git(self.checkout, "checkout", "-q", "--detach", sha)
+
+    def store(self, name: str, files: dict[str, str], *, fork: bool = False) -> None:
+        """Adds an artifact holding `files` to the store, newest last."""
+        artifact_id = str(len(self.gh["artifacts"]) + 1)
+        archive = self.root / f"artifact-{artifact_id}.zip"
+        with zipfile.ZipFile(archive, "w") as zipped:
+            for member, content in files.items():
+                zipped.writestr(member, content)
+        self.gh["zips"][artifact_id] = str(archive)
+        self.gh["artifacts"].append(
+            {
+                "id": int(artifact_id),
+                "name": name,
+                "expired": False,
+                "created_at": f"2026-12-10T00:00:{int(artifact_id):02d}Z",
+                "expires_at": "2027-01-10T00:00:00Z",
+                "workflow_run": {"id": 9, "repository_id": 1, "head_repository_id": 2 if fork else 1},
+            }
+        )
+
+    def env(self, **extra: str) -> dict[str, str]:
+        config = self.root / "gh.json"
+        config.write_text(json.dumps(self.gh), encoding="utf-8")
         return {
-            "id": abs(hash(name)) % 100000,
-            "name": name,
-            "expired": False,
-            "created_at": "2026-10-01T00:00:00Z",
-            "expires_at": "2027-01-01T00:00:00Z",
-            "workflow_run": {"id": 1, "repository_id": 1, "head_repository_id": 2 if fork else 1},
+            "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
+            "RUNNER_TEMP": str(self.runner_temp),
+            "CB_ENGINE_LOG": str(self.engine_log),
+            "CB_GH_CONFIG": str(config),
+            "CB_GH_LOG": str(self.gh_log),
+            "ACTION_PATH": str(ROOT),
+            "GITHUB_RUN_ID": "1",
+            "CHECKOUT_DIR": str(self.checkout),
+            "REPOSITORY": "owner/repo",
+            "REVIEW_BASE_REPO": "owner/repo",
+            "GITHUB_SERVER_URL": f"file://{self.root}",
+            "GIT_TOKEN": "token",
+            "STAGE_DIR": str(self.stage_dir),
+            "BASE_DIR": str(self.base_dir),
+            "CLAIM_SETTLE_SECONDS": "0",
+            "API_RETRY_SECONDS": "0",
+            **extra,
         }
 
-    def _serve(self, artifacts: list[dict], pages: list | None = None) -> None:
-        config = {"artifacts": artifacts, "zip": str(self.bundle)}
-        if pages is not None:
-            config["pages"] = pages
-        self.gh_config.write_text(json.dumps(config), encoding="utf-8")
-
-    def _analyze(self, checkout: Path, **extra: str) -> dict[str, str]:
-        code, self.log, values = run_steps(
-            {
-                "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
-                "RUNNER_TEMP": str(self.runner_temp),
-                "CB_ENGINE_LOG": str(self.engine_log),
-                "CB_GH_CONFIG": str(self.gh_config),
-                "CB_GH_LOG": str(self.gh_log),
-                "ACTION_PATH": str(ROOT),
-                "GITHUB_RUN_ID": "1",
-                "CHECKOUT_DIR": str(checkout),
-                "REVIEW_HEAD_SHA": "head-sha",
-                "REVIEW_BASE_REPO": "origin",
-                "REPOSITORY": "owner/repo",
-                "GITHUB_SERVER_URL": f"file://{self.root}",
-                "PR_NUMBER": "42",
-                "ENGINE_VERSION": "0.14.5",
-                "CFG_HASH": "cfg",
-                "ANCESTOR_LOOKUP": "true",
-                "BASE_DIR": str(self.root / "state" / "base"),
-                "WARMSTART_DIR": str(self.root / "state" / "warmstart"),
-                "STAGE_DIR": str(self.stage_dir),
-                "DEPTH_CAP": "2",
-                **extra,
-            },
-            self.output,
-        )
-        self.assertEqual(code, 0, self.log)
-        return values
-
-    def _modes(self) -> list[str]:
-        return [json.loads(line)["mode"] for line in self.engine_log.read_text().splitlines()]
-
-    def _base_modes(self) -> list[str]:
-        calls = [json.loads(line) for line in self.engine_log.read_text().splitlines()]
-        return [c["mode"] for c in calls if c["run_id"].endswith("-base")]
-
-    def _assert_full(self, _values: dict[str, str]) -> None:
-        self.assertEqual(self._base_modes(), ["full"])
-
-    def test_it_catches_up_from_the_nearest_saved_ancestor(self) -> None:
-        shas = self._history(5)
-        merge_base = shas[-1]
-        # Two saved ancestors: the nearer one wins.
-        self._serve(
-            [self._artifact(f"codeboarding-base-cfg-{shas[0]}"), self._artifact(f"codeboarding-base-cfg-{shas[2]}")]
-        )
-
-        values = self._analyze(self.origin, REVIEW_BASE_SHA=merge_base)
-
-        self.assertIn(f"Starting from the saved analysis of {shas[2][:7]}.", self.log)
-        self.assertEqual(self._modes(), ["incremental", "incremental"])
-        # Published under the merge base's own name, so the next review hits it exactly.
-        self.assertEqual(values["publish_base"], "true")
-        staged = json.loads((self.stage_dir / "base" / "metadata.json").read_text())
-        self.assertEqual(staged["merge_base_sha"], merge_base)
-
-    def test_an_ancestor_beyond_the_bound_is_not_used(self) -> None:
-        shas = self._history(5)
-        self._serve([self._artifact(f"codeboarding-base-cfg-{shas[0]}")])
-
-        values = self._analyze(self.origin, REVIEW_BASE_SHA=shas[-1], CATCHUP_BOUND="2")
-
-        self._assert_full(values)
-        self.assertEqual(self._modes(), ["full", "incremental"])
-        self.assertNotIn("/zip", self.gh_log.read_text())
-
-    def test_a_saved_analysis_off_this_history_is_not_used(self) -> None:
-        shas = self._history(2)
-        self._serve([self._artifact("codeboarding-base-cfg-" + "e" * 40)])
-
-        values = self._analyze(self.origin, REVIEW_BASE_SHA=shas[-1])
-
-        self._assert_full(values)
-
-    def test_a_busy_artifact_store_is_paged_until_a_saved_ancestor_appears(self) -> None:
-        shas = self._history(3)
-        noise = [self._artifact(f"codeboarding-review-{i}-1") for i in range(100)]
-        found = self._artifact(f"codeboarding-base-cfg-{shas[0]}")
-        later = [self._artifact(f"codeboarding-warmstart-cfg-pr{i}") for i in range(100)]
-        self._serve([found], pages=[noise] * 11 + [noise[:99] + [found], later])
-
-        values = self._analyze(self.origin, REVIEW_BASE_SHA=shas[-1])
-
-        self.assertIn(f"Starting from the saved analysis of {shas[0][:7]}.", self.log)
-        listings = [
-            line
-            for line in self.gh_log.read_text().splitlines()
-            if "per_page=100&page=" in line and "name=" not in line
-        ]
-        self.assertEqual(len(listings), 12, "paging stops at the page holding the ancestor")
-
-    def test_a_failed_deepen_falls_back_to_a_full_analysis(self) -> None:
-        # The deepen fails, so the shallow checkout walks no ancestor at all.
-        shas = self._history(4)
-        bare = self.root / "origin.git"
-        subprocess.run(["git", "clone", "-q", "--bare", str(self.origin), str(bare)], check=True)
-        checkout = self.root / "shallow"
-        subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{bare}", str(checkout)], check=True)
-        self._serve([self._artifact(f"codeboarding-base-cfg-{shas[0]}")])
-
-        values = self._analyze(checkout, REVIEW_BASE_SHA=shas[-1], GITHUB_SERVER_URL=f"file://{self.root}/missing")
-
-        self._assert_full(values)
-
-    def test_the_merge_bases_own_configuration_survives_the_seed(self) -> None:
-        shas = self._history(2)
-        (self.origin / ".codeboarding").mkdir()
-        (self.origin / ".codeboarding" / ".codeboardingignore").write_text("docs/\n", encoding="utf-8")
-        git = ["git", "-C", str(self.origin), "-c", "user.name=T", "-c", "user.email=t@example.com"]
-        subprocess.run([*git, "add", "-A"], check=True)
-        subprocess.run([*git, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "ignore docs"], check=True)
-        merge_base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-        import zipfile
-
-        with zipfile.ZipFile(self.bundle, "a") as archive:
-            archive.writestr(".codeboardingignore", "stale/\n")
-            archive.writestr("health/health_config.json", "{}")
-        self._serve([self._artifact(f"codeboarding-base-cfg-{shas[0]}")])
-
-        self._analyze(self.origin, REVIEW_BASE_SHA=merge_base)
-
-        self.assertEqual(self._base_modes(), ["incremental"])
-        staged = self.stage_dir / "base"
-        self.assertEqual((staged / ".codeboardingignore").read_text(), "docs/\n")
-        self.assertFalse((staged / "health" / "health_config.json").exists(), "the merge base has none")
-
-    def test_an_ancestor_saved_by_a_run_on_forked_code_is_never_read(self) -> None:
-        shas = self._history(3)
-        self._serve([self._artifact(f"codeboarding-base-cfg-{shas[0]}", fork=True)])
-
-        values = self._analyze(self.origin, REVIEW_BASE_SHA=shas[-1])
-
-        self._assert_full(values)
-        self.assertNotIn("/zip", self.gh_log.read_text(), "a fork's bundle was downloaded")
-
-    def test_another_configuration_saved_at_the_merge_base_is_incompatible(self) -> None:
-        shas = self._history(2)
-        self._serve([self._artifact(f"codeboarding-base-othercfg-{shas[-1]}")])
-
-        values = self._analyze(self.origin, REVIEW_BASE_SHA=shas[-1])
-
-        self._assert_full(values)
-
-    def test_a_shallow_checkout_is_deepened_to_find_the_ancestor(self) -> None:
-        shas = self._history(4)
-        bare = self.root / "origin.git"
-        subprocess.run(["git", "clone", "-q", "--bare", str(self.origin), str(bare)], check=True)
-        subprocess.run(["git", "-C", str(bare), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
-        checkout = self.root / "shallow"
-        subprocess.run(["git", "clone", "-q", "--depth=1", f"file://{bare}", str(checkout)], check=True)
-        self._serve([self._artifact(f"codeboarding-base-cfg-{shas[0]}")])
-
-        self._analyze(checkout, REVIEW_BASE_SHA=shas[-1])
-
-        self.assertIn(f"Starting from the saved analysis of {shas[0][:7]}.", self.log)
-        self.assertEqual(self._base_modes(), ["incremental"])
-
-    def test_without_the_lookup_nothing_is_listed(self) -> None:
-        # GHES has no artifact store, so the action turns the lookup off there.
-        shas = self._history(2)
-        self._serve([self._artifact(f"codeboarding-base-cfg-{shas[0]}")])
-
-        self._analyze(self.origin, REVIEW_BASE_SHA=shas[-1], ANCESTOR_LOOKUP="false")
-
-        self.assertEqual(self._base_modes(), ["full"])
-        self.assertEqual(self.gh_log.read_text(), "")
-
-    def test_a_first_sync_catches_up_from_the_setup_reviews_base(self) -> None:
-        # Merging the setup pull request leaves no committed baseline, but its
-        # preview review saved the base at its merge base, the new tip's parent.
-        shas = self._history(3)
-        self._serve([self._artifact(f"codeboarding-base-cfg-{shas[1]}")])
-
-        self._analyze(self.origin, ANALYSIS_KIND="sync")
-
-        self.assertEqual(self._modes(), ["incremental"])
-
-
-class ReviewArtifactTests(unittest.TestCase):
-    """The artifact is the only channel a reader outside the run can use: cache
-    entries have no download API, so whatever the webview needs must ship here."""
-
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp_dir.name)
-        self.head = self.root / "head.json"
-        self.head.write_text('{"components": ["head"]}', encoding="utf-8")
-        self.base = self.root / "base.json"
-        self.base.write_text('{"components": ["base"]}', encoding="utf-8")
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
-    def _build(self, **extra: str) -> subprocess.CompletedProcess:
-        output = self.root / "github-output"
+    def names(self, **extra: str) -> dict[str, str]:
+        output = self.root / "names-output"
+        output.write_text("", encoding="utf-8")
         result = subprocess.run(
-            [str(ROOT / "scripts" / "action" / "build-review-artifact.sh")],
-            env={
-                "PATH": os.environ["PATH"],
-                "RUNNER_TEMP": str(self.root),
-                "GITHUB_OUTPUT": str(output),
-                "ANALYSIS_PATH": str(self.head),
-                "BASE_ARTIFACT_NAME": "codeboarding-base-cfg-mergebasesha",
-                "BASE_ARTIFACT_ID": "4242",
-                "BASE_ANALYSIS_PATH": str(self.base),
-                "INLINE_BASE": "false",
-                "ANALYSIS_MODE": "incremental",
-                "BASE_SHA": "tip-sha",
-                "MERGE_BASE_SHA": "merge-base-sha",
-                "MERGE_BASE_RESOLVED": "true",
-                "HEAD_SHA": "head-sha",
-                "PR_NUMBER": "81",
-                "SEED_SOURCE": "pr-chain",
-                "CHAIN_DEPTH": "2",
-                **extra,
-            },
+            [str(NAMES)],
+            env={**self.env(STORE="true", **extra), "GITHUB_OUTPUT": str(output)},
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-        return result
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return read_outputs(output)
 
-    def test_it_ships_both_graphs_and_the_commit_they_describe(self) -> None:
-        self._build()
+    def analyze(self, *, expect: int = 0, **extra: str) -> dict[str, str]:
+        code, self.log, values = run_steps(self.env(**extra), self.output)
+        self.assertEqual(code, expect, self.log)
+        return values
 
-        artifact = self.root / "cb-review-artifact"
-        self.assertEqual(json.loads((artifact / "analysis.json").read_text())["components"], ["head"])
-        # The base graph is published separately, so the artifact names it
-        # rather than carrying a copy per run.
-        self.assertFalse((artifact / "base_analysis.json").exists())
+    def calls(self) -> list[dict]:
+        return [json.loads(line) for line in self.engine_log.read_text(encoding="utf-8").splitlines()]
 
-        metadata = json.loads((artifact / "metadata.json").read_text(encoding="utf-8"))
-        # base_sha stays the event tip for consumers keyed on it; the merge base
-        # is what base_analysis.json actually describes.
-        self.assertEqual(metadata["base_sha"], "tip-sha")
-        self.assertEqual(metadata["merge_base_sha"], "merge-base-sha")
-        self.assertEqual(metadata["base_artifact"], "codeboarding-base-cfg-mergebasesha")
-        # The name is not enough: two artifacts can share it and disagree, since
-        # the engine is not deterministic and sync publishes bases too.
-        self.assertEqual(metadata["base_artifact_id"], "4242")
-        # A reader can assert on one field instead of guessing from the payload.
-        self.assertEqual(metadata["kind"], "review")
-        # The webview resolves base_commit_sha || pr_base_sha || base_sha, so the
-        # merge base has to appear under a name it looks for or it silently uses
-        # the branch tip.
-        self.assertEqual(metadata["pr_base_sha"], "merge-base-sha")
-        # A JSON string, which "false" also is, is truthy in a consumer: this
-        # has to be a real boolean or a caveat banner never fires.
-        self.assertIs(metadata["merge_base_resolved"], True)
-        self.assertEqual(metadata["seed_source"], "pr-chain")
+    def staged(self, kind: str) -> dict:
+        return json.loads((self.stage_dir / kind / "metadata.json").read_text(encoding="utf-8"))
 
 
-class ReviewHealthArtifactTests(ReviewArtifactTests):
-    """The engine writes a health report beside every analysis it produces."""
+class NameTests(StoreTestCase):
+    def test_a_sync_names_its_commit_and_the_tree_without_analysis_output(self) -> None:
+        plain = self.commit({"app.py": "pass\n", ".codeboarding/.codeboardingignore": "build/\n"})
+        analysed = self.commit({".codeboarding/analysis.json": "{}", ".codeboarding/health/health_report.json": "{}"})
+        self.check_out(analysed)
 
-    def test_a_fork_review_carries_the_base_it_computed(self) -> None:
-        # A fork run publishes nothing another run reads, so if it had to compute
-        # the base itself, naming an artifact that does not exist would leave a
-        # reader unable to reproduce the comparison.
-        self._build(INLINE_BASE="true")
+        names = self.names()
 
-        artifact = self.root / "cb-review-artifact"
-        self.assertEqual(json.loads((artifact / "base_analysis.json").read_text())["components"], ["base"])
-        metadata = json.loads((artifact / "metadata.json").read_text(encoding="utf-8"))
-        self.assertEqual(metadata["base_artifact"], "", "it must not name a base it never published")
+        tree = self._git(self.work, "rev-parse", f"{plain}^{{tree}}")
+        self.assertEqual(names["base_name"], f"codeboarding-base-{analysed}-{tree}")
+        self.assertEqual(names["claim_name"], f"codeboarding-building-{analysed}")
+        self.assertNotIn("head_name", names)
 
-    def test_it_ships_the_health_report_when_the_engine_wrote_one(self) -> None:
-        (self.root / "health").mkdir()
-        (self.root / "health" / "health_report.json").write_text('{"overall_score": 0.9}', encoding="utf-8")
+    def test_the_user_configuration_is_part_of_the_tree(self) -> None:
+        first = self.commit({"app.py": "pass\n"})
+        second = self.commit({".codeboarding/.codeboardingignore": "build/\n"})
+        self.check_out(second)
+        tree = self.names()["base_name"].rsplit("-", 1)[1]
 
-        self._build()
+        self.assertNotEqual(tree, self._git(self.work, "rev-parse", f"{first}^{{tree}}"))
+        self.assertEqual(tree, self._git(self.work, "rev-parse", f"{second}^{{tree}}"))
 
-        report = self.root / "cb-review-artifact" / "health_report.json"
-        self.assertEqual(report.read_text(encoding="utf-8"), '{"overall_score": 0.9}')
+    def test_a_review_names_its_merge_base_its_head_and_its_pointer(self) -> None:
+        base = self.commit({"app.py": "pass\n"})
+        head = self.commit({"feature.py": "pass\n"})
+        self.check_out(head)
 
-    def test_it_still_builds_when_no_health_report_was_written(self) -> None:
-        self._build()
+        names = self.names(MERGE_BASE_SHA=base, PR_NUMBER="7", IS_FORK="false")
 
-        artifact = self.root / "cb-review-artifact"
-        self.assertTrue((artifact / "analysis.json").is_file())
-        self.assertFalse((artifact / "health_report.json").exists())
+        tree = lambda sha: self._git(self.work, "rev-parse", f"{sha}^{{tree}}")  # noqa: E731
+        self.assertEqual(names["base_name"], f"codeboarding-base-{base}-{tree(base)}")
+        self.assertEqual(names["head_name"], f"codeboarding-base-{head}-{tree(head)}")
+        self.assertEqual(names["warmstart_name"], "codeboarding-warmstart-pr7")
+        self.assertEqual(names["claim_name"], f"codeboarding-building-{base}")
+        self.assertTrue((self.stage_dir / "claim" / "claim.json").is_file())
+
+    def test_a_fork_gets_no_name_it_could_store_under(self) -> None:
+        base = self.commit({"app.py": "pass\n"})
+        self.check_out(self.commit({"feature.py": "pass\n"}))
+
+        names = self.names(MERGE_BASE_SHA=base, PR_NUMBER="7", IS_FORK="true")
+
+        self.assertIn("base_name", names, "a fork review still reads the stored base")
+        self.assertNotIn("head_name", names)
+        self.assertNotIn("warmstart_name", names)
+        self.assertFalse((self.stage_dir / "claim").exists())
+
+    def test_a_merge_base_whose_tree_cannot_be_read_gets_no_name(self) -> None:
+        self.check_out(self.commit({"app.py": "pass\n"}))
+        output = self.root / "names-output"
+        output.write_text("", encoding="utf-8")
+        env = self.env(STORE="true", MERGE_BASE_SHA="f" * 40, PR_NUMBER="7", IS_FORK="false")
+
+        result = subprocess.run([str(NAMES)], env={**env, "GITHUB_OUTPUT": str(output)}, capture_output=True, text=True)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f"Could not read the tree of {'f' * 7}", result.stdout)
+        self.assertEqual(output.read_text(encoding="utf-8"), "")
+
+    def test_without_an_artifact_store_there_are_no_names(self) -> None:
+        self.check_out(self.commit({"app.py": "pass\n"}))
+        output = self.root / "names-output"
+        output.write_text("", encoding="utf-8")
+        subprocess.run([str(NAMES)], env={**self.env(STORE="false"), "GITHUB_OUTPUT": str(output)}, check=True)
+        self.assertEqual(output.read_text(encoding="utf-8"), "")
 
 
-class PublishedStateTests(unittest.TestCase):
-    """Static checks on action.yml: what gets published, from where, by whom."""
+class ReviewTests(StoreTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.base_sha = self.commit({"app.py": "pass\n"})
+        self.head_sha = self.commit({"feature.py": "pass\n"})
+        self.check_out(self.head_sha)
+        self.names_ = self.names(MERGE_BASE_SHA=self.base_sha, PR_NUMBER="42", IS_FORK="false")
+        self.stored_base = json.dumps({"id": "stored base"})
 
-    def _steps(self) -> list[dict[str, str]]:
-        steps: list[dict[str, str]] = []
-        current: dict[str, str] | None = None
-        for line in (ROOT / "action.yml").read_text(encoding="utf-8").splitlines():
-            if line.startswith("    - name:"):
-                current = {"name": line.split(":", 1)[1].strip()}
-                steps.append(current)
-            elif current is not None:
-                stripped = line.strip()
-                for field in ("uses", "path", "name", "if", "retention-days", "run"):
-                    if stripped.startswith(f"{field}:") and field not in ("name",):
-                        current[field] = stripped.split(":", 1)[1].strip()
-        return steps
-
-    def _uploads(self) -> list[dict[str, str]]:
-        return [s for s in self._steps() if s.get("uses", "").startswith("actions/upload-artifact")]
-
-    def test_state_is_published_from_the_directory_the_analysis_stages(self) -> None:
-        # analyze.sh writes STAGE_DIR/warmstart and STAGE_DIR/base. Publishing
-        # from anywhere else uploads nothing and reports success.
-        staged = {"warmstart", "base"}
-        for step in self._uploads():
-            path = step["path"]
-            if "cb-state/out" not in path:
-                continue
-            self.assertIn(path.rsplit("/", 1)[-1], staged, f"{step['name']} publishes an unstaged path")
-
-    def test_a_fork_publishes_nothing_another_run_would_read(self) -> None:
-        # A base graph is named for a commit, so every pull request forking there
-        # reads it; a fork's analysis must never be what they read.
-        base_publish = [
-            s
-            for s in self._uploads()
-            if "outputs.base_name" in s.get("path", "") + s.get("name", "") or "base_name" in s.get("if", "")
-        ]
-        published_by_review = [s for s in self._uploads() if "review_baseline.outputs.publish_base" in s.get("if", "")]
-        self.assertTrue(published_by_review, "no base publication step found")
-        for step in published_by_review:
-            self.assertIn("is_fork != 'true'", step["if"], f"{step['name']} would let a fork publish a shared base")
-
-    def test_the_base_is_inlined_whenever_no_artifact_holds_it(self) -> None:
-        # Keying this on is_fork alone missed a same-repository review whose base
-        # upload failed: the artifact then named a base that was never created.
-        step = next(
-            s
-            for s in self._steps()
-            if s.get("name", "").startswith("Build review artifact") or "build-review-artifact" in s.get("run", "")
+    def review(self, **extra: str) -> dict[str, str]:
+        return self.analyze(
+            REVIEW_BASE_SHA=self.base_sha,
+            PR_NUMBER="42",
+            BASE_REF="main",
+            BASE_NAME=self.names_["base_name"],
+            CLAIM_NAME=self.names_["claim_name"],
+            HEAD_NAME=self.names_["head_name"],
+            WARMSTART_NAME=self.names_["warmstart_name"],
+            **extra,
         )
-        inline = [l for l in (ROOT / "action.yml").read_text().splitlines() if "INLINE_BASE:" in l]
-        self.assertEqual(len(inline), 1)
-        self.assertIn("publish_base.outputs.artifact-id == ''", inline[0])
-        self.assertIn("fetch_base.outputs.artifact_id == ''", inline[0])
 
-    def test_a_base_outlives_the_reviews_that_reference_it(self) -> None:
-        # A review points at a base by id for its whole life, so a base kept for
-        # the same period is only ever good at the instant it is written: the
-        # renewal check would then fire on every run and republish it every time,
-        # which is exactly the duplication that splitting it out removed.
-        review = next(s for s in self._uploads() if "review_artifact.outputs.artifact_dir" in s.get("path", ""))
-        review_days = int(review["retention-days"])
-        bases = [s for s in self._uploads() if "out/base" in s.get("path", "")]
-        self.assertTrue(bases, "no base publication step found")
-        for step in bases:
-            self.assertGreater(
-                int(step.get("retention-days", 0)),
-                review_days,
-                f"{step['name']} does not outlive the reviews that reference it",
+    def fetched_base(self) -> None:
+        """What the fetch step leaves when the merge base's analysis is stored."""
+        self.base_dir.mkdir()
+        (self.base_dir / "analysis.json").write_text(self.stored_base, encoding="utf-8")
+        (self.base_dir / "static_analysis.pkl").write_text("stored static", encoding="utf-8")
+        (self.base_dir / "metadata.json").write_text('{"kind": "base"}', encoding="utf-8")
+
+    def test_a_stored_base_is_brought_up_to_date_and_stored_again_only_when_it_changed(self) -> None:
+        self.fetched_base()
+
+        self.review(CB_REUSE="unchanged")
+
+        base, head = self.calls()
+        self.assertEqual((base["mode"], base["seed"], base["static"]), ("incremental", "stored base", "stored static"))
+        self.assertEqual((head["mode"], head["seed"]), ("incremental", "stored base"))
+        self.assertFalse((self.stage_dir / "base").exists(), "nothing new to store")
+
+        self.review(CB_REUSE="resaved")
+        self.assertEqual(self.staged("base")["commit"], self.base_sha)
+
+    def test_a_stored_base_about_to_expire_is_stored_again(self) -> None:
+        self.fetched_base()
+
+        self.review(CB_REUSE="unchanged", RENEW_BASE="true")
+
+        self.assertTrue((self.stage_dir / "base" / "analysis.json").is_file())
+
+    def test_a_base_with_nothing_to_start_from_is_built_and_stored(self) -> None:
+        values = self.review()
+
+        base, head = self.calls()
+        self.assertEqual(
+            (base["mode"], base["force"], base["seed"], base["static"]), ("incremental", False, None, None)
+        )
+        self.assertEqual(head["seed"], "base analysis")
+        self.assertEqual(Path(values["base_analysis_path"]).parent.name, "base-state")
+        stored = self.staged("base")
+        self.assertEqual(stored["kind"], "base", "the only kind the webview accepts as a base graph")
+        self.assertEqual((stored["commit"], stored["tree"]), tuple(self.names_["base_name"].split("-")[2:4]))
+        self.assertEqual((stored["updated_from"], stored["base_digest"], stored["pr_number"]), ("", "", ""))
+
+    def test_a_failed_runs_static_analysis_seeds_the_next_build_from_scratch(self) -> None:
+        self.store(f"{self.names_['base_name']}-partial", {"static_analysis.pkl": "kept static"})
+
+        self.review()
+
+        self.assertEqual(self.calls()[0]["static"], "kept static")
+        self.assertIn("reusing the static analysis a failed run kept", self.log)
+
+    def test_a_failed_run_stores_only_its_static_analysis(self) -> None:
+        self.fetched_base()
+        # The seed's caches, for another commit, and what a killed write leaves.
+        (self.base_dir / "incremental_cache.json").write_text("{}", encoding="utf-8")
+        (self.base_dir / "static_analysis.pkl.tmp").write_text("half a pickle", encoding="utf-8")
+
+        values = self.review(expect=1, CB_FAIL="base")
+
+        self.assertEqual(values["base_store_name"], f"{self.names_['base_name']}-partial")
+        partial = self.stage_dir / "base"
+        self.assertEqual((partial / "static_analysis.pkl").read_text(encoding="utf-8"), "static of the base")
+        self.assertEqual(
+            sorted(path.name for path in partial.rglob("*") if path.is_file()),
+            ["metadata.json", "static_analysis.pkl"],
+        )
+
+    def test_an_api_error_fails_the_run_instead_of_building_from_scratch(self) -> None:
+        self.gh["fail"] = ["/actions/artifacts?"]
+
+        values = self.review(expect=1)
+
+        self.assertEqual(self.calls(), [], "no paid analysis")
+        self.assertIn("Could not list the stored analyses in owner/repo", values["failure_reason"])
+
+    def test_a_token_that_may_not_list_artifacts_analyzes_from_scratch_with_a_warning(self) -> None:
+        self.gh["deny"] = ["/actions/artifacts?"]
+
+        self.review()
+
+        self.assertIn("Add 'actions: read'", self.log)
+        self.assertEqual(self.calls()[0]["seed"], None)
+
+    def test_github_token_wins_over_a_token_the_workflow_exports(self) -> None:
+        self.review(GH_TOKEN="exported")
+
+        calls = self.gh_log.read_text(encoding="utf-8")
+        self.assertIn("token=token api", calls)
+        self.assertNotIn("token=exported", calls)
+
+    def test_a_failed_head_stores_nothing(self) -> None:
+        # No run builds a head from scratch, so its static analysis alone is never read.
+        self.fetched_base()
+
+        values = self.review(expect=1, CB_FAIL="head")
+
+        self.assertFalse((self.stage_dir / "head").exists())
+        self.assertNotIn("head_store_name", values)
+        self.assertEqual(values["base_store_name"], self.names_["base_name"], "the base it built is kept")
+
+    def test_a_stored_base_is_renewed_only_near_its_expiry(self) -> None:
+        # It expires on 10 January 2027; a review artifact names it for 14 days.
+        self.store(self.names_["base_name"], {"analysis.json": self.stored_base})
+        output = self.root / "fetch-output"
+        for within, renew in (("1", "false"), ("400", "true")):
+            with self.subTest(within=within):
+                output.write_text("", encoding="utf-8")
+                env = self.env(
+                    ARTIFACT_NAME=self.names_["base_name"], DEST=str(self.base_dir), RENEW_WITHIN_DAYS=within
+                )
+                subprocess.run([str(SCRIPTS / "fetch-state.sh")], env={**env, "GITHUB_OUTPUT": str(output)}, check=True)
+                self.assertEqual(read_outputs(output), {"renew": renew, "artifact_id": "1"})
+
+    def test_a_core_that_never_ran_stores_no_partial(self) -> None:
+        # The static analysis there is the seed's, not one of this commit.
+        self.fetched_base()
+
+        values = self.review(expect=1, CB_REFUSE="base")
+
+        self.assertFalse((self.stage_dir / "base").exists())
+        self.assertNotIn("base_store_name", values)
+
+    def test_scratch_files_are_not_stored(self) -> None:
+        self.fetched_base()
+        (self.base_dir / "logs").mkdir()
+        (self.base_dir / "logs" / "run.log").write_text("noise", encoding="utf-8")
+        (self.base_dir / "static_analysis.lock").write_text("", encoding="utf-8")
+
+        self.review()
+
+        self.assertFalse((self.stage_dir / "base" / "logs").exists())
+        self.assertFalse((self.stage_dir / "base" / "static_analysis.lock").exists())
+
+    def head_analysis(self, base_digest: str) -> dict[str, str]:
+        return {
+            "analysis.json": json.dumps({"id": "stored head"}),
+            "metadata.json": json.dumps(
+                {"kind": "base", "commit": "c" * 40, "tree": "d" * 40, "base_digest": base_digest}
+            ),
+        }
+
+    def test_the_head_continues_this_pull_requests_analysis_of_the_same_base(self) -> None:
+        self.fetched_base()
+        self.store(self.names_["head_name"], self.head_analysis(digest(self.stored_base.encode())))
+
+        values = self.review(CB_REUSE="unchanged")
+
+        self.assertEqual(self.calls()[1]["seed"], "stored head")
+        self.assertEqual(values["seed_source"], "pr-chain")
+        self.assertFalse((self.stage_dir / "head").exists(), "the stored head analysis is still current")
+
+    def test_a_head_grown_from_another_base_starts_again_from_this_one(self) -> None:
+        self.fetched_base()
+        self.store(self.names_["head_name"], self.head_analysis("another base"))
+
+        values = self.review()
+
+        self.assertEqual(self.calls()[1]["seed"], "base analysis")
+        self.assertEqual(values["seed_source"], "base")
+
+    def test_the_pointer_names_the_pull_requests_newest_head_analysis(self) -> None:
+        self.fetched_base()
+        stored = self.head_analysis(digest(self.stored_base.encode()))
+        self.store(f"codeboarding-base-{'c' * 40}-{'d' * 40}", stored)
+        self.store(self.names_["warmstart_name"], {"metadata.json": stored["metadata.json"]})
+
+        values = self.review(CB_REUSE="unchanged")
+
+        self.assertEqual(self.calls()[1]["seed"], "stored head")
+        self.assertEqual(values["seed_source"], "pr-chain")
+
+    def test_a_stored_head_says_which_base_graph_it_grew_from(self) -> None:
+        self.fetched_base()
+
+        self.review(CB_REUSE="resaved")
+
+        head = self.staged("head")
+        base_graph = (self.runner_temp / "codeboarding-review" / "base-state" / "analysis.json").read_bytes()
+        self.assertEqual(head["kind"], "base")
+        self.assertEqual((head["commit"], head["tree"]), tuple(self.names_["head_name"].split("-")[2:4]))
+        self.assertEqual(head["base_digest"], digest(base_graph))
+        self.assertEqual(head["updated_from"], digest(base_graph), "the head grew from the base")
+        self.assertEqual(head["pr_number"], "42")
+
+    def test_fresh_analysis_reuses_nothing_but_the_head_still_grows_from_its_base(self) -> None:
+        self.fetched_base()
+        self.store(self.names_["head_name"], self.head_analysis(digest(self.stored_base.encode())))
+        self.store(f"{self.names_['base_name']}-partial", {"static_analysis.pkl": "kept static"})
+
+        self.review(FRESH_ANALYSIS="true")
+
+        base, head = self.calls()
+        self.assertEqual((base["mode"], base["force"], base["seed"], base["static"]), ("full", True, None, None))
+        self.assertEqual((head["mode"], head["force"], head["seed"]), ("incremental", False, "base analysis"))
+        self.assertNotIn("actions/artifacts", self.gh_log.read_text(encoding="utf-8"))
+        self.assertTrue((self.stage_dir / "base" / "analysis.json").is_file(), "a fresh analysis is stored as usual")
+
+    def test_every_core_call_gets_the_depth_and_is_tagged_with_its_run(self) -> None:
+        self.review(DEPTH_CAP="3", GITHUB_RUN_ATTEMPT="2")
+
+        self.assertEqual(
+            [(c["depth"], c["run_id"]) for c in self.calls()], [("3", "gh-1-2-base"), ("3", "gh-1-2-head")]
+        )
+
+    def test_building_the_base_from_scratch_rewrites_the_progress_comment(self) -> None:
+        self.review(PROGRESS_HEADER="codeboarding-review")
+
+        calls = self.gh_log.read_text(encoding="utf-8")
+        self.assertEqual(calls.count("api -X PATCH repos/owner/repo/issues/comments/77"), 2, calls)
+        self.assertIn(f"Building the diagram of `main` @{self.base_sha[:7]} from scratch", calls)
+
+    def test_a_stored_base_leaves_the_progress_comment_alone(self) -> None:
+        self.fetched_base()
+
+        self.review(PROGRESS_HEADER="codeboarding-review")
+
+        self.assertNotIn("PATCH", self.gh_log.read_text(encoding="utf-8"))
+
+    def test_invalid_depth_fails_before_analysis(self) -> None:
+        result = subprocess.run(
+            [str(STEPS["review"][0][0])],
+            env={"PATH": os.environ["PATH"], "DEPTH_CAP": "-1"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("depth_cap must be a positive integer", result.stdout + result.stderr)
+
+
+class NearestTests(StoreTestCase):
+    """A review base without a stored analysis of its own starts from the base branch's
+    stored analysis fewest files away from it, older or newer."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.older = self.commit({"a.py": "pass\n"})
+        self.commit({"b.py": "pass\n"})
+        self.merge_base = self.commit({"c.py": "pass\n"})
+        self.newer = self.commit({"d.py": "pass\n"})
+        self.check_out(self.commit({"feature.py": "pass\n"}))
+
+    def stored(self, sha: str, *, fork: bool = False, pr_number: str = "") -> None:
+        tree = self._git(self.work, "rev-parse", f"{sha}^{{tree}}")
+        self.store(
+            f"codeboarding-base-{sha}-{tree}",
+            {
+                "analysis.json": json.dumps({"id": sha}),
+                "metadata.json": json.dumps({"kind": "base", "pr_number": pr_number}),
+            },
+            fork=fork,
+        )
+
+    def review(self) -> None:
+        names = self.names(MERGE_BASE_SHA=self.merge_base, PR_NUMBER="42", IS_FORK="false")
+        self.analyze(
+            REVIEW_BASE_SHA=self.merge_base,
+            PR_NUMBER="42",
+            BASE_REF="main",
+            BASE_NAME=names["base_name"],
+            CLAIM_NAME=names["claim_name"],
+        )
+
+    def test_the_nearest_stored_analysis_wins_older_or_newer(self) -> None:
+        self.stored(self.older)
+        self.stored(self.newer)
+
+        self.review()
+
+        self.assertEqual(self.calls()[0]["seed"], self.newer, "one file away, against two")
+        self.assertIn(f"{self.newer[:7]}, 1 file(s) away", self.log)
+
+    def test_a_stored_analysis_off_the_base_branch_is_passed_over(self) -> None:
+        self.stored(self.older)
+        self.stored(self.newer)
+        self.gh["behind"][self.newer] = 1
+
+        self.review()
+
+        self.assertEqual(self.calls()[0]["seed"], self.older)
+
+    def test_a_pull_requests_head_is_never_taken_for_the_branchs_own(self) -> None:
+        # Its merge commit can be on the branch while the head itself holds work it never took.
+        self.stored(self.older)
+        self.stored(self.newer, pr_number="9")
+
+        self.review()
+
+        self.assertEqual(self.calls()[0]["seed"], self.older)
+
+    def test_an_analysis_stored_by_a_run_on_forked_code_is_never_read(self) -> None:
+        self.stored(self.older)
+        self.stored(self.newer, fork=True)
+
+        self.review()
+
+        self.assertEqual(self.calls()[0]["seed"], self.older)
+
+
+class SyncTests(StoreTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.latest = json.dumps({"id": "committed analysis"})
+        self.sha = self.commit({"app.py": "pass\n", ".codeboarding/analysis.json": self.latest})
+        self.check_out(self.sha)
+        self.names_ = self.names()
+
+    def sync(self, **extra: str) -> dict[str, str]:
+        return self.analyze(
+            ANALYSIS_KIND="sync",
+            SYNCED_BRANCH="main",
+            BASE_NAME=self.names_["base_name"],
+            CLAIM_NAME=self.names_["claim_name"],
+            **extra,
+        )
+
+    def stored_here(self, metadata: dict) -> None:
+        """This commit's stored analysis, labelled with `metadata`."""
+        self.store(
+            self.names_["base_name"],
+            {"analysis.json": json.dumps({"id": "stored"}), "metadata.json": json.dumps(metadata)},
+        )
+
+    def test_the_stored_analysis_of_the_commit_is_stored_again_only_when_it_changed(self) -> None:
+        # A sync whose delivery failed: it grew from the branch's latest analysis.
+        self.stored_here({"updated_from": digest(self.latest.encode())})
+
+        values = self.sync(CB_REUSE="unchanged")
+
+        self.assertEqual(self.calls()[0]["seed"], "stored")
+        self.assertEqual((values["analysis_mode"], values["reuse"]), ("incremental", "unchanged"))
+        self.assertNotIn("base_store_name", values)
+
+    def test_the_stored_analysis_of_the_commit_off_the_latest_lineage_is_passed_over(self) -> None:
+        # A pull request's head that a fast-forward made this commit, grown from another base.
+        self.stored_here({"base_digest": "another base", "updated_from": "another base"})
+
+        values = self.sync(CB_REUSE="unchanged")
+
+        self.assertEqual(self.calls()[0]["seed"], "committed analysis")
+        self.assertEqual(values["base_store_name"], self.names_["base_name"])
+
+    def test_without_a_latest_analysis_the_stored_analysis_of_the_commit_is_taken(self) -> None:
+        self.check_out(self.commit({".codeboarding/analysis.json": None}))
+        self.names_ = self.names()
+        self.stored_here({"base_digest": "another base"})
+
+        self.sync()
+
+        self.assertEqual(self.calls()[0]["seed"], "stored")
+
+    def test_fresh_analysis_keeps_the_user_configuration(self) -> None:
+        self.check_out(
+            self.commit({".codeboarding/health/health_config.json": "{}", ".codeboarding/.codeboardingignore": "x/\n"})
+        )
+        self.names_ = self.names()
+
+        self.sync(FRESH_ANALYSIS="true")
+
+        call = self.calls()[0]
+        self.assertEqual((call["mode"], call["seed"]), ("full", None))
+        self.assertEqual(call["config"], [".codeboardingignore", "health/health_config.json"])
+
+    def test_a_squash_merged_head_grown_from_the_latest_analysis_is_reused(self) -> None:
+        tree = self.names_["base_name"].rsplit("-", 1)[1]
+        for commit, label, base_digest in (("a", "pr head", digest(self.latest.encode())), ("b", "elsewhere", "x")):
+            self.store(
+                f"codeboarding-base-{commit * 40}-{tree}",
+                {"analysis.json": json.dumps({"id": label}), "metadata.json": json.dumps({"base_digest": base_digest})},
             )
 
-    def test_the_renewal_threshold_matches_the_review_retention(self) -> None:
-        # A review references a base by id for its whole life, so the threshold
-        # that triggers renewal has to be that same life. If the two drift apart,
-        # a review can outlive the base it names and nothing catches it.
-        text = (ROOT / "action.yml").read_text(encoding="utf-8")
-        renew = next(l for l in text.splitlines() if "RENEW_WITHIN_DAYS:" in l)
-        review = next(s for s in self._uploads() if "review_artifact.outputs.artifact_dir" in s.get("path", ""))
-        self.assertIn(f"'{review['retention-days']}'", renew)
+        values = self.sync()
 
-    def test_the_review_base_is_published_before_the_head_is_analyzed(self) -> None:
-        # A base built from scratch can take most of the job's time limit; a head
-        # analysis that then fails or times out must not take it down with it.
-        names = [s["name"] for s in self._steps()]
-        self.assertLess(names.index("Generate review baseline"), names.index("Publish base analysis"))
-        self.assertLess(names.index("Publish base analysis"), names.index("Analyze pull request"))
+        self.assertEqual(self.calls()[0]["seed"], "pr head")
+        self.assertEqual(self.staged("base")["updated_from"], digest(json.dumps({"id": "pr head"}).encode()))
+        self.assertEqual(values["base_store_name"], self.names_["base_name"])
 
-    def test_sync_publishes_its_analysis_whatever_the_delivery_did(self) -> None:
-        # A refused push used to throw away a finished analysis, so the next run
-        # analyzed everything again.
-        name = "Publish baseline analysis for the analyzed commit"
-        names = [s["name"] for s in self._steps()]
-        step = next(s for s in self._uploads() if s["name"] == name)
-        self.assertGreater(names.index(name), names.index("Deliver baseline"))
-        self.assertIn("!cancelled()", step["if"])
-        self.assertIn("steps.sync_analyze.outcome == 'success'", step["if"])
-        self.assertNotIn("sync_commit", step["if"])
-        text = (ROOT / "action.yml").read_text(encoding="utf-8")
-        block = text[text.index(f"- name: {name}") :]
-        self.assertIn(
-            "codeboarding-base-${{ steps.state.outputs.cfg_hash }}-${{ steps.sync_analyze.outputs.analyzed_sha }}",
-            block[: block.index("\n\n")],
-        )
+    def test_the_branchs_latest_analysis_is_the_seed_otherwise(self) -> None:
+        self.sync()
 
-    def test_the_reusable_analysis_honours_the_configured_retention(self) -> None:
-        warmstart = [s for s in self._uploads() if "warmstart" in s.get("path", "")]
-        self.assertTrue(warmstart, "no warm-start publication step found")
-        for step in warmstart:
-            self.assertEqual(step.get("retention-days"), "${{ inputs.warmstart_retention_days }}")
+        self.assertEqual(self.calls()[0]["seed"], "committed analysis")
+
+    def test_with_no_analysis_of_the_branch_a_failed_runs_static_analysis_seeds_it(self) -> None:
+        self.check_out(self.commit({".codeboarding/analysis.json": None}))
+        self.names_ = self.names()
+        self.store(f"{self.names_['base_name']}-partial", {"static_analysis.pkl": "kept static"})
+
+        self.sync()
+
+        self.assertEqual((self.calls()[0]["seed"], self.calls()[0]["static"]), (None, "kept static"))
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class ArtifactProvenanceTests(unittest.TestCase):
-    """These names are predictable, and a fork pull request can add a workflow
-    that uploads one into this repository's artifact store. Loading it would
-    hand a fork's bytes to a pickle loader in a privileged run."""
-
-    FETCH = ROOT / "scripts" / "action" / "fetch-state.sh"
-
-    def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp_dir.name)
-        self.bin_dir = self.root / "bin"
-        self.bin_dir.mkdir()
-        # A real zip, so the download path is exercised rather than short-circuited.
-        import zipfile
-
-        self.bundle = self.root / "bundle.zip"
-        with zipfile.ZipFile(self.bundle, "w") as archive:
-            archive.writestr("analysis.json", '{"components": []}')
-
-    def tearDown(self) -> None:
-        self.temp_dir.cleanup()
-
-    def _run(self, listing: dict) -> subprocess.CompletedProcess:
-        gh = self.bin_dir / "gh"
-        gh.write_text(
-            "#!/usr/bin/env bash\n"
-            'case "$*" in\n'
-            f"  *artifacts?name=*) cat <<'JSON'\n{json.dumps(listing)}\nJSON\n    ;;\n"
-            f'  *"/zip"*) cat "{self.bundle}" ;;\n'
-            "esac\n",
-            encoding="utf-8",
-        )
-        gh.chmod(0o755)
-        return subprocess.run(
-            [str(self.FETCH)],
-            env={
-                "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
-                "RUNNER_TEMP": str(self.root),
-                "REPOSITORY": "owner/repo",
-                "GH_HOST": "https://github.com",
-                "ARTIFACT_NAME": "codeboarding-warmstart-cfg-pr7",
-                "DEST": str(self.root / "out"),
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-    def _run_paged(self, pages: dict) -> subprocess.CompletedProcess:
-        gh = self.bin_dir / "gh"
-        branches = "".join(
-            # anchored: "page=1" would also match "per_page=100"
-            f"  *\"&page={page}\") cat <<'JSON'\n{json.dumps(body)}\nJSON\n    ;;\n"
-            for page, body in pages.items()
-        )
-        gh.write_text(
-            "#!/usr/bin/env bash\n" 'case "$*" in\n' f'  *"/zip"*) cat "{self.bundle}" ;;\n' f"{branches}" "esac\n",
-            encoding="utf-8",
-        )
-        gh.chmod(0o755)
-        return subprocess.run(
-            [str(self.FETCH)],
-            env={
-                "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
-                "RUNNER_TEMP": str(self.root),
-                "REPOSITORY": "owner/repo",
-                "GH_HOST": "https://github.com",
-                "ARTIFACT_NAME": "codeboarding-base-cfg-sha",
-                "DEST": str(self.root / "out"),
-            },
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-
-    @staticmethod
-    def _artifact(artifact_id: int, created: str, *, fork: bool) -> dict:
-        return {
-            "id": artifact_id,
-            "expired": False,
-            "created_at": created,
-            "expires_at": "2027-01-01T00:00:00Z",
-            "workflow_run": {
-                "id": artifact_id,
-                "repository_id": 1,
-                "head_repository_id": 2 if fork else 1,
-            },
-        }
-
-    def test_it_refuses_state_produced_by_a_run_on_forked_code(self) -> None:
-        result = self._run({"artifacts": [self._artifact(1, "2026-08-19T10:00:00Z", fork=True)]})
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("does not control", result.stdout)
-        self.assertFalse((self.root / "out").exists(), "a fork's bundle was downloaded")
-
-    def test_a_newer_fork_artifact_cannot_displace_a_trusted_one(self) -> None:
-        # The attack is to upload a newer artifact under the same predictable
-        # name, so picking "newest" without checking provenance is the bug.
-        result = self._run(
-            {
-                "artifacts": [
-                    self._artifact(1, "2026-08-19T10:00:00Z", fork=False),
-                    self._artifact(2, "2026-08-19T11:00:00Z", fork=True),
-                ]
-            }
-        )
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.root / "out").exists(), "the trusted bundle should still be used")
-
-    def test_it_clears_a_previous_invocation_before_looking_up(self) -> None:
-        # The destinations are fixed, so a second use of the action in one job
-        # would otherwise inherit the first one's files as its own state.
-        stale = self.root / "out"
-        stale.mkdir()
-        (stale / "analysis.json").write_text('{"stale": true}', encoding="utf-8")
-
-        result = self._run({"artifacts": []})
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(stale.exists(), "state from a previous invocation survived a miss")
-
-    def test_a_flood_of_fork_artifacts_cannot_hide_a_trusted_one(self) -> None:
-        # Rejected entries still occupy the page, so a fork uploading repeatedly
-        # under the predictable name could push the trusted bundle out of reach.
-        page_one = [self._artifact(i, f"2026-08-19T{i:02d}:00:00Z", fork=True) for i in range(10, 100)]
-        page_one += [self._artifact(i, f"2026-08-18T{i - 100:02d}:00:00Z", fork=True) for i in range(100, 110)]
-        pages = {
-            "1": {"artifacts": page_one},
-            "2": {"artifacts": [self._artifact(1, "2026-08-01T10:00:00Z", fork=False)]},
-        }
-        result = self._run_paged(pages)
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.root / "out").exists(), "the trusted bundle on page 2 was never reached")
-
-    def test_it_uses_state_produced_by_this_repository(self) -> None:
-        result = self._run({"artifacts": [self._artifact(1, "2026-08-19T10:00:00Z", fork=False)]})
-
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.root / "out").exists())
-
-
-class UnreadableArtifactsTests(unittest.TestCase):
-    """Listing needs actions: read; uploading does not. Without it a repository
-    publishes on every run and reads on none, which looks like a permanent miss."""
-
-    def test_it_says_why_when_the_listing_is_denied(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bin_dir = root / "bin"
-            bin_dir.mkdir()
-            gh = bin_dir / "gh"
-            gh.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")  # denied
-            gh.chmod(0o755)
-
-            result = subprocess.run(
-                [str(ROOT / "scripts" / "action" / "fetch-state.sh")],
-                env={
-                    "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                    "RUNNER_TEMP": str(root),
-                    "REPOSITORY": "owner/repo",
-                    "GH_HOST": "https://github.com",
-                    "ARTIFACT_NAME": "codeboarding-base-cfg-sha",
-                    "DEST": str(root / "out"),
-                },
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("actions: read", result.stdout)
-            self.assertFalse((root / "out").exists())

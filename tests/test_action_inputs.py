@@ -63,13 +63,78 @@ class ActionInputTests(unittest.TestCase):
         self.assertIn("required: true", block)
         self.assertNotIn("default:", block)
 
-    def test_depth_is_wired_to_state_identity_and_both_analysis_modes(self) -> None:
+    def test_depth_and_fresh_analysis_reach_every_analysis(self) -> None:
         self.assertIn("default: '2'", self.inputs["depth_cap"])
         self.assertNotIn("depth_level", self.inputs)
-        for identifier in ("id: state", "id: sync_analyze", "id: review_analyze"):
+        self.assertIn("default: 'false'", self.inputs["fresh_analysis"])
+        for identifier in ("id: sync_analyze", "id: review_baseline", "id: review_analyze"):
             start = ACTION.index(identifier)
             block = ACTION[start : ACTION.index("\n      run:", start)]
             self.assertIn("DEPTH_CAP: ${{ inputs.depth_cap }}", block)
+            self.assertIn("FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}", block)
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("| `fresh_analysis` |", readme)
+
+    def test_every_store_upload_skips_forks(self) -> None:
+        """A stored analysis is read by later runs' pickle loader, and stored service answers and interfaces end
+        up in their review, so a fork's run never writes any."""
+        steps = ACTION.split("\n    - name: ")
+        uploads = [
+            step
+            for step in steps
+            if "actions/upload-artifact" in step
+            and "codeboarding-review-" not in step
+            and "codeboarding-preview-" not in step
+        ]
+        self.assertEqual(len(uploads), 7, [step.splitlines()[0] for step in uploads])
+        for step in uploads:
+            self.assertIn("steps.guard.outputs.is_fork != 'true'", step, step.splitlines()[0])
+            # A re-run attempt stores under the same names, which a plain upload refuses, except
+            # the analysis: other reviews may name attempt 1's by id, so attempt 2's is refused.
+            overwrite = "overwrite: false" if step.startswith("Store the analysis") else "overwrite: true"
+            self.assertIn(overwrite, step, step.splitlines()[0])
+
+    def test_the_analysis_is_staged_and_stored_whatever_happened_before(self) -> None:
+        """A timed-out or cancelled analysis still stores the static analysis Core wrote."""
+        steps = {step.splitlines()[0]: step for step in ACTION.split("\n    - name: ")}
+        for name in ("Stage the analysis", "Store the analysis"):
+            self.assertIn("if: always() && ", steps[name], name)
+        self.assertIn("steps.review_analyze.outcome == 'success'", steps["Stage the head analysis"])
+
+    def test_the_interface_is_read_after_the_analyses_are_stored_and_beside_the_review_requests(self) -> None:
+        """A slow or failing service never delays or loses a stored analysis: both modes fetch the interface
+        store once both analyses are stored; sync reads in a step before delivery, which commits it, and a
+        review in the review-service step, which starts it beside its requests, so the comment waits no longer
+        than for them. One store step per side serves both modes and runs whatever happened in the read."""
+        names = [step.splitlines()[0] for step in ACTION.split("\n    - name: ")]
+        steps = {step.splitlines()[0]: step for step in ACTION.split("\n    - name: ")}
+        order = names.index
+        review = "Generate review journeys, run architecture and merge-risk checks and read the interfaces"
+        fetch = "Fetch the stored interfaces"
+        for store in ("Store the analysis", "Store the head analysis", "Point this pull request's next run at it"):
+            self.assertLess(order(store), order(fetch), store)
+        self.assertLess(order(fetch), order("Read the interface"))
+        self.assertLess(order("Read the interface"), order("Deliver baseline"))
+        self.assertLess(order(fetch), order(review))
+        self.assertEqual([name for name in names if "interface" in name.lower()].count(fetch), 1)
+        self.assertIn("inputs.closed_features_source != 'false'", steps[fetch])
+        self.assertIn('remote_features.py" interface', steps["Read the interface"])
+        self.assertIn("continue-on-error: true", steps["Read the interface"])
+        self.assertIn("MODE: review", steps[review])
+        self.assertIn("HEAD_STORE_NAME: ${{ steps.state.outputs.interface_head_name }}", steps[review])
+        for name, side, read in (
+            ("Store the interface", "base", "interface"),
+            ("Store the head interface", "head", None),
+        ):
+            self.assertLess(order(review), order(name), name)
+            self.assertLess(order(name), order("Deliver baseline"), name)
+            self.assertLess(order(name), order("Upload review artifact"), name)
+            self.assertIn("if: always() && ", steps[name], name)
+            self.assertIn(f"out/interface-{side}\n", steps[name], name)
+            self.assertIn(f"steps.remote_features.outputs.{side}_store", steps[name], name)
+            if read:
+                self.assertIn(f"steps.{read}.outputs.{side}_store", steps[name], name)
+        self.assertIn("out/interface-base/interface.json", steps["Deliver baseline"])
 
     def test_default_workflow_reviews_drafts_on_open_and_new_commits(self) -> None:
         self.assertNotIn("github.event.pull_request.draft", DOGFOOD)
