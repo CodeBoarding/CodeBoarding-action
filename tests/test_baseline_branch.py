@@ -82,8 +82,6 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
                 "REPOSITORY": "owner/repo",
                 "SYNCED_BRANCH": "main",
                 "BASELINE_BRANCH": BRANCH,
-                "ENGINE_VERSION": "0.14.5",
-                "CFG_HASH": "cfg",
             },
             capture_output=True,
             text=True,
@@ -105,7 +103,6 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         (only,) = self._branch_log()
         self.assertEqual(only.split(), [git(self.remote, "rev-parse", BRANCH)], "the branch must have no parent")
         self.assertEqual(values["committed"], "true")
-        self.assertEqual(values["baseline_sha"], "", "nothing is written on main to publish under")
         files = set(git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines())
         self.assertEqual(
             files,
@@ -120,14 +117,13 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(source["schema"], 1)
         self.assertEqual(source["synced_branch"], "main")
         self.assertEqual(source["source_sha"], main_before)
-        self.assertEqual(source["engine_version"], "0.14.5")
-        self.assertEqual(source["config"], "cfg")
+        self.assertEqual(set(source), {"schema", "synced_branch", "source_sha", "generated_at"})
         self.assertRegex(source["generated_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         message = git(self.remote, "log", "-1", "--format=%B", BRANCH)
         self.assertEqual(
             message,
             f"chore(codeboarding): diagram of main @{main_before[:7]}\n\n"
-            f"CodeBoarding-Source: {main_before}\nCodeBoarding-Branch: main\nCodeBoarding-Config: cfg",
+            f"CodeBoarding-Source: {main_before}\nCodeBoarding-Branch: main",
         )
         # The synced branch is never written when the baseline has a branch of its own.
         self.assertEqual(git(self.remote, "rev-parse", "main"), main_before)
@@ -168,8 +164,8 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result, values = self._deliver(expect_ok=False)
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"GitHub refused the push to {BRANCH}", result.stdout)
-        self.assertIn("bypass actor", result.stdout)
+        self.assertIn(f"GitHub refused the push to {BRANCH}", result.stderr)
+        self.assertIn("bypass actor", result.stderr)
         # The sync summary repeats it, so it says why without opening the log.
         self.assertIn("a ruleset or branch protection covers it", values["failure_reason"])
         self.assertIn("COMMIT_STRATEGY.md#the-baseline-branch", values["failure_reason"])
@@ -206,7 +202,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result = self._check("main")
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("has a branch named codeboarding, so git cannot create codeboarding/baseline", result.stdout)
+        self.assertIn("has a branch named codeboarding, so git cannot create codeboarding/baseline", result.stderr)
 
     def test_the_check_before_the_install_refuses_a_code_branch_with_the_name(self) -> None:
         git(self.checkout, "push", "-q", "origin", f"main:refs/heads/{BRANCH}")
@@ -214,9 +210,19 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result = self._check("main")
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{BRANCH} already exists and is not a CodeBoarding analysis branch", result.stdout)
+        self.assertIn(f"{BRANCH} already exists and is not a CodeBoarding analysis branch", result.stderr)
         reason = (self.root / "check-output").read_text(encoding="utf-8")
         self.assertIn(f"failure_reason={BRANCH} already exists", reason, "for the job summary")
+
+    def test_a_deleted_branch_is_recreated_as_a_new_orphan(self) -> None:
+        self._deliver()
+        git(self.remote, "branch", "-D", BRANCH)
+        self._push_code("later")
+
+        self._deliver()
+
+        (only,) = self._branch_log()
+        self.assertEqual(len(only.split()), 1, "a recreated branch starts a new history")
 
     def test_an_old_analysis_left_on_the_synced_branch_is_pointed_out(self) -> None:
         # The synced branch is never written from here, so its old copy can only be pointed out.
@@ -231,16 +237,6 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertIn("main still has an old analysis in .codeboarding/", result.stdout)
         self.assertIn("keeping .codeboarding/.codeboardingignore", result.stdout)
 
-    def test_a_deleted_branch_is_recreated_as_a_new_orphan(self) -> None:
-        self._deliver()
-        git(self.remote, "branch", "-D", BRANCH)
-        self._push_code("later")
-
-        self._deliver()
-
-        (only,) = self._branch_log()
-        self.assertEqual(len(only.split()), 1, "a recreated branch starts a new history")
-
     def test_an_existing_branch_that_is_not_a_baseline_branch_is_never_written(self) -> None:
         # A code branch that happens to have the analysis branch's name: building on it would
         # leave it holding nothing but .codeboarding/.
@@ -250,8 +246,8 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result, values = self._deliver(expect_ok=False)
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"{BRANCH} already exists and is not a CodeBoarding baseline branch", result.stdout)
-        self.assertIn("codeboarding_analysis_location: in_place", result.stdout)
+        self.assertIn(f"{BRANCH} already exists and is not a CodeBoarding baseline branch", result.stderr)
+        self.assertIn("codeboarding_analysis_location: in_place", result.stderr)
         self.assertEqual(git(self.remote, "rev-parse", BRANCH), before)
         self.assertEqual(values.get("committed", "false"), "false")
 
@@ -291,8 +287,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
 
 
 class BaselineBranchReadTests(unittest.TestCase):
-    """Reviews and sync read the branch: commits c0..c4 on main, branch entries for c1 and c3
-    made under configuration `cfg`."""
+    """Reviews and sync read the branch: commits c0..c4 on main, branch entries for c1 and c3."""
 
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -314,7 +309,7 @@ class BaselineBranchReadTests(unittest.TestCase):
         board.mkdir()
         for source in (self.shas[1], self.shas[3]):
             (board / "analysis.json").write_text(
-                json.dumps({"metadata": {"depth_cap": 2}, "components": [source]}), encoding="utf-8"
+                json.dumps({"id": source, "metadata": {"depth_cap": 2}}), encoding="utf-8"
             )
             (board / "static_analysis.pkl").write_text("pickle", encoding="utf-8")
             (board / "source.json").write_text(json.dumps({"schema": 1, "source_sha": source}), encoding="utf-8")
@@ -326,7 +321,7 @@ class BaselineBranchReadTests(unittest.TestCase):
                 "-m",
                 f"chore(codeboarding): diagram of main @{source[:7]}",
                 "-m",
-                f"CodeBoarding-Source: {source}\nCodeBoarding-Config: cfg",
+                f"CodeBoarding-Source: {source}\nCodeBoarding-Branch: main",
             )
         git(work, "checkout", "-q", "main")
         bare = self.root / "origin.git"
@@ -358,17 +353,15 @@ class BaselineBranchReadTests(unittest.TestCase):
                 "ACTION_PATH": str(ROOT),
                 "GITHUB_RUN_ID": "1",
                 "CHECKOUT_DIR": str(self.checkout),
-                "REVIEW_HEAD_SHA": "head-sha",
                 "REVIEW_BASE_REPO": "origin",
                 "REPOSITORY": "origin",
                 "GITHUB_SERVER_URL": f"file://{self.root}",
                 "PR_NUMBER": "42",
-                "ENGINE_VERSION": "0.14.5",
-                "CFG_HASH": "cfg",
+                "BASE_REF": "main",
+                "SYNCED_BRANCH": "main",
                 "BASELINE_BRANCH": BRANCH,
                 "BASELINE_RETRY_DELAY": "0",
                 "BASE_DIR": str(self.root / "state" / "base"),
-                "WARMSTART_DIR": str(self.root / "state" / "warmstart"),
                 "STAGE_DIR": str(self.root / "state" / "out"),
                 "DEPTH_CAP": "2",
                 **extra,
@@ -381,30 +374,23 @@ class BaselineBranchReadTests(unittest.TestCase):
     def _outputs(self) -> dict[str, str]:
         return dict(line.split("=", 1) for line in self.output.read_text().splitlines() if "=" in line)
 
-    def _modes(self) -> list[str]:
-        return [json.loads(line)["mode"] for line in self.engine_log.read_text().splitlines()]
-
-    def _base_modes(self) -> list[str]:
-        calls = [json.loads(line) for line in self.engine_log.read_text().splitlines()]
-        return [c["mode"] for c in calls if c["run_id"].endswith("-base")]
+    def _seeds(self) -> list[str | None]:
+        """What each engine call continued from: the id of the analysis it was given."""
+        return [json.loads(line)["seed"] for line in self.engine_log.read_text().splitlines()]
 
     def test_a_branch_entry_for_the_merge_base_is_reused(self) -> None:
         values = self._analyze(REVIEW_BASE_SHA=self.shas[3])
 
-        self.assertEqual(self._base_modes(), [], "only the head is analyzed")
-        self.assertEqual(self._modes(), ["incremental"])
-        base = json.loads(Path(values["base_analysis_path"]).read_text())
-        self.assertEqual(base["components"], [self.shas[3]])
+        self.assertEqual(self._seeds(), [self.shas[3], "base analysis"])
+        self.assertIn(f"Starting from the analysis of {self.shas[3][:7]} saved on {BRANCH}.", self.log)
         self.assertFalse(Path(values["base_analysis_path"]).with_name("source.json").exists())
-        # No artifact holds it yet, so it is published under the merge base's name.
-        self.assertEqual(values["publish_base"], "true")
 
     def test_a_branch_that_cannot_be_read_fails_and_the_review_comment_says_why(self) -> None:
         # A token without access looks like this too: it must not read as a missing branch.
         self._analyze(False, REVIEW_BASE_SHA=self.shas[4], GITHUB_SERVER_URL=f"file://{self.root}/missing")
 
         self.assertIn(f"Could not read {BRANCH}", self._outputs().get("failure_reason", ""))
-        self.assertEqual(self._modes(), [])
+        self.assertEqual(self._seeds(), [])
 
     def test_a_single_failed_lookup_is_retried(self) -> None:
         real_git = shutil.which("git")
@@ -421,77 +407,53 @@ class BaselineBranchReadTests(unittest.TestCase):
         self._analyze(REVIEW_BASE_SHA=self.shas[3])
 
         self.assertTrue(marker.exists(), "the first lookup failed")
-        self.assertEqual(self._base_modes(), [], "the retry found the entry")
+        self.assertEqual(self._seeds()[0], self.shas[3], "the retry found the entry")
 
-    def test_the_nearest_branch_entry_below_the_merge_base_is_caught_up(self) -> None:
+    def test_without_an_entry_for_the_merge_base_the_nearest_one_is_caught_up(self) -> None:
         self._analyze(REVIEW_BASE_SHA=self.shas[4])
 
-        self.assertIn(f"Starting from the analysis of {self.shas[3][:7]} saved on {BRANCH}.", self.log)
-        self.assertEqual(self._base_modes(), ["incremental"])
-        self.assertEqual(self._modes(), ["incremental", "incremental"])
+        self.assertEqual(self._seeds()[0], self.shas[3], "one file away, against three for the older entry")
+        self.assertIn(f"{self.shas[3][:7]}, 1 file(s) away from {self.shas[4][:7]}", self.log)
 
-    def test_an_entry_made_under_another_configuration_is_never_reused(self) -> None:
-        # Another engine version or model: reusing it as is would diff an old
-        # configuration's base against a new head.
-        self._analyze(REVIEW_BASE_SHA=self.shas[3], CFG_HASH="othercfg")
-
-        self.assertEqual(self._modes(), ["full", "incremental"])
-
-    def test_without_a_configuration_hash_no_entry_is_trusted(self) -> None:
-        self._analyze(REVIEW_BASE_SHA=self.shas[3], CFG_HASH="")
-
-        self.assertEqual(self._base_modes(), ["full"])
-
-    def test_without_the_branch_the_base_is_a_full_analysis(self) -> None:
+    def test_without_the_branch_the_base_is_built_from_scratch(self) -> None:
         self._analyze(REVIEW_BASE_SHA=self.shas[4], BASELINE_BRANCH="codeboarding/none")
 
         self.assertIn("codeboarding/none does not exist yet", self.log)
-        self.assertEqual(self._modes(), ["full", "incremental"])
-
-    def test_a_branch_that_cannot_be_read_fails_instead_of_analyzing_from_scratch(self) -> None:
-        # A token without access looks like this too: it must not read as a missing branch.
-        self._analyze(False, REVIEW_BASE_SHA=self.shas[4], GITHUB_SERVER_URL=f"file://{self.root}/missing")
-
-        self.assertIn(f"Could not read {BRANCH}", self.log)
-        self.assertEqual(self._modes(), [])
+        self.assertEqual(self._seeds(), [None, "base analysis"])
 
     def test_a_code_branch_named_as_the_analysis_branch_is_said_and_skipped(self) -> None:
         # A code branch read as the analysis branch, as a review into another branch could.
         self._analyze(REVIEW_BASE_SHA=self.shas[4], BASELINE_BRANCH="main")
 
         self.assertIn("main is not a CodeBoarding analysis branch", self.log)
-        self.assertEqual(self._modes(), ["full", "incremental"])
+        self.assertEqual(self._seeds(), [None, "base analysis"])
 
     def test_the_branch_outranks_a_baseline_committed_at_the_merge_base(self) -> None:
-        # Its entries are pinned to this configuration; a committed baseline is not,
-        # so one left behind after switching to the baseline branch must not win.
+        # One left behind after switching to the analysis branch is no longer updated.
         board = self.checkout / ".codeboarding"
         board.mkdir()
-        (board / "analysis.json").write_text(json.dumps({"metadata": {"depth_cap": 2}, "components": ["stale"]}))
+        (board / "analysis.json").write_text(json.dumps({"id": "stale"}))
         git(self.checkout, "add", "-A")
         git(self.checkout, "commit", "-q", "-m", "stale baseline")
         merge_base = git(self.checkout, "rev-parse", "HEAD")
         git(self.checkout, "push", "-q", "origin", "HEAD:main")
 
-        values = self._analyze(REVIEW_BASE_SHA=merge_base)
+        self._analyze(REVIEW_BASE_SHA=merge_base)
 
         self.assertIn(f"saved on {BRANCH}.", self.log)
-        base = json.loads(Path(values["base_analysis_path"]).read_text())
-        self.assertNotEqual(base["components"], ["stale"])
+        self.assertEqual(self._seeds()[0], self.shas[3])
 
-    def test_sync_continues_from_the_branch_tip(self) -> None:
-        values = self._analyze(ANALYSIS_KIND="sync")
+    def test_sync_continues_from_the_branchs_newest_entry(self) -> None:
+        self._analyze(ANALYSIS_KIND="sync")
 
-        self.assertEqual(self._modes(), ["incremental"])
-        # Named before delivery, so the analysis is published even when delivery fails.
-        self.assertEqual(values["analyzed_sha"], git(self.checkout, "rev-parse", "HEAD"))
+        self.assertEqual(self._seeds(), [self.shas[3]])
 
     def test_sync_replaces_the_committed_state_with_the_branch_tip(self) -> None:
-        # Switching from push: the checkout still holds the old committed baseline.
+        # Switching from in_place: the checkout still holds the old committed baseline.
         # Only its user configuration may survive; generated files come from the tip.
         board = self.checkout / ".codeboarding"
         board.mkdir()
-        (board / "analysis.json").write_text(json.dumps({"metadata": {"depth_cap": 2}, "old": True}))
+        (board / "analysis.json").write_text(json.dumps({"id": "old"}))
         (board / "static_analysis.pkl").write_text("old pickle")
         (board / "static_analysis.sha").write_text("stale\n")
         (board / ".codeboardingignore").write_text("docs/\n")
@@ -499,15 +461,11 @@ class BaselineBranchReadTests(unittest.TestCase):
         values = self._analyze(ANALYSIS_KIND="sync")
 
         state = Path(values["analysis_dir"])
-        self.assertEqual((state / "static_analysis.pkl").read_text(), "pickle", "the tip's engine state")
+        call = json.loads(self.engine_log.read_text().splitlines()[0])
+        self.assertEqual((call["seed"], call["static"]), (self.shas[3], "pickle"), "the tip's engine state")
         self.assertFalse((state / "static_analysis.sha").exists(), "a generated file from the old baseline")
         self.assertFalse((state / "source.json").exists())
         self.assertEqual((state / ".codeboardingignore").read_text(), "docs/\n")
-
-    def test_sync_does_not_continue_from_a_tip_made_under_another_configuration(self) -> None:
-        self._analyze(ANALYSIS_KIND="sync", CFG_HASH="othercfg")
-
-        self.assertEqual(self._modes(), ["full"])
 
     def test_sync_refuses_to_run_on_the_analysis_branch(self) -> None:
         # Committing an analysis onto it, code-branch style, would make it unreadable as one.
@@ -518,43 +476,12 @@ class BaselineBranchReadTests(unittest.TestCase):
 
         self.assertIn("This run is on a CodeBoarding analysis branch", self.log)
         self.assertIn("This run is on a CodeBoarding analysis branch", self._outputs().get("failure_reason", ""))
-        self.assertEqual(self._modes(), [])
-
-    def test_sync_continues_from_the_analysis_the_head_commit_removed(self) -> None:
-        # The commit that moves a repository to the analysis branch deletes .codeboarding/.
-        work = self.root / "move"
-        git(self.root, "clone", "-q", f"file://{self.root}/origin.git", str(work))
-        (work / ".codeboarding").mkdir()
-        (work / ".codeboarding" / "analysis.json").write_text(json.dumps({"metadata": {"depth_cap": 2}}))
-        git(work, "add", "-A")
-        git(work, "commit", "-q", "-m", "committed analysis")
-        git(work, "rm", "-rq", ".codeboarding")
-        git(work, "commit", "-q", "-m", "move to the analysis branch")
-        git(work, "push", "-q", "origin", "HEAD:main")
-        shutil.rmtree(self.checkout)
-        git(
-            self.root,
-            "clone",
-            "-q",
-            "--depth=1",
-            "--branch",
-            "main",
-            f"file://{self.root}/origin.git",
-            str(self.checkout),
-        )
-
-        self._analyze(ANALYSIS_KIND="sync", BASELINE_BRANCH="codeboarding/none")
-
-        self.assertEqual(self._modes(), ["incremental"])
-        self.assertRegex(self.log, r"Starting from the analysis committed on \w{7}, which \w{7} removed")
+        self.assertEqual(self._seeds(), [])
 
     def test_sync_without_the_branch_analyzes_from_scratch(self) -> None:
-        self._analyze(
-            ANALYSIS_KIND="sync",
-            BASELINE_BRANCH="codeboarding/none",
-        )
+        self._analyze(ANALYSIS_KIND="sync", BASELINE_BRANCH="codeboarding/none")
 
-        self.assertEqual(self._modes(), ["full"])
+        self.assertEqual(self._seeds(), [None])
 
 
 class BaselineBranchGuardTests(unittest.TestCase):

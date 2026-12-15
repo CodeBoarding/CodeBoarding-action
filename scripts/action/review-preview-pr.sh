@@ -37,7 +37,6 @@ fi
 state="$dir/state-$n"
 rm -rf "$state"
 cp -a "$(dirname "$BASE_ANALYSIS_PATH")" "$state"
-rm -f "$state/origin.json"
 unset GIT_TOKEN
 result="$("$ACTION_PATH/scripts/action/analyze.sh" head "$tree" "$state")"
 analysis_path="$(awk -F= '$1 == "analysis_path" {print substr($0, index($0, "=") + 1); exit}' <<< "$result")"
@@ -56,7 +55,7 @@ BASE_ARTIFACT_NAME="$(jq -r '.base_artifact // ""' "$review_meta")" \
   BASE_ARTIFACT_ID="$(jq -r '.base_artifact_id // ""' "$review_meta")" INLINE_BASE="$inline" \
   ARTIFACT_DIR="$dir/artifact-$n" ANALYSIS_PATH="$analysis_path" ANALYSIS_MODE="$analysis_mode" \
   BASE_SHA="$base" MERGE_BASE_SHA="$base" MERGE_BASE_RESOLVED=true HEAD_SHA="$head_sha" \
-  PR_NUMBER="$pr" SEED_SOURCE=base CHAIN_DEPTH=1 ANALYSED_FILES_CHANGED="$analysed" \
+  PR_NUMBER="$pr" SEED_SOURCE=base ANALYSED_FILES_CHANGED="$analysed" \
   BASIS=preview SETUP_PR="$SETUP_PR" \
   "$ACTION_PATH/scripts/action/build-review-artifact.sh"
 printf 'pr_number=%s\nhead_sha=%s\ntitle=%s\n' "$pr" "$head_sha" "${title//$'\n'/ }" >> "$GITHUB_OUTPUT"
