@@ -158,7 +158,8 @@ inputs:
     description: >-
       Experimental. Service base URL for POST /v1/review-guide, which receives this run's analysis
       and answers with the review journeys and their Flow review. Defaults to production. The guide
-      is stored as review_guide.json and its request as sent as closed/bundle.json.xz. Set to an
+      is stored as review_guide.json, its Flow review as warnings.json, and its request as sent as
+      closed/bundle.json.xz. Set to an
       empty string to disable it. Sync's opt-in problem_history calls POST /v1/briefing on the
       same URL.
     required: false
@@ -788,7 +789,8 @@ runs:
 
     # After the artifact holds the analysis and before it is uploaded: the guide is one more
     # file in it. Uses production by default; an empty URL disables it. It never fails the run.
-    # The guide of this pull request's previous push rides on its pointer (see the upload below).
+    # The latest guide and last complete Flow review of this pull request ride on its pointer
+    # (see the upload below).
     - name: Generate review journeys and Flow review
       id: remote_features
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && inputs.review_guide_url != ''
@@ -836,22 +838,30 @@ runs:
         VERCEL_BASE_URL: ${{ inputs.vercel_base_url }}
       run: |
         source "$GITHUB_ACTION_PATH/scripts/action/analysis-state.sh"
-        previous="$(json_field "$GUIDE_STATE/review_guide.json" headSha)"
-        if [[ -f "$GUIDE_STATE/review_guide.json" && "$previous" =~ ^[0-9a-f]{40}$ ]]; then
-          GIT_TOKEN="$GITHUB_TOKEN" fetch_commit "$REPOSITORY" "$previous" || echo '::notice::Previous commit unavailable'
-        fi
+        # The commits the saved guide and the saved warnings were made for, which can differ.
+        for saved in review_guide.json warnings.json; do
+          previous="$(json_field "$GUIDE_STATE/$saved" headSha)"
+          if [[ "$previous" =~ ^[0-9a-f]{40}$ ]]; then
+            GIT_TOKEN="$GITHUB_TOKEN" fetch_commit "$REPOSITORY" "$previous" || echo "::notice::The commit of the previous $saved is unavailable"
+          fi
+        done
         python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
-        # The pointer to this head, now with the guide for the next push to continue from: this
-        # run's, or the last good one when this run's request failed.
+        # The pointer to this head, for the next push to continue from. It keeps, each on its own,
+        # the latest guide (this run's, else the saved one) and the last complete Flow review (this
+        # run's when its status is ok, else the saved one): a partial or unchecked review never
+        # replaces a complete one.
         head="$STAGE_DIR/head/metadata.json"
         if [[ ! -f "$head" && "${CURRENT:-}" == true ]]; then head="$HEAD_FOUND/metadata.json"; fi
         guide="$ARTIFACT_DIR/review_guide.json"
         [[ -f "$guide" ]] || guide="$GUIDE_STATE/review_guide.json"
+        warnings="$ARTIFACT_DIR/warnings.json"
+        [[ "$(json_field "$warnings" status)" == ok ]] || warnings="$GUIDE_STATE/warnings.json"
         rm -rf "$STAGE_DIR/pointer"
-        if [[ -f "$guide" && -f "$head" ]]; then
+        if [[ -f "$head" ]] && [[ -f "$guide" || -f "$warnings" ]]; then
           mkdir -p "$STAGE_DIR/pointer"
           cp "$head" "$STAGE_DIR/pointer/metadata.json"
-          cp "$guide" "$STAGE_DIR/pointer/review_guide.json"
+          [[ ! -f "$guide" ]] || cp "$guide" "$STAGE_DIR/pointer/review_guide.json"
+          [[ ! -f "$warnings" ]] || cp "$warnings" "$STAGE_DIR/pointer/warnings.json"
           echo "pointer=true" >> "$GITHUB_OUTPUT"
         fi
 

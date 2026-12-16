@@ -27,7 +27,37 @@ FLOW_REVIEW = {
     "issues": [],
     "findings": [{"id": "refund-twice", "kind": "risk", "category": "product", "title": "t", "anchors": []}],
 }
-GUIDE = {"version": 3, "headSha": "H", "journeys": [{"id": "J1"}], "flowReview": FLOW_REVIEW}
+GUIDE = {
+    "version": 3,
+    "headSha": "H",
+    "journeys": [{"id": "J1"}],
+    "provenance": {"repo": "o/r", "pr": 7},
+    "flowReview": FLOW_REVIEW,
+}
+# What the review artifact holds: the guide without its Flow review, and that review on its own.
+SAVED_GUIDE = {key: value for key, value in GUIDE.items() if key != "flowReview"}
+WARNINGS = {"repo": "o/r", "pr": 7, "headSha": "H", **FLOW_REVIEW}
+
+
+def _step_script():
+    """The shell block of the guide step in action.yml."""
+    action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
+    step = action[action.index("- name: Generate review journeys and Flow review") :]
+    lines = step[step.index("      run: |\n") :].splitlines()[1:]
+    return "\n".join(line[8:] for line in lines[: next(i for i, l in enumerate(lines) if not l.startswith("        "))])
+
+
+def _run_step(**env):
+    """Runs the guide step's shell block without a service URL, so only its staging runs."""
+    base = {
+        **os.environ,
+        "GITHUB_ACTION_PATH": str(_SCRIPT.parent.parent),
+        "CLOSED_FUNCTIONS_URL": "",
+        "REPOSITORY": "o/r",
+        "PR_NUMBER": "7",
+        "GITHUB_TOKEN": "x",
+    }
+    subprocess.run(["bash", "-e", "-c", _step_script()], env={**base, **env}, check=True, capture_output=True)
 
 
 class _Server:
@@ -447,12 +477,13 @@ class EndpointTests(_ServiceCase):
         body = json.loads(lzma.decompress(service.requests[0]["body"]))
         self.assertEqual(set(body), {"version", "repo", "pr", "files"})
         self.assertEqual((body["version"], body["repo"], body["pr"], set(body["files"])), (1, "o/r", 7, INPUTS))
-        # flowReview travels inside the guide, untouched, and nothing else is written beside it.
-        self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
+        # The Flow review moves out of the guide into warnings.json, with what it describes.
+        self.assertEqual(_read(self.env, "review_guide.json"), SAVED_GUIDE)
+        self.assertEqual(_read(self.env, "warnings.json"), WARNINGS)
         artifact = Path(self.env["ARTIFACT_DIR"])
         self.assertEqual(
             sorted(p.relative_to(artifact).as_posix() for p in artifact.rglob("*") if p.is_file()),
-            ["closed/bundle.json.xz", "metadata.json", "review_guide.json"],
+            ["closed/bundle.json.xz", "metadata.json", "review_guide.json", "warnings.json"],
         )
 
     def test_a_failed_refused_or_malformed_answer_writes_no_guide(self):
@@ -485,7 +516,15 @@ class EndpointTests(_ServiceCase):
                 )
                 _, printed = self.run_logged(lambda p, b: (200, {"guide": guide}))
                 self.assertIn(said, printed)
-                self.assertEqual(_read(self.env, "review_guide.json"), guide)
+                self.assertEqual(_read(self.env, "review_guide.json"), SAVED_GUIDE)
+                warnings = Path(self.env["ARTIFACT_DIR"]) / "warnings.json"
+                if review:
+                    self.assertEqual(
+                        _read(self.env, "warnings.json"), {"repo": "o/r", "pr": 7, "headSha": "H", **review}
+                    )
+                else:
+                    self.assertFalse(warnings.exists())
+                warnings.unlink(missing_ok=True)
 
     def test_a_provider_the_service_cannot_call_sends_nothing(self):
         self.env.update(LLM="litellm", LITELLM_API_KEY="secret")
@@ -527,13 +566,14 @@ class EndpointTests(_ServiceCase):
 
 
 class WarmstartTests(unittest.TestCase):
-    """The guide of this pull request's previous push, from its warmstart pointer, goes back to the service
-    with the push since, so journeys are repaired and findings keep their IDs; anything else is a fresh guide."""
+    """The pointer's latest guide goes back as `previous` and its last complete Flow review as
+    `previousWarnings`, independently, each with the push since the commit it was made for."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.checkout, self.state = Path(tmp.name) / "checkout", Path(tmp.name) / "pointer"
+        self.root = Path(tmp.name)
+        self.checkout, self.state = self.root / "checkout", self.root / "pointer"
         self.checkout.mkdir()
         self.state.mkdir()
 
@@ -548,41 +588,49 @@ class WarmstartTests(unittest.TestCase):
             git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", text)
             shas.append(git("rev-parse", "HEAD"))
         self.base, self.old, self.head = shas
-        self.guide = {
-            **GUIDE,
-            "headSha": self.old,
-            "provenance": {"repo": "o/r", "pr": 7, "baseSha": self.base, "methods": {}, "edits": {}},
-        }
+        self.guide = {**SAVED_GUIDE, "headSha": self.old, "provenance": {"repo": "o/r", "pr": 7, "baseSha": self.base}}
+        self.warnings = {**WARNINGS, "headSha": self.old}
         self.pointer = {"kind": "base", "commit": self.old, "tree": "t", "pr_number": "7"}
         self.ctx = {"repo": "o/r", "pr": 7, "head": self.head}
         self.env = {"CHECKOUT_DIR": str(self.checkout), "GUIDE_STATE": str(self.state)}
         self.inputs = {"metadata.json": "{}"}
 
-    def sent(self, guide=None, pointer=None, ctx=None):
-        (self.state / "review_guide.json").write_text(json.dumps(guide or self.guide))
+    def sent(self, guide=None, warnings=None, pointer=None, ctx=None):
+        for name, value in (("review_guide.json", guide), ("warnings.json", warnings)):
+            path = self.state / name
+            if value is False:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_text(json.dumps(value or getattr(self, name.split(".")[0].replace("review_", ""))))
         (self.state / "metadata.json").write_text(json.dumps(pointer or self.pointer))
         with mock.patch("builtins.print"):
             return json.loads(lzma.decompress(remote_features.guide_request(ctx or self.ctx, self.inputs, self.env)))
 
-    def test_a_matching_guide_goes_back_whole_with_the_push_since(self):
-        previous = self.sent()["previous"]
-        self.assertEqual((previous["from"], previous["to"]), (self.old, self.head))
-        self.assertEqual(previous["guide"], self.guide)
-        self.assertEqual(previous["guide"]["flowReview"], FLOW_REVIEW)
+    def test_both_go_back_whole_and_independently_with_the_push_since(self):
+        body = self.sent()
+        previous, warnings = body["previous"], body["previousWarnings"]
+        self.assertEqual(set(previous), {"from", "to", "guide", "delta"})
+        self.assertEqual(set(warnings), {"from", "to", "delta", "warnings"})
+        self.assertEqual((previous["from"], previous["to"], previous["guide"]), (self.old, self.head, self.guide))
+        self.assertNotIn("flowReview", previous["guide"])
+        self.assertEqual((warnings["from"], warnings["to"], warnings["warnings"]), (self.old, self.head, self.warnings))
         self.assertIn("-previous\n+current", previous["delta"])
-        self.assertNotIn("base", previous["delta"].split("@@")[-1])
+        self.assertIn("-previous\n+current", warnings["delta"])
+        self.assertNotIn("previousWarnings", self.sent(warnings=False))
+        self.assertNotIn("previous", self.sent(guide=False))
+
+    def test_each_diff_starts_at_the_commit_it_was_made_for(self):
+        # The guide is from the last push; the warnings from the last complete review, one push earlier.
+        body = self.sent(warnings={**self.warnings, "headSha": self.base})
+        self.assertEqual(body["previous"]["from"], self.old)
+        self.assertEqual(body["previousWarnings"]["from"], self.base)
+        self.assertIn("-previous\n+current", body["previous"]["delta"])
+        self.assertIn("-base\n+current", body["previousWarnings"]["delta"])
 
     def test_a_pointer_reused_from_another_pull_request_still_sends_this_ones_guide(self):
         # Two pull requests on one head share its stored analysis, and so its metadata's pr_number.
-        self.assertEqual(self.sent(pointer={**self.pointer, "pr_number": "8"})["previous"]["guide"], self.guide)
-
-    def test_a_guide_carried_past_a_failed_push_diffs_from_its_own_commit(self):
-        # The push to self.old got no guide, so its pointer kept the one made for self.base.
-        guide = {**self.guide, "headSha": self.base}
-        previous = self.sent(guide=guide)["previous"]
-        self.assertEqual((previous["from"], previous["to"]), (self.base, self.head))
-        self.assertEqual(previous["guide"], guide)
-        self.assertIn("-base\n+current", previous["delta"])
+        body = self.sent(pointer={**self.pointer, "pr_number": "8"})
+        self.assertEqual((body["previous"]["guide"], body["previousWarnings"]["warnings"]), (self.guide, self.warnings))
 
     def test_a_guide_that_does_not_answer_for_this_push_is_not_sent(self):
         source = self.guide["provenance"]
@@ -590,32 +638,42 @@ class WarmstartTests(unittest.TestCase):
             "another pull request": {"ctx": {**self.ctx, "pr": 8}},
             "another repository": {"guide": {**self.guide, "provenance": {**source, "repo": "o/other"}}},
             "a guide of another pull request": {"guide": {**self.guide, "provenance": {**source, "pr": 8}}},
-            "this head again": {
-                "guide": {**self.guide, "headSha": self.head},
-                "pointer": {**self.pointer, "commit": self.head},
-            },
+            "this head again": {"guide": {**self.guide, "headSha": self.head}},
             "an older guide format": {"guide": {**self.guide, "version": 2}},
             "no provenance": {"guide": {k: v for k, v in self.guide.items() if k != "provenance"}},
         }.items():
             with self.subTest(case=case):
                 self.assertNotIn("previous", self.sent(**change))
 
-    def test_without_a_saved_guide_or_its_commit_the_guide_is_fresh(self):
-        self.assertNotIn(
-            "previous", json.loads(lzma.decompress(remote_features.guide_request(self.ctx, self.inputs, self.env)))
-        )
-        self.assertNotIn(
-            "previous",
-            self.sent(guide={**self.guide, "headSha": "f" * 40}, pointer={**self.pointer, "commit": "f" * 40}),
-        )
-        with mock.patch.object(
-            remote_features,
-            "MAX_FEATURE_JSON_BYTES",
-            len(json.dumps({"version": 1, "repo": "o/r", "pr": 7, "files": self.inputs})) + 100,
-        ):
-            self.assertNotIn("previous", self.sent())
+    def test_warnings_that_do_not_answer_for_this_push_are_not_sent(self):
+        for case, change in {
+            "another pull request": {"ctx": {**self.ctx, "pr": 8}},
+            "another repository": {"repo": "o/other"},
+            "warnings of another pull request": {"pr": 8},
+            "this head again": {"headSha": self.head},
+            "no head": {"headSha": None},
+            "partial": {"status": "partial"},
+            "unchecked": {"status": "unchecked", "findings": []},
+            "no findings list": {"findings": None},
+        }.items():
+            with self.subTest(case=case):
+                ctx = change.pop("ctx", None)
+                body = self.sent(warnings={**self.warnings, **change}, ctx=ctx)
+                self.assertNotIn("previousWarnings", body)
+                if ctx is None:
+                    self.assertIn("previous", body, "the guide does not depend on the warnings")
 
-    def test_the_action_saves_the_guide_on_the_pointer_after_requesting_it(self):
+    def test_without_saved_state_or_room_both_are_left_out(self):
+        empty = json.loads(lzma.decompress(remote_features.guide_request(self.ctx, self.inputs, self.env)))
+        self.assertEqual(set(empty), {"version", "repo", "pr", "files"})
+        unknown = "f" * 40
+        body = self.sent(guide={**self.guide, "headSha": unknown}, warnings={**self.warnings, "headSha": unknown})
+        self.assertEqual(set(body), {"version", "repo", "pr", "files"})
+        room = len(json.dumps({"version": 1, "repo": "o/r", "pr": 7, "files": self.inputs})) + 100
+        with mock.patch.object(remote_features, "MAX_FEATURE_JSON_BYTES", room):
+            self.assertEqual(set(self.sent()), {"version", "repo", "pr", "files"})
+
+    def test_the_action_saves_both_on_the_pointer_after_requesting_the_guide(self):
         action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
         steps = {step.split("\n", 1)[0]: step for step in action.split("\n    - name: ")}
         remote = steps["Generate review journeys and Flow review"]
@@ -635,20 +693,12 @@ class WarmstartTests(unittest.TestCase):
             order.index("Generate review journeys and Flow review"),
             order.index("Keep the guide for this pull request's next run"),
         )
-        pointer = (_SCRIPT.parent / "action" / "review-analyze-head.sh").read_text(encoding="utf-8")
-        self.assertIn('pointer="$work/head-pointer"', pointer)
 
-    def test_the_guide_is_staged_on_the_pointer_whether_the_head_was_stored_or_reused(self):
-        action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
-        step = action[action.index("- name: Generate review journeys and Flow review") :]
-        lines = step[step.index("      run: |\n") :].splitlines()[1:]
-        script = "\n".join(
-            line[8:] for line in lines[: next(i for i, l in enumerate(lines) if not l.startswith("        "))]
-        )
-        last = {**GUIDE, "headSha": "L"}
+    def test_the_pointer_is_staged_whether_the_head_was_stored_or_reused(self):
+        last = {**SAVED_GUIDE, "headSha": "L"}
         for case, staged, current, made, want in (
-            ("stored this run", True, "", True, ("staged", GUIDE)),
-            ("reused unchanged", False, "true", True, ("found", GUIDE)),
+            ("stored this run", True, "", True, ("staged", SAVED_GUIDE)),
+            ("reused unchanged", False, "true", True, ("found", SAVED_GUIDE)),
             ("guide request failed", True, "", False, ("staged", last)),
             ("not analysed", False, "", True, None),
         ):
@@ -659,24 +709,17 @@ class WarmstartTests(unittest.TestCase):
                 if staged:
                     (root / "out/head/metadata.json").write_text('{"commit": "staged"}')
                 (root / "found/metadata.json").write_text('{"commit": "found"}')
-                (root / "artifact/metadata.json").write_text('{"head_sha": "H"}')
                 if made:
-                    (root / "artifact/review_guide.json").write_text(json.dumps(GUIDE))
+                    (root / "artifact/review_guide.json").write_text(json.dumps(SAVED_GUIDE))
                 (root / "state/review_guide.json").write_text(json.dumps(last))
-                env = {
-                    **os.environ,
-                    "GITHUB_ACTION_PATH": str(_SCRIPT.parent.parent),
-                    "GUIDE_STATE": str(root / "state"),
-                    "STAGE_DIR": str(root / "out"),
-                    "HEAD_FOUND": str(root / "found"),
-                    "CURRENT": current,
-                    "ARTIFACT_DIR": str(root / "artifact"),
-                    "GITHUB_OUTPUT": str(root / "output"),
-                    "CLOSED_FUNCTIONS_URL": "",
-                    "REPOSITORY": "o/r",
-                    "PR_NUMBER": "7",
-                }
-                subprocess.run(["bash", "-e", "-c", script], env=env, check=True, capture_output=True)
+                _run_step(
+                    GUIDE_STATE=str(root / "state"),
+                    STAGE_DIR=str(root / "out"),
+                    HEAD_FOUND=str(root / "found"),
+                    CURRENT=current,
+                    ARTIFACT_DIR=str(root / "artifact"),
+                    GITHUB_OUTPUT=str(root / "output"),
+                )
                 pointer = root / "out/pointer"
                 output = (root / "output").read_text() if (root / "output").exists() else ""
                 if want is None:
@@ -686,6 +729,124 @@ class WarmstartTests(unittest.TestCase):
                     self.assertEqual(json.loads((pointer / "metadata.json").read_text())["commit"], want[0])
                     self.assertEqual(json.loads((pointer / "review_guide.json").read_text()), want[1])
                     self.assertIn("pointer=true", output)
+
+
+class PushChainTests(unittest.TestCase):
+    """Three pushes through main() and the guide step, against a local service that answers with a
+    scripted guide per push: what each push sends, saves in its artifact and keeps on its pointer."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.checkout = self.root / "checkout"
+        self.checkout.mkdir()
+        self.git("init", "-q")
+        self.shas = []
+        for text in ("A", "B", "C", "D"):
+            (self.checkout / "a.py").write_text(text + "\n")
+            self.git("add", "a.py")
+            self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", text)
+            self.shas.append(self.git("rev-parse", "HEAD"))
+        self.pointer = None  # the warmstart artifact's files, as the last push uploaded them
+        for name, kwargs in (
+            ("_github_json", {"side_effect": _github_json}),
+            ("_contents", {"return_value": "base"}),
+            ("call_graph", {"return_value": {"nodes": {}, "edges": []}}),
+            ("read_analysis", {"return_value": (_analysis([]), {})}),
+        ):
+            patch = mock.patch.object(remote_features, name, **kwargs)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.checkout), *args], text=True).strip()
+
+    def push(self, n, review):
+        """Push number `n` (0 = A); the service answers with a guide of that head and `review`."""
+        head = self.shas[n]
+        run = self.root / f"run{n}"
+        artifact, state, out = run / "artifact", run / "head-pointer", run / "out"
+        for directory in (artifact, state, out / "head", run / "head", run / "base"):
+            directory.mkdir(parents=True)
+        for side in ("head", "base"):
+            (run / side / "analysis.json").write_text('{"components": []}')
+            (run / side / "static_analysis.pkl").touch()
+        if self.pointer:  # review-analyze-head.sh downloads the pointer here
+            for name, text in self.pointer.items():
+                (state / name).write_text(text)
+        (artifact / "metadata.json").write_text(json.dumps({"head_sha": head, "base_sha": self.shas[0]}))
+        (out / "head" / "metadata.json").write_text(json.dumps({"commit": head, "pr_number": "7"}))
+        guide = {"version": 3, "headSha": head, "journeys": [{"id": f"J{n}"}], "provenance": {"repo": "o/r", "pr": 7}}
+        sent = []
+
+        def respond(path, body):
+            sent.append(json.loads(lzma.decompress(body)))
+            return 200, {"guide": {**guide, "flowReview": review}}
+
+        service = _Server(respond)
+        self.addCleanup(service.close)
+        env = {
+            "CLOSED_FUNCTIONS_URL": service.url,
+            "REPOSITORY": "o/r",
+            "PR_NUMBER": "7",
+            "ARTIFACT_DIR": str(artifact),
+            "HEAD_ANALYSIS_PATH": str(run / "head" / "analysis.json"),
+            "BASE_ANALYSIS_PATH": str(run / "base" / "analysis.json"),
+            "CHECKOUT_DIR": str(self.checkout),
+            "GITHUB_TOKEN": "ghs_run",
+            "RUNNER_TEMP": str(run),
+            "GUIDE_STATE": str(state),
+        }
+        # The step's shell block runs remote_features.py here (in-process, so the stubs apply), then
+        # stages the pointer; it runs below without a service URL, so only its staging part acts.
+        with mock.patch("builtins.print"):
+            remote_features.main(env)
+        _run_step(
+            **{k: v for k, v in env.items() if k != "CLOSED_FUNCTIONS_URL"},
+            STAGE_DIR=str(out),
+            HEAD_FOUND=str(run / "found"),
+            CURRENT="",
+            GITHUB_OUTPUT=str(run / "output"),
+        )
+        self.pointer = {p.name: p.read_text() for p in (out / "pointer").iterdir()}
+        [body] = sent
+        files = {p.name: json.loads(p.read_text()) for p in artifact.glob("*.json")}
+        return body, files, {k: json.loads(v) for k, v in self.pointer.items()}
+
+    def test_a_good_review_survives_an_unchecked_one_and_an_empty_one_clears_it(self):
+        A, B, C, D = self.shas
+        good = {"status": "ok", "issues": [], "findings": [{"id": "refund-twice", "kind": "risk"}]}
+        unchecked = {"status": "unchecked", "issues": ["review_failed"], "findings": []}
+        empty = {"status": "ok", "issues": [], "findings": []}
+
+        body, files, pointer = self.push(0, good)
+        self.assertNotIn("previous", body)
+        self.assertNotIn("previousWarnings", body)
+        self.assertNotIn("flowReview", files["review_guide.json"])
+        self.assertEqual(files["warnings.json"], {"repo": "o/r", "pr": 7, "headSha": A, **good})
+        self.assertEqual(pointer["warnings.json"], files["warnings.json"])
+
+        body, files, pointer = self.push(1, unchecked)
+        self.assertEqual((body["previous"]["from"], body["previousWarnings"]["from"]), (A, A))
+        self.assertEqual(files["warnings.json"]["status"], "unchecked", "the artifact says what this push got")
+        # B's guide is the latest; A's complete review stays on the pointer.
+        self.assertEqual(pointer["review_guide.json"]["headSha"], B)
+        self.assertEqual(pointer["warnings.json"], {"repo": "o/r", "pr": 7, "headSha": A, **good})
+
+        body, files, pointer = self.push(2, empty)
+        self.assertEqual(body["previous"]["from"], B)
+        self.assertEqual(body["previous"]["guide"]["journeys"], [{"id": "J1"}])
+        self.assertNotIn("flowReview", body["previous"]["guide"])
+        self.assertEqual(body["previousWarnings"]["from"], A)
+        self.assertEqual(body["previousWarnings"]["warnings"]["findings"], good["findings"])
+        self.assertIn("-A\n+C", body["previousWarnings"]["delta"])
+        self.assertIn("-B\n+C", body["previous"]["delta"])
+        # A successful empty review is complete: it replaces A's findings.
+        self.assertEqual(pointer["warnings.json"], {"repo": "o/r", "pr": 7, "headSha": C, **empty})
+
+        body, _, _ = self.push(3, empty)
+        self.assertEqual((body["previousWarnings"]["from"], body["previousWarnings"]["warnings"]["findings"]), (C, []))
 
 
 class KeptBundleTests(_ServiceCase):
@@ -737,7 +898,7 @@ class KeptBundleTests(_ServiceCase):
         with mock.patch.object(Path, "write_bytes", side_effect=OSError("disk full")):
             self.run_service()
         self.assertFalse(self.bundle().exists())
-        self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
+        self.assertEqual(_read(self.env, "review_guide.json"), SAVED_GUIDE)
 
     def test_never_in_sync_mode(self):
         # Only the review-mode step runs this script; sync's one remote call is the problem history, which
