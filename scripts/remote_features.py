@@ -617,12 +617,12 @@ def previous_guide(ctx: dict, env: dict) -> dict | None:
     """This pull request's guide of an earlier push, from its warmstart pointer (GUIDE_STATE), with the
     diff pushed since: `{from, to, guide, delta}`, the guide unchanged, so its Flow review's findings
     keep their IDs. None when there is none, or it does not answer for this repository and this pull
-    request, or it was made for this head."""
+    request, or it was made for this head. The pointer's own metadata is not consulted: it can describe a
+    head analysis another pull request stored, and its artifact is already this pull request's."""
     state = Path(env.get("GUIDE_STATE") or "")
     if not env.get("GUIDE_STATE") or not (state / "review_guide.json").is_file():
         return None
     guide = json.loads((state / "review_guide.json").read_text())
-    pointer = json.loads((state / "metadata.json").read_text())
     old, head = guide.get("headSha"), ctx["head"]
     source = guide.get("provenance") or {}
     if not (
@@ -631,7 +631,6 @@ def previous_guide(ctx: dict, env: dict) -> dict | None:
         and SHA.fullmatch(head or "")
         and old != head
         and guide.get("version") == 3
-        and str(pointer.get("pr_number")) == str(ctx["pr"])
         and source.get("repo") == ctx["repo"]
         and source.get("pr") == ctx["pr"]
     ):
