@@ -537,6 +537,18 @@ class ReviewTests(StoreTestCase):
         self.assertEqual(self.calls()[1]["seed"], "stored head")
         self.assertEqual(values["seed_source"], "pr-chain")
 
+    def test_the_pointer_and_its_guide_arrive_even_when_this_head_is_stored(self) -> None:
+        self.fetched_base()
+        self.store(self.names_["head_name"], self.head_analysis(digest(self.stored_base.encode())))
+        guide = json.dumps({"version": 3, "headSha": "e" * 40})
+        self.store(self.names_["warmstart_name"], {"metadata.json": "{}", "review_guide.json": guide})
+
+        values = self.review(CB_REUSE="unchanged")
+
+        self.assertEqual(values["seed_source"], "pr-chain")
+        pointer = self.runner_temp / "codeboarding-review" / "head-pointer" / "review_guide.json"
+        self.assertEqual(pointer.read_text(encoding="utf-8"), guide)
+
     def test_a_stored_head_says_which_base_graph_it_grew_from(self) -> None:
         self.fetched_base()
 
