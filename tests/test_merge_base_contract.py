@@ -223,15 +223,10 @@ class MergeBaseContractTests(unittest.TestCase):
             ACTION_PATH=str(ROOT),
             CHECKOUT_DIR=str(checkout),
             REVIEW_BASE_SHA=self.fork_point,
-            REVIEW_HEAD_SHA=self.head_sha,
             REVIEW_BASE_REPO="owner/repo",
             GIT_TOKEN="unused",
             GITHUB_SERVER_URL="https://github.com",
             PR_NUMBER="7",
-            SEED_MODE="chain",
-            CACHE_OUT_DIR=str(Path(self.temp_dir.name) / "cache-out"),
-            ENGINE_VERSION="test",
-            CFG_HASH="test",
         )
         # The review runs as two steps: the merge base's analysis, then the head's.
         self.output.write_text("", encoding="utf-8")

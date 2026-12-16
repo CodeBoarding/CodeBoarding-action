@@ -458,7 +458,7 @@ runs:
       if: steps.guard.outputs.skip != 'true'
       shell: bash
       run: |
-        python -m pip install --disable-pip-version-check 'codeboarding==0.16.0'
+        python -m pip install --disable-pip-version-check 'codeboarding==0.16.1'
         # Fail here, with the reason, rather than mid-analysis with a traceback:
         # pinning a release does not pin what its dependencies resolve to. Run
         # the console script, not `python -c`, which would put the analyzed
@@ -1066,9 +1066,7 @@ runs:
           ${{ steps.upload_review_artifact_dotcom.outcome == 'failure' && 'upload_review_artifact_dotcom' || '' }}
           ${{ steps.review_body.outcome == 'failure' && 'review_body' || '' }}
           ${{ steps.review_comment.outcome == 'failure' && 'review_comment' || '' }}
-      # The same distinct id as Core's events in this run (with-auth.sh).
       run: |
-        export CODEBOARDING_TELEMETRY_USER_ID="${CODEBOARDING_TELEMETRY_USER_ID:-${GITHUB_REPOSITORY_OWNER_ID:+github-owner:$GITHUB_REPOSITORY_OWNER_ID}}"
         python -I "$GITHUB_ACTION_PATH/scripts/report_run_failure.py"
 
     # The same body, on the run page. Job summaries and logs are explicitly excluded from

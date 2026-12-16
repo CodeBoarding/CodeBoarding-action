@@ -74,6 +74,8 @@ class InstalledCoreTests(unittest.TestCase):
                 # `python` is this interpreter, which has the pinned release installed.
                 "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
                 "GITHUB_ACTION_PATH": str(ROOT),
+                # Core adds the run's id and attempt only on a runner.
+                "GITHUB_ACTIONS": "true",
                 "GITHUB_REPOSITORY": "Acme/widgets",
                 "GITHUB_REPOSITORY_OWNER_ID": "42",
                 "GITHUB_RUN_ID": "7",

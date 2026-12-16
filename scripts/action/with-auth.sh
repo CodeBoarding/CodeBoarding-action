@@ -30,11 +30,6 @@ for file in "$AUTH_DIR/env"/*; do
 done
 
 export CODEBOARDING_SOURCE=github_action
-# One telemetry id per GitHub account, shared with the hosted proxy's events and the
-# failure report, instead of a device id per runner. A caller's own id wins.
-if [ -z "${CODEBOARDING_TELEMETRY_USER_ID:-}" ] && [ -n "${GITHUB_REPOSITORY_OWNER_ID:-}" ]; then
-  export CODEBOARDING_TELEMETRY_USER_ID="github-owner:$GITHUB_REPOSITORY_OWNER_ID"
-fi
 unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
 if [ -n "${MODEL:-}" ]; then
   export AGENT_MODEL="$MODEL"
