@@ -156,25 +156,13 @@ inputs:
     default: 'false'
   review_guide_url:
     description: >-
-      Experimental. Service base URL for POST /v1/review-guide, POST /v1/architecture and
-      POST /v1/merge-risk. Defaults to production. The first two receive this run's analysis and
-      the third its title, description and changed files, independently; results are stored as
-      review_guide.json, closed/architecture.json and closed/merge_risk.json, and the guide's
-      request as sent as closed/bundle.json.xz. Merge risk is also summed up in a hidden line of
-      the review comment. Set to an empty string to disable all three.
-      Sync's opt-in problem_history calls POST /v1/briefing on the same URL.
+      Experimental. Service base URL for POST /v1/review-guide, which receives this run's analysis
+      and answers with the review journeys and their Flow review. Defaults to production. The guide
+      is stored as review_guide.json and its request as sent as closed/bundle.json.xz. Set to an
+      empty string to disable it. Sync's opt-in problem_history calls POST /v1/briefing on the
+      same URL.
     required: false
     default: 'https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/'
-  closed_features_source:
-    description: >-
-      Whether architecture checks may read this repository's source, for checks that
-      need the whole tree and to verify a finding. Only the architecture request carries it, capped in
-      size, and the service keeps nothing. The model sees the code around a finding, never the tree.
-      With 'false' those checks and the model review do not run, and the result says so. Merge
-      risk then sends the changed files' paths and line counts without their patches, and leaves
-      out the pull request's description, which can quote code.
-    required: false
-    default: 'true'
   problem_history:
     description: >-
       Off by default: nothing is sent or written. When 'true', every sync run (a push to the
@@ -798,16 +786,18 @@ runs:
         ANALYSED_FILES_CHANGED: ${{ steps.review_render.outputs.analysed_files_changed }}
       run: "$GITHUB_ACTION_PATH/scripts/action/build-review-artifact.sh"
 
-    # After the artifact holds the analysis and before it is uploaded: each feature is one more
+    # After the artifact holds the analysis and before it is uploaded: the guide is one more
     # file in it. Uses production by default; an empty URL disables it. It never fails the run.
-    - name: Generate review journeys and run architecture and merge-risk checks
+    # The guide of this pull request's previous push rides on its pointer (see the upload below).
+    - name: Generate review journeys and Flow review
       id: remote_features
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && inputs.review_guide_url != ''
       continue-on-error: true
       shell: bash
       env:
         CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
-        CLOSED_FEATURES_SOURCE: ${{ inputs.closed_features_source }}
+        GUIDE_STATE: ${{ runner.temp }}/codeboarding-review/head-pointer
+        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
         REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
@@ -841,7 +831,29 @@ runs:
         REQUESTY_BASE_URL: ${{ inputs.requesty_base_url }}
         VERCEL_API_KEY: ${{ inputs.vercel_api_key }}
         VERCEL_BASE_URL: ${{ inputs.vercel_base_url }}
-      run: python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
+      run: |
+        source "$GITHUB_ACTION_PATH/scripts/action/analysis-state.sh"
+        previous="$(json_field "$GUIDE_STATE/metadata.json" commit)"
+        if [[ -f "$GUIDE_STATE/review_guide.json" && "$previous" =~ ^[0-9a-f]{40}$ ]]; then
+          GIT_TOKEN="$GITHUB_TOKEN" fetch_commit "$REPOSITORY" "$previous" || echo '::notice::Previous commit unavailable'
+        fi
+        python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
+        # The pointer this run uploaded, now with the guide for the next push to continue from.
+        if [[ -f "$ARTIFACT_DIR/review_guide.json" && -f "$STAGE_DIR/head/metadata.json" ]]; then
+          mkdir -p "$STAGE_DIR/pointer"
+          cp "$STAGE_DIR/head/metadata.json" "$ARTIFACT_DIR/review_guide.json" "$STAGE_DIR/pointer/"
+        fi
+
+    - name: Keep the guide for this pull request's next run
+      if: steps.guard.outputs.is_fork != 'true' && steps.stage_head.outputs.store_name != '' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.state.outputs.warmstart_name }}
+        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/pointer
+        retention-days: ${{ inputs.warmstart_retention_days }}
+        overwrite: true
+        if-no-files-found: ignore
 
     - name: Upload review artifact
       id: upload_review_artifact_dotcom
@@ -872,8 +884,6 @@ runs:
         HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
         # Analysed files whose content hash differs between base and head, from the render step.
         ANALYSED_FILES_CHANGED: ${{ steps.review_render.outputs.analysed_files_changed }}
-        # Set by the remote features step when the service answered merge risk; empty otherwise.
-        MERGE_RISK_LINE: ${{ steps.remote_features.outputs.merge_risk_line }}
       run: "$GITHUB_ACTION_PATH/scripts/action/build-review-comment.sh"
 
     - name: Post review comment
