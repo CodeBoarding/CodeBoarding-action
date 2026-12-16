@@ -17,9 +17,11 @@ grown_from_base() { [ -n "$BASE_DIGEST" ] && [ "$(json_field "$1/metadata.json" 
 
 seed_source=base exact=false
 if [ "${FRESH_ANALYSIS:-false}" != true ] && [ -n "${HEAD_NAME:-}" ]; then
+  # Fetched whichever analysis is taken: it also carries this pull request's last review guide.
+  fetch_stored "${WARMSTART_NAME:-}" "$pointer" || true
   if fetch_stored "$HEAD_NAME" "$found" && grown_from_base "$found"; then
     exact=true
-  elif fetch_stored "${WARMSTART_NAME:-}" "$pointer" && grown_from_base "$pointer"; then
+  elif [ -d "$pointer" ] && grown_from_base "$pointer"; then
     fetch_stored "codeboarding-base-$(json_field "$pointer/metadata.json" commit)-$(json_field "$pointer/metadata.json" tree)" "$found" || true
   fi
   [ -f "$found/analysis.json" ] && grown_from_base "$found" && seed_source=pr-chain
