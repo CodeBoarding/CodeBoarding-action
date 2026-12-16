@@ -1,5 +1,6 @@
-# Staging reviews use the pinned Action with Core's unreleased --depth-cap.
-# Sync still uses the action checked out on main.
+# Dogfood: this repository reviews its pull requests and keeps its own baseline
+# current with the action checked out here (uses: ./), so every change exercises
+# the action code on that ref rather than the last published release.
 #
 #   review  pull requests and /codeboarding comments
 #   sync    pushes to main
@@ -70,7 +71,9 @@ jobs:
        startsWith(github.event.comment.body, '/codeboarding') &&
        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))
     steps:
-      # Slash commands use the default branch's trusted app-token action.
+      # Automatic same-repo reviews dogfood the PR action. Slash commands use the
+      # trusted default-branch action, which can safely analyze a fork's head
+      # without executing its action.yml with this job's OIDC permission.
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event_name == 'issue_comment' && github.event.repository.default_branch || '' }}
@@ -80,9 +83,8 @@ jobs:
           client_id: ${{ vars.CODEBOARDING_APP_CLIENT_ID }}
           app_id: ${{ vars.CODEBOARDING_APP_ID }}
           private_key: ${{ secrets.CODEBOARDING_APP_PRIVATE_KEY }}
-      - uses: CodeBoarding/CodeBoarding-action@329684159c47d35d6c4035208b833c8ad6118893
+      - uses: ./
         with:
-          review_guide_url: https://grui7mcfjbptmq5e5ymwsxji4e0bplap.lambda-url.us-east-1.on.aws
           # Named, not inferred: the action refuses to guess where credentials come
           # from, so every workflow says which of hosted / license / a provider it
           # wants. CodeBoarding's own repositories run on the CodeBoarding plan.
