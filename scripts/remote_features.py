@@ -8,8 +8,9 @@ closed/bundle.json.xz, so a guide can be generated again from the same inputs.
 
 When this pull request's warmstart pointer (GUIDE_STATE) carries the guide of an earlier push, the
 request adds it as `previous`, with the diff pushed since, so the service can repair the journeys and
-keep the findings' IDs. It is sent only when the guide answers for this repository, this pull request
-and the commit the pointer names, and that commit is not this head.
+keep the findings' IDs. It is sent only when the guide answers for this repository and this pull
+request, and was made for an earlier commit than this head. A push whose guide request failed keeps the
+last good guide on its pointer, so the diff is always from the commit that guide was made for.
 
 What a request sends
 --------------------
@@ -615,8 +616,8 @@ def _encode(body: dict, max_json_bytes: int, what: str = "bundle", preset: int =
 def previous_guide(ctx: dict, env: dict) -> dict | None:
     """This pull request's guide of an earlier push, from its warmstart pointer (GUIDE_STATE), with the
     diff pushed since: `{from, to, guide, delta}`, the guide unchanged, so its Flow review's findings
-    keep their IDs. None when there is none, or it does not answer for this repository, this pull
-    request and the commit the pointer names, or that commit is this head."""
+    keep their IDs. None when there is none, or it does not answer for this repository and this pull
+    request, or it was made for this head."""
     state = Path(env.get("GUIDE_STATE") or "")
     if not env.get("GUIDE_STATE") or not (state / "review_guide.json").is_file():
         return None
@@ -630,7 +631,6 @@ def previous_guide(ctx: dict, env: dict) -> dict | None:
         and SHA.fullmatch(head or "")
         and old != head
         and guide.get("version") == 3
-        and pointer.get("commit") == old
         and str(pointer.get("pr_number")) == str(ctx["pr"])
         and source.get("repo") == ctx["repo"]
         and source.get("pr") == ctx["pr"]

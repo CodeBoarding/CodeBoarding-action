@@ -834,18 +834,22 @@ runs:
         VERCEL_BASE_URL: ${{ inputs.vercel_base_url }}
       run: |
         source "$GITHUB_ACTION_PATH/scripts/action/analysis-state.sh"
-        previous="$(json_field "$GUIDE_STATE/metadata.json" commit)"
+        previous="$(json_field "$GUIDE_STATE/review_guide.json" headSha)"
         if [[ -f "$GUIDE_STATE/review_guide.json" && "$previous" =~ ^[0-9a-f]{40}$ ]]; then
           GIT_TOKEN="$GITHUB_TOKEN" fetch_commit "$REPOSITORY" "$previous" || echo '::notice::Previous commit unavailable'
         fi
         python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
-        # The pointer to this head, now with the guide for the next push to continue from.
+        # The pointer to this head, now with the guide for the next push to continue from: this
+        # run's, or the last good one when this run's request failed.
         head="$STAGE_DIR/head/metadata.json"
         if [[ ! -f "$head" && "${CURRENT:-}" == true ]]; then head="$HEAD_FOUND/metadata.json"; fi
+        guide="$ARTIFACT_DIR/review_guide.json"
+        [[ -f "$guide" ]] || guide="$GUIDE_STATE/review_guide.json"
         rm -rf "$STAGE_DIR/pointer"
-        if [[ -f "$ARTIFACT_DIR/review_guide.json" && -f "$head" ]]; then
+        if [[ -f "$guide" && -f "$head" ]]; then
           mkdir -p "$STAGE_DIR/pointer"
-          cp "$head" "$ARTIFACT_DIR/review_guide.json" "$STAGE_DIR/pointer/"
+          cp "$head" "$STAGE_DIR/pointer/metadata.json"
+          cp "$guide" "$STAGE_DIR/pointer/review_guide.json"
           echo "pointer=true" >> "$GITHUB_OUTPUT"
         fi
 
