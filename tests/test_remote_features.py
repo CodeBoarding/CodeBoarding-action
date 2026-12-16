@@ -3,13 +3,10 @@
 import importlib.util
 import json
 import lzma
-import os
-import re
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import metadata
@@ -24,19 +21,12 @@ sys.modules[_SPEC.name] = remote_features
 _SPEC.loader.exec_module(remote_features)
 
 INPUTS = {"head.json", "base.json", "metadata.json", "pr.json", "pr-files.json", "files.json"}
-GUIDE = {"version": 1, "changes": [{"id": "u1"}]}
-ENVELOPE = {
-    "feature": "architecture",
-    "schema": 2,
-    "status": "partial",
-    "repo": "o/r",
-    "pr": 7,
-    "headSha": "H",
-    "generator": {"model": "m", "hosted": True, "version": "v"},
-    "coverage": {"languages": ["Python"], "files": {"seen": 2, "total": 2}},
-    "data": {"findings": []},
-    "reason": "source omitted",
+FLOW_REVIEW = {
+    "status": "ok",
+    "issues": [],
+    "findings": [{"id": "refund-twice", "kind": "risk", "category": "product", "title": "t", "anchors": []}],
 }
+GUIDE = {"version": 3, "headSha": "H", "journeys": [{"id": "J1"}], "flowReview": FLOW_REVIEW}
 
 
 class _Server:
@@ -430,509 +420,213 @@ class _ServiceCase(unittest.TestCase):
             ("_contents", {"return_value": "base"}),
             ("call_graph", {"return_value": {"nodes": {}, "edges": []}}),
             ("read_analysis", {"return_value": (_analysis([]), {})}),
-            # MergeRiskTests gives the pull request some files.
-            ("merge_risk_pull", {"side_effect": remote_features.Skip("no files in this stub")}),
         ):
             patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
             self.addCleanup(patch.stop)
 
-    def run_service(self, respond=None):
-        service = _Server(
-            respond
-            or (
-                lambda p, b: (
-                    200,
-                    (
-                        {"guide": GUIDE, "usage": {}, "timingsMs": {}}
-                        if p == "/v1/review-guide"
-                        else {"envelope": ENVELOPE, "usage": {}}
-                    ),
-                )
-            )
-        )
+    def run_logged(self, respond=None):
+        """main against a local service answering with `respond`, and the lines it printed."""
+        service = _Server(respond or (lambda p, b: (200, {"guide": GUIDE, "status": "ok", "usage": {}})))
         self.addCleanup(service.close)
         self.env["CLOSED_FUNCTIONS_URL"] = service.url + "/"
-        with mock.patch("builtins.print"):
+        with mock.patch("builtins.print") as log:
             self.assertEqual(remote_features.main(self.env), 0)
-        return service
+        return service, [str(call.args[0]) for call in log.call_args_list]
+
+    def run_service(self, respond=None):
+        return self.run_logged(respond)[0]
 
 
 class EndpointTests(_ServiceCase):
-    def test_exactly_two_posts_shared_inputs_and_fixed_outputs(self):
+    def test_one_review_guide_request_and_the_guide_saved_unchanged(self):
         service = self.run_service()
+        self.assertEqual([(r["method"], r["path"]) for r in service.requests], [("POST", "/v1/review-guide")])
+        self.assertEqual(service.requests[0]["headers"]["Authorization"], "Bearer ghs_run")
+        body = json.loads(lzma.decompress(service.requests[0]["body"]))
+        self.assertEqual(set(body), {"version", "repo", "pr", "files"})
+        self.assertEqual((body["version"], body["repo"], body["pr"], set(body["files"])), (1, "o/r", 7, INPUTS))
+        # flowReview travels inside the guide, untouched, and nothing else is written beside it.
         self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
-        self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
+        artifact = Path(self.env["ARTIFACT_DIR"])
         self.assertEqual(
-            sorted(written.name for written in (Path(self.env["ARTIFACT_DIR"]) / "closed").iterdir()),
-            ["architecture.json", "bundle.json.xz"],
+            sorted(p.relative_to(artifact).as_posix() for p in artifact.rglob("*") if p.is_file()),
+            ["closed/bundle.json.xz", "metadata.json", "review_guide.json"],
         )
-        self.assertEqual(sorted(r["path"] for r in service.requests), ["/v1/architecture", "/v1/review-guide"])
-        bodies = {}
-        for request in service.requests:
-            self.assertEqual(request["method"], "POST")
-            self.assertEqual(request["headers"]["Authorization"], "Bearer ghs_run")
-            bodies[request["path"]] = json.loads(lzma.decompress(request["body"]))
-        guide, arch = bodies["/v1/review-guide"], bodies["/v1/architecture"]
-        self.assertEqual(set(guide["files"]), INPUTS)
-        self.assertEqual(set(arch["files"]), INPUTS | {"source.json"})
-        self.assertEqual({k: arch["files"][k] for k in INPUTS}, guide["files"])
-        self.assertEqual((arch["version"], arch["repo"], arch["pr"]), (1, "o/r", 7))
 
-    def test_http_failures_isolated_in_both_directions(self):
-        self.run_service(
-            lambda p, b: (500, {"message": "broken"}) if p.endswith("architecture") else (200, {"guide": GUIDE})
-        )
-        self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
-        self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
-        (Path(self.env["ARTIFACT_DIR"]) / "review_guide.json").unlink()
-        self.run_service(lambda p, b: (500, {}) if p.endswith("review-guide") else (200, {"envelope": ENVELOPE}))
-        self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
-        self.assertFalse((Path(self.env["ARTIFACT_DIR"]) / "review_guide.json").exists())
+    def test_a_failed_refused_or_malformed_answer_writes_no_guide(self):
+        for status, answer, said in (
+            (500, {"message": "broken"}, "review-guide failed: the service answered 500: broken"),
+            (402, {"message": "token limit"}, "review-guide skipped: the service answered 402: token limit"),
+            (200, {"guide": []}, "review-guide failed: the service returned no guide"),
+        ):
+            with self.subTest(status=status, answer=answer):
+                _, printed = self.run_logged(lambda p, b: (status, answer))
+                self.assertFalse((Path(self.env["ARTIFACT_DIR"]) / "review_guide.json").exists())
+                self.assertIn(f"::notice::{said}", printed)
 
-    def test_malformed_responses_do_not_block_other_call(self):
-        self.run_service(lambda p, b: (200, []) if p.endswith("architecture") else (200, {"guide": GUIDE}))
-        self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
-        self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
+    def test_a_missing_or_unchecked_flow_review_is_never_logged_as_clean(self):
+        for review, said in (
+            (FLOW_REVIEW, "Flow review: 1 findings."),
+            (
+                {**FLOW_REVIEW, "status": "partial", "issues": ["incomplete_diff"]},
+                "::notice::Flow review partial (incomplete_diff): 1 findings",
+            ),
+            (
+                {"status": "unchecked", "issues": ["review_failed"], "findings": []},
+                "::notice::Flow review unchecked: this change was not checked",
+            ),
+            (None, "::notice::Flow review missing: this change was not checked"),
+        ):
+            with self.subTest(review=review):
+                guide = (
+                    {**GUIDE, "flowReview": review} if review else {k: v for k, v in GUIDE.items() if k != "flowReview"}
+                )
+                _, printed = self.run_logged(lambda p, b: (200, {"guide": guide}))
+                self.assertIn(said, printed)
+                self.assertEqual(_read(self.env, "review_guide.json"), guide)
 
-    def test_quota_is_skipped(self):
-        self.run_service(lambda p, b: (402, {"message": "token limit"}))
-        self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "skipped")
-
-    def test_all_architecture_statuses_preserved(self):
-        for status in ("ok", "partial", "skipped", "failed"):
-            envelope = {**ENVELOPE, "status": status}
-            self.run_service(lambda p, b: (200, {"guide": GUIDE, "envelope": envelope}))
-            self.assertEqual(_read(self.env, "closed/architecture.json"), envelope)
-
-    def test_unsupported_provider_still_gets_measured_architecture(self):
+    def test_a_provider_the_service_cannot_call_sends_nothing(self):
         self.env.update(LLM="litellm", LITELLM_API_KEY="secret")
-        service = self.run_service()
-        self.assertEqual([r["path"] for r in service.requests], ["/v1/architecture"])
-        headers = {k.lower(): v for k, v in service.requests[0]["headers"].items()}
-        self.assertEqual(headers["x-llm-provider"], "litellm")
-        self.assertNotIn("x-llm-api-key", headers)
-        self.assertFalse((Path(self.env["ARTIFACT_DIR"]) / "review_guide.json").exists())
+        with mock.patch.object(remote_features, "collect") as collect:
+            service, printed = self.run_logged()
+        self.assertEqual(service.requests, [])
+        collect.assert_not_called()
+        self.assertIn("::notice::review-guide skipped: the service cannot call this run's provider", printed)
 
-    def test_missing_shared_input_records_failure_without_requests(self):
+    def test_credentials_that_cannot_be_had_send_nothing(self):
+        for name in ("_bearer", "model_headers"):
+            with self.subTest(name=name), mock.patch.object(remote_features, name, side_effect=RuntimeError("no")):
+                service, printed = self.run_logged()
+            self.assertEqual(service.requests, [])
+            self.assertIn("::notice::review-guide failed: getting credentials failed: RuntimeError: no", printed)
+
+    def test_the_runs_own_credentials_and_provider(self):
+        self.env.update({"LLM": "openai", "OPENAI_API_KEY": "sk-their", "AGENT_MODEL": "gpt-5.5"})
+        [sent] = self.run_service().requests
+        headers = {name.lower(): value for name, value in sent["headers"].items()}
+        self.assertEqual(
+            (headers["authorization"], headers["x-llm-provider"], headers["x-llm-api-key"], headers["x-llm-model"]),
+            ("Bearer ghs_run", "openai", "sk-their", "gpt-5.5"),
+        )
+
+    def test_missing_inputs_or_a_request_over_the_limit_send_nothing(self):
+        with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 1):
+            self.assertEqual(self.run_service().requests, [])
         (Path(self.env["HEAD_ANALYSIS_PATH"]).parent / "static_analysis.pkl").unlink()
         self.assertEqual(self.run_service().requests, [])
-        self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
+        self.assertFalse((Path(self.env["ARTIFACT_DIR"]) / "closed").exists())
 
-    def test_both_requests_can_run_concurrently(self):
-        barrier = threading.Barrier(2)
-
-        def respond(path, body):
-            barrier.wait(timeout=5)
-            return 200, {"guide": GUIDE, "envelope": ENVELOPE}
-
-        self.run_service(respond)
-        self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
-        self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
-
-    def test_empty_url_disables_both(self):
+    def test_empty_url_disables_it(self):
         self.env["CLOSED_FUNCTIONS_URL"] = ""
         with mock.patch.object(remote_features, "_post") as post:
             self.assertEqual(remote_features.main(self.env), 0)
             post.assert_not_called()
         self.assertFalse((Path(self.env["ARTIFACT_DIR"]) / "closed").exists())
 
-    def run_counting(self, **patches):
-        """run_service with `patches` on remote_features, and how often it compressed."""
-        compress = mock.Mock(wraps=lzma.compress)
-        with mock.patch.object(lzma, "compress", compress), mock.patch.dict(remote_features.__dict__, patches):
-            service = self.run_service()
-        return {r["path"]: r["body"] for r in service.requests}, compress.call_count
 
-    def test_without_source_both_send_one_body_compressed_once(self):
-        for failure in (False, True):
-            self.env["CLOSED_FEATURES_SOURCE"] = "false"
-            patches = {"collect_source": mock.Mock(side_effect=OSError())} if failure else {}
-            bodies, compressions = self.run_counting(**patches)
-            self.assertEqual((compressions, len(set(bodies.values()))), (1, 1))
-            body = json.loads(lzma.decompress(bodies["/v1/architecture"]))
-            self.assertNotIn("source.json", body["files"])
-            self.assertIn("reading it failed" if failure else "turned off", body["omitted"]["source.json"])
-
-    def test_source_is_compressed_once_more_and_only_for_architecture(self):
-        bodies, compressions = self.run_counting(collect_source=mock.Mock(return_value=("{}", None)))
-        self.assertEqual(compressions, 2)
-        self.assertNotEqual(bodies["/v1/architecture"], bodies["/v1/review-guide"])
-
-    def test_either_limit_omits_source_then_skips_if_required_inputs_too_large(self):
-        with mock.patch.object(remote_features, "collect_source", return_value=(None, "off")):
-            without_source = max(len(lzma.decompress(r["body"])) for r in self.run_service().requests)
-        # Random source is over the compressed limit; repeated source compresses to almost nothing and is
-        # over the JSON limit only.
-        for limit, room, source in (
-            ("MAX_COMPRESSED_BYTES", 1000, os.urandom(2000).hex()),
-            ("MAX_FEATURE_JSON_BYTES", without_source + 1000, "x" * 100_000),
-        ):
-            bodies, compressions = self.run_counting(
-                **{limit: room, "collect_source": mock.Mock(return_value=(source, None))}
-            )
-            # Architecture sends the guide's body, which already says why source is missing.
-            self.assertEqual(bodies["/v1/architecture"], bodies["/v1/review-guide"])
-            self.assertEqual(compressions, 2 if limit == "MAX_COMPRESSED_BYTES" else 1)
-            body = json.loads(lzma.decompress(bodies["/v1/architecture"]))
-            self.assertNotIn("source.json", body["files"])
-            self.assertIn("too large", body["omitted"]["source.json"])
-            with mock.patch.object(remote_features, limit, 1):
-                self.assertEqual(self.run_service().requests, [])
-            self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "skipped")
-
-
-RISK_CHECKLIST = {
-    "model": "typesafe/jev-1.14-20261014",
-    "version": 1,
-    "probabilities": {"signin": 0.1, "billing": 0.95},
-    "cut": False,
-    "yes": ["billing"],
-    "decided": True,
-    "reviewed": True,
-}
-RISK_ANSWER = {
-    "status": "ok",
-    "facts": {"files": 1, "sourceFiles": 1, "srcLines": 60, "tests": 0, "patches": "all"},
-    "checklist": RISK_CHECKLIST,
-    "reasons": [
-        {
-            "level": "medium",
-            "code": "checklist",
-            "params": {"question": "billing"},
-            "explanation": "Changes what an order is charged.",
-            "file": "app.py",
-            "line": 1,
-            "side": "RIGHT",
-            "id": "W1",
-            "shown": True,
-        },
-        {"level": "low", "code": "no_tests", "params": {"srcLines": 60}},
-    ],
-    "sensitive": ["billing"],
-    "usage": {"checklist": {"inputTokens": 900, "cost": 0.00004}},
-}
-RISK_FILES = [{"filename": "app.py", "additions": 60, "deletions": 0, "patch": "@@ -0,0 +1 @@\n+x"}]
-
-
-def _answer(path, body):
-    if path == "/v1/merge-risk":
-        return 200, RISK_ANSWER
-    return 200, {"guide": GUIDE, "envelope": ENVELOPE}
-
-
-class MergeRiskTests(_ServiceCase):
-    """Merge risk is a third request beside the guide and architecture, from the pull request's files
-    rather than the analysis, and no failure of one reaches another."""
+class WarmstartTests(unittest.TestCase):
+    """The guide of this pull request's previous push, from its warmstart pointer, goes back to the service
+    with the push since, so journeys are repaired and findings keep their IDs; anything else is a fresh guide."""
 
     def setUp(self):
-        super().setUp()
-        patch = mock.patch.object(
-            remote_features, "merge_risk_pull", return_value=("Add a route", "Adds GET /items.", RISK_FILES)
-        )
-        self.files = patch.start()
-        self.addCleanup(patch.stop)
-        self.env["GITHUB_OUTPUT"] = str(Path(self.env["ARTIFACT_DIR"]).parent / "github_output")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.checkout, self.state = Path(tmp.name) / "checkout", Path(tmp.name) / "pointer"
+        self.checkout.mkdir()
+        self.state.mkdir()
 
-    def result(self):
-        path = Path(self.env["ARTIFACT_DIR"]) / "closed" / "merge_risk.json"
-        return json.loads(path.read_text()) if path.exists() else None
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.checkout), *args], text=True).strip()
 
-    def output(self):
-        path = Path(self.env["GITHUB_OUTPUT"])
-        return path.read_text() if path.exists() else ""
-
-    def sent(self, service):
-        """The merge-risk request the service received, decoded."""
-        [request] = [sent for sent in service.requests if sent["path"] == "/v1/merge-risk"]
-        return json.loads(lzma.decompress(request["body"]))
-
-    def test_sends_the_file_list_and_keeps_the_answer_with_the_head_it_describes(self):
-        service = self.run_service(_answer)
-        self.files.assert_called_once_with({"repo": "o/r", "pr": 7, "head": "H"})
-        self.assertEqual(
-            self.sent(service),
-            {
-                "version": 2,
-                "repo": "o/r",
-                "pr": 7,
-                "title": "Add a route",
-                "description": "Adds GET /items.",
-                "files": RISK_FILES,
-            },
-        )
-        stored = {key: value for key, value in RISK_ANSWER.items() if key != "usage"}
-        expected = {"feature": "merge-risk", "schema": 2, "repo": "o/r", "pr": 7, "headSha": "H", **stored}
-        self.assertEqual(self.result(), expected)
-        self.assertEqual(self.output(), f"merge_risk_line={remote_features.merge_risk_line(expected)}\n")
-        self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
-        self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
-
-    def test_a_failed_merge_risk_writes_nothing_and_leaves_the_others_alone(self):
-        self.run_service(lambda path, body: (500, {}) if path == "/v1/merge-risk" else _answer(path, body))
-        self.assertIsNone(self.result())
-        self.assertEqual(self.output(), "")
-        self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
-        self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
-        self.files.side_effect = remote_features.Skip("the pull request moved on to a newer head")
-        self.run_service(_answer)
-        self.assertIsNone(self.result())
-
-    def test_merge_risk_does_not_need_the_analysis_or_the_guide(self):
-        (Path(self.env["HEAD_ANALYSIS_PATH"]).parent / "static_analysis.pkl").unlink()
-        service = self.run_service(_answer)
-        self.assertEqual([sent["path"] for sent in service.requests], ["/v1/merge-risk"])
-        self.assertEqual(self.result()["reasons"], RISK_ANSWER["reasons"])
-        self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
-
-    def test_without_room_for_patches_it_sends_the_files_without_them(self):
-        self.files.return_value = ("Add a route", "", [{**RISK_FILES[0], "patch": os.urandom(3000).hex()}])
-        with mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", 2000):
-            service = self.run_service(_answer)
-        self.assertEqual(self.sent(service)["files"], [{**RISK_FILES[0], "patch": None}])
-
-    def test_with_source_turned_off_it_sends_the_files_without_patches(self):
-        for setting in ("false", " False\n"):
-            self.env["CLOSED_FEATURES_SOURCE"] = setting
-            sent = self.sent(self.run_service(_answer))
-            self.assertEqual(sent["files"], [{**RISK_FILES[0], "patch": None}])
-            self.assertEqual(sent["description"], "")
-            self.assertEqual(self.result()["facts"], RISK_ANSWER["facts"])
-        self.env["CLOSED_FEATURES_SOURCE"] = "true"
-        self.assertEqual(self.sent(self.run_service(_answer))["files"], RISK_FILES)
-
-    def run_logged(self, respond):
-        """run_service, and the lines it printed."""
-        service = _Server(respond)
-        self.addCleanup(service.close)
-        self.env["CLOSED_FUNCTIONS_URL"] = service.url
-        with mock.patch("builtins.print") as log:
-            self.assertEqual(remote_features.main(self.env), 0)
-        return service, [call.args[0] for call in log.call_args_list]
-
-    def test_a_checklist_that_did_not_run_is_logged_stored_and_rides_on_the_line(self):
-        unchecked = {
-            **RISK_ANSWER,
-            "status": "partial",
-            "unchecked": "no_patches",
-            "checklist": None,
-            "facts": {**RISK_ANSWER["facts"], "patches": "none"},
-            "reasons": [RISK_ANSWER["reasons"][1]],
+        git("init", "-q")
+        shas = []
+        for text in ("base", "previous", "current"):
+            (self.checkout / "a.py").write_text(text + "\n")
+            git("add", "a.py")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", text)
+            shas.append(git("rev-parse", "HEAD"))
+        self.base, self.old, self.head = shas
+        self.guide = {
+            **GUIDE,
+            "headSha": self.old,
+            "provenance": {"repo": "o/r", "pr": 7, "baseSha": self.base, "methods": {}, "edits": {}},
         }
-        self.env["CLOSED_FEATURES_SOURCE"] = "false"
-        _, printed = self.run_logged(
-            lambda path, body: (200, unchecked) if path == "/v1/merge-risk" else _answer(path, body)
-        )
-        self.assertIn(
-            "::notice::merge-risk checklist did not run (source is off for this workflow): "
-            "the level reads as not assessed",
-            printed,
-        )
-        self.assertEqual((self.result()["status"], self.result()["unchecked"]), ("partial", "no_patches"))
-        self.assertIn('"checked":false', self.output())
-        self.env["CLOSED_FEATURES_SOURCE"] = "true"
-        _, printed = self.run_logged(_answer)
-        self.assertFalse([line for line in printed if "merge-risk" in line])
-        for code, why in (
-            ("no_patches", "the diff was too large to send"),
-            ("no_model", "no model was available to answer it"),
-            ("a_new_code", "a_new_code"),
-        ):
-            answer = {**unchecked, "unchecked": code}
-            _, printed = self.run_logged(
-                lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body)
-            )
-            self.assertIn(
-                f"::notice::merge-risk checklist did not run ({why}): the level reads as not assessed", printed
-            )
-        some = {**RISK_ANSWER, "facts": {**RISK_ANSWER["facts"], "patches": "some"}}
-        _, printed = self.run_logged(
-            lambda path, body: (200, some) if path == "/v1/merge-risk" else _answer(path, body)
-        )
-        self.assertIn("::notice::merge-risk read some of the patches: GitHub left some out", printed)
+        self.pointer = {"kind": "base", "commit": self.old, "tree": "t", "pr_number": "7"}
+        self.ctx = {"repo": "o/r", "pr": 7, "head": self.head}
+        self.env = {"CHECKOUT_DIR": str(self.checkout), "GUIDE_STATE": str(self.state)}
+        self.inputs = {"metadata.json": "{}"}
 
-    def test_credentials_that_cannot_be_had_fail_every_feature(self):
-        for name in ("_bearer", "model_headers"):
-            with self.subTest(name=name):
-                with mock.patch.object(remote_features, name, side_effect=RuntimeError("no credentials")):
-                    service, printed = self.run_logged(_answer)
-                reason = "getting credentials failed: RuntimeError: no credentials"
-                self.assertIn(f"::notice::merge-risk failed: {reason}", printed)
-                self.assertIn(f"::notice::review-guide failed: {reason}", printed)
-                self.assertEqual(service.requests, [])
-                self.assertIsNone(self.result())
-                self.assertEqual(_read(self.env, "closed/architecture.json")["status"], "failed")
+    def sent(self, guide=None, pointer=None, ctx=None):
+        (self.state / "review_guide.json").write_text(json.dumps(guide or self.guide))
+        (self.state / "metadata.json").write_text(json.dumps(pointer or self.pointer))
+        with mock.patch("builtins.print"):
+            return json.loads(lzma.decompress(remote_features.guide_request(ctx or self.ctx, self.inputs, self.env)))
 
-    def test_every_feature_carries_the_runs_own_credentials_and_provider(self):
-        self.env.update({"LLM": "openai", "OPENAI_API_KEY": "sk-their", "AGENT_MODEL": "gpt-5.5"})
-        service = self.run_service(_answer)
-        headers = [{name.lower(): value for name, value in sent["headers"].items()} for sent in service.requests]
-        self.assertEqual(
-            [
-                (sent["authorization"], sent["x-llm-provider"], sent["x-llm-api-key"], sent["x-llm-model"])
-                for sent in headers
-            ],
-            [("Bearer ghs_run", "openai", "sk-their", "gpt-5.5")] * 3,
-        )
+    def test_a_matching_guide_goes_back_whole_with_the_push_since(self):
+        previous = self.sent()["previous"]
+        self.assertEqual((previous["from"], previous["to"]), (self.old, self.head))
+        self.assertEqual(previous["guide"], self.guide)
+        self.assertEqual(previous["guide"]["flowReview"], FLOW_REVIEW)
+        self.assertIn("-previous\n+current", previous["delta"])
+        self.assertNotIn("base", previous["delta"].split("@@")[-1])
 
-    def test_an_answer_without_a_known_status_facts_or_lists_is_refused(self):
-        facts = RISK_ANSWER["facts"]
-        refused = {
-            "status": ({"status": "done"}, "the service returned merge-risk status 'done'"),
-            "no status": ({"status": None}, "the service returned merge-risk status None"),
-            "reasons": ({"reasons": None}, "the service returned no merge-risk reasons list"),
-            "sensitive": ({"sensitive": "billing"}, "the service returned no merge-risk sensitive list"),
-            "sensitive non-string": (
-                {"sensitive": ["billing", 3]},
-                "the service returned a merge-risk sensitive question that is not a string",
-            ),
-            "reason without level": (
-                {"reasons": [{"code": "no_tests"}]},
-                "the service returned a merge-risk reason without a level and a code",
-            ),
-            "reason without code": (
-                {"reasons": [{"level": "low"}]},
-                "the service returned a merge-risk reason without a level and a code",
-            ),
-            "reason not an object": (
-                {"reasons": ["no_tests"]},
-                "the service returned a merge-risk reason without a level and a code",
-            ),
-            **{
-                f"facts without {fact}": (
-                    {"facts": {key: value for key, value in facts.items() if key != fact}},
-                    f"the service returned merge-risk facts without {fact}",
-                )
-                for fact in ("srcLines", "sourceFiles", "patches")
+    def test_a_guide_that_does_not_answer_for_this_push_is_not_sent(self):
+        source = self.guide["provenance"]
+        for case, change in {
+            "another pull request": {"ctx": {**self.ctx, "pr": 8}},
+            "another repository": {"guide": {**self.guide, "provenance": {**source, "repo": "o/other"}}},
+            "a guide of another pull request": {"guide": {**self.guide, "provenance": {**source, "pr": 8}}},
+            "a pointer of another pull request": {"pointer": {**self.pointer, "pr_number": "8"}},
+            "a pointer naming another commit": {"pointer": {**self.pointer, "commit": self.base}},
+            "this head again": {
+                "guide": {**self.guide, "headSha": self.head},
+                "pointer": {**self.pointer, "commit": self.head},
             },
-            "checklist": (
-                {"checklist": ["contract"]},
-                "the service returned a merge-risk checklist that is not an object",
-            ),
-        }
-        for case, (change, message) in refused.items():
+            "an older guide format": {"guide": {**self.guide, "version": 2}},
+            "no provenance": {"guide": {k: v for k, v in self.guide.items() if k != "provenance"}},
+        }.items():
             with self.subTest(case=case):
-                answer = {**RISK_ANSWER, **change}
-                _, printed = self.run_logged(
-                    lambda path, body: (200, answer) if path == "/v1/merge-risk" else _answer(path, body)
-                )
-                self.assertIsNone(self.result())
-                self.assertEqual(self.output(), "")
-                self.assertIn(f"::notice::merge-risk failed: {message}", printed)
+                self.assertNotIn("previous", self.sent(**change))
 
-    def test_merge_risk_compresses_fast_and_the_guide_as_before(self):
-        presets = {}
-        compress = lzma.compress
-
-        def recording(data, preset):
-            presets[json.loads(data).get("files").__class__.__name__] = preset
-            return compress(data, preset=preset)
-
-        with mock.patch.object(lzma, "compress", side_effect=recording):
-            self.run_service(_answer)
-        # Merge risk sends a list of files; the guide and architecture a dict of named files.
-        self.assertEqual(presets, {"list": remote_features.MERGE_RISK_PRESET, "dict": 9 | lzma.PRESET_EXTREME})
-
-    def test_a_huge_diff_goes_without_patches_compressed_once_and_quickly(self):
-        clearly_over = remote_features.MERGE_RISK_PATCH_RATIO * remote_features.MAX_COMPRESSED_BYTES
-        patch_bytes = 1_000_000
-        files = [
-            {"filename": f"gen/f{index}.py", "additions": 20_000, "deletions": 0, "patch": "+" * patch_bytes}
-            for index in range(clearly_over // patch_bytes + 1)
-        ]
-        compressed = []
-        compress = lzma.compress
-
-        def recording(data, preset):
-            compressed.append(len(data))
-            return compress(data, preset=preset)
-
-        started = time.monotonic()
-        with mock.patch.object(lzma, "compress", side_effect=recording):
-            data = remote_features.merge_risk_request({"repo": "o/r", "pr": 7}, "t", "", files, with_patches=True)
-        elapsed = time.monotonic() - started
-        sent = json.loads(lzma.decompress(data))["files"]
-        self.assertEqual(sent, [{**file, "patch": None} for file in files])
-        self.assertEqual(len(compressed), 1)  # only the list without patches
-        self.assertLess(compressed[0], 10_000)
-        self.assertLess(elapsed, 5)
-
-
-class MergeRiskPullTests(unittest.TestCase):
-    """The file list is the pull request's, page by page, and only while its head is the run's."""
-
-    def test_reads_every_page_and_keeps_the_fields_the_service_reads(self):
-        changed = [
-            {"filename": f"f{index}.py", "status": "added", "additions": index, "deletions": 0} for index in range(130)
-        ]
-        pages = {"page=1": changed[:100], "page=2": changed[100:]}
-
-        def github(path):
-            if path.endswith("/pulls/7"):
-                return {"head": {"sha": "H"}, "title": "Add files", "body": "Why."}
-            return pages[path.rsplit("&", 1)[1]]
-
-        with mock.patch.object(remote_features, "_github_json", side_effect=github):
-            title, description, files = remote_features.merge_risk_pull({"repo": "o/r", "pr": 7, "head": "H"})
-        self.assertEqual((title, description, len(files)), ("Add files", "Why.", 130))
-        self.assertEqual(files[129], {"filename": "f129.py", "additions": 129, "deletions": 0, "patch": None})
-
-    def test_a_head_that_moved_on_is_skipped(self):
-        def github(path):
-            return {"head": {"sha": "newer"}} if path.endswith("/pulls/7") else []
-
-        with mock.patch.object(remote_features, "_github_json", side_effect=github):
-            with self.assertRaises(remote_features.Skip):
-                remote_features.merge_risk_pull({"repo": "o/r", "pr": 7, "head": "H"})
-
-
-class MergeRiskLineTests(unittest.TestCase):
-    def test_a_negative_number_reads_back_and_an_oversized_line_is_left_out(self):
-        result = {
-            "headSha": "abc123",
-            "sensitive": [],
-            "checklist": None,
-            "facts": {"srcLines": 3, "sourceFiles": 1},
-            "reasons": [{"level": "low", "code": "future_rule", "params": {"delta": -4}}],
-        }
-        line = remote_features.merge_risk_line(result)
-        payload = re.fullmatch(r"<!-- codeboarding:merge_risk (\{.*\}) -->", line).group(1)
-        self.assertEqual(json.loads(payload)["reasons"][0]["params"], {"delta": -4})
-        huge = {**result, "reasons": [{"level": "low", "code": "x" * 9000, "params": {}}]}
-        self.assertIsNone(remote_features.merge_risk_line(huge))
-
-    def test_nothing_in_the_line_can_end_the_comment_and_json_reads_it_back(self):
-        reason = {
-            "level": "medium",
-            "code": "checklist",
-            "params": {"question": "a-->b<c>=d"},
-            "file": "x",
-            "line": 3,
-            "explanation": "Calls --> the <billing> service.",
-        }
-        result = {
-            "headSha": "abc123",
-            "sensitive": ["signin"],
-            "checklist": RISK_CHECKLIST,
-            "facts": {"srcLines": 1815, "sourceFiles": 31, "tests": 0, "patches": "some"},
-            "reasons": [reason],
-        }
-        match = re.fullmatch(r"<!-- codeboarding:merge_risk (\{.*\}) -->", remote_features.merge_risk_line(result))
-        payload = match.group(1) if match else ""
-        for char in "<>=":
-            self.assertNotIn(char, payload)
-        self.assertEqual(
-            json.loads(payload),
-            {
-                "v": 2,
-                "head": "abc123",
-                "checked": True,
-                "sensitive": ["signin"],
-                "srcLines": 1815,
-                "sourceFiles": 31,
-                "reasons": [{"level": "medium", "code": "checklist", "params": reason["params"]}],
-            },
+    def test_without_a_saved_guide_or_its_commit_the_guide_is_fresh(self):
+        self.assertNotIn(
+            "previous", json.loads(lzma.decompress(remote_features.guide_request(self.ctx, self.inputs, self.env)))
         )
+        self.assertNotIn(
+            "previous",
+            self.sent(guide={**self.guide, "headSha": "f" * 40}, pointer={**self.pointer, "commit": "f" * 40}),
+        )
+        with mock.patch.object(
+            remote_features,
+            "MAX_FEATURE_JSON_BYTES",
+            len(json.dumps({"version": 1, "repo": "o/r", "pr": 7, "files": self.inputs})) + 100,
+        ):
+            self.assertNotIn("previous", self.sent())
+
+    def test_the_action_saves_the_guide_on_the_pointer_after_requesting_it(self):
+        action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
+        steps = {step.split("\n", 1)[0]: step for step in action.split("\n    - name: ")}
+        remote = steps["Generate review journeys and Flow review"]
+        self.assertIn("GUIDE_STATE: ${{ runner.temp }}/codeboarding-review/head-pointer", remote)
+        self.assertIn(
+            'cp "$STAGE_DIR/head/metadata.json" "$ARTIFACT_DIR/review_guide.json" "$STAGE_DIR/pointer/"', remote
+        )
+        kept = steps["Keep the guide for this pull request's next run"]
+        self.assertIn("name: ${{ steps.state.outputs.warmstart_name }}", kept)
+        self.assertIn("out/pointer", kept)
+        self.assertIn("overwrite: true", kept)
+        order = list(steps)
+        self.assertLess(
+            order.index("Point this pull request's next run at it"),
+            order.index("Generate review journeys and Flow review"),
+        )
+        self.assertLess(
+            order.index("Generate review journeys and Flow review"),
+            order.index("Keep the guide for this pull request's next run"),
+        )
+        pointer = (_SCRIPT.parent / "action" / "review-analyze-head.sh").read_text(encoding="utf-8")
+        self.assertIn('pointer="$work/head-pointer"', pointer)
 
 
 class KeptBundleTests(_ServiceCase):
@@ -948,23 +642,13 @@ class KeptBundleTests(_ServiceCase):
         self.assertEqual(self.bundle().read_bytes(), sent)
         self.assertEqual(set(json.loads(lzma.decompress(sent))["files"]), INPUTS)
 
-    def test_kept_without_architectures_source(self):
-        with mock.patch.object(remote_features, "collect_source", return_value=('{"a.py": "x"}', None)):
-            service = self.run_service()
-        architecture = next(request["body"] for request in service.requests if request["path"] == "/v1/architecture")
-        self.assertNotEqual(self.bundle().read_bytes(), architecture)
-        self.assertNotIn("source.json", json.loads(lzma.decompress(self.bundle().read_bytes()))["files"])
-
     def test_kept_when_the_guide_request_went_out_but_failed(self):
-        self.run_service(
-            lambda path, body: (500, {}) if path.endswith("review-guide") else (200, {"envelope": ENVELOPE})
-        )
+        self.run_service(lambda path, body: (500, {}))
         self.assertTrue(self.bundle().is_file())
         self.assertFalse((Path(self.env["ARTIFACT_DIR"]) / "review_guide.json").exists())
 
     def assert_not_kept(self):
         self.assertFalse(self.bundle().exists())
-        self.assertTrue((Path(self.env["ARTIFACT_DIR"]) / "closed" / "architecture.json").is_file())
 
     def test_not_written_when_inputs_are_missing(self):
         (Path(self.env["HEAD_ANALYSIS_PATH"]).parent / "static_analysis.pkl").unlink()
@@ -973,7 +657,7 @@ class KeptBundleTests(_ServiceCase):
 
     def test_not_written_when_the_guide_cannot_call_the_provider(self):
         self.env.update(LLM="litellm", LITELLM_API_KEY="secret")
-        self.assertEqual([request["path"] for request in self.run_service().requests], ["/v1/architecture"])
+        self.assertEqual(self.run_service().requests, [])
         self.assert_not_kept()
 
     def test_not_written_over_the_service_limit(self):
@@ -995,7 +679,6 @@ class KeptBundleTests(_ServiceCase):
             self.run_service()
         self.assertFalse(self.bundle().exists())
         self.assertEqual(_read(self.env, "review_guide.json"), GUIDE)
-        self.assertEqual(_read(self.env, "closed/architecture.json"), ENVELOPE)
 
     def test_never_in_sync_mode(self):
         # Only the review-mode step runs this script; sync's one remote call is the problem history, which
@@ -1010,46 +693,7 @@ class KeptBundleTests(_ServiceCase):
             self.assertNotIn(writes, problem_history)
 
 
-class SourceTests(unittest.TestCase):
-    def test_tracked_extensions_exclusions_limits_and_symlinks(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            subprocess.run(["git", "init", "-q", tmp], check=True)
-            names = [
-                "a.py",
-                "a.ts",
-                "a.tsx",
-                "a.js",
-                "a.jsx",
-                "a.mjs",
-                "a.cjs",
-                "a.cs",
-                "a.csproj",
-                "b.txt",
-                "docs/d.py",
-                "node_modules/n.js",
-                "a.min.js",
-                "a.d.ts",
-                "binary.py",
-                "big.py",
-            ]
-            for name in names:
-                path = root / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text("x")
-            (root / "binary.py").write_bytes(b"\xff")
-            (root / "big.py").write_text("x" * 300_001)
-            (root / "link.py").symlink_to(root / "a.py")
-            subprocess.run(["git", "-C", tmp, "add", "."], check=True)
-            (root / "untracked.py").write_text("not tracked")
-            text, why = remote_features.collect_source({"CHECKOUT_DIR": tmp})
-            self.assertEqual(set(json.loads(text)), set(names[:9]))
-            self.assertIsNone(why)
-            with mock.patch.object(remote_features, "MAX_SOURCE_BYTES", 1):
-                text, why = remote_features.collect_source({"CHECKOUT_DIR": tmp})
-                self.assertIsNone(text)
-                self.assertIn("limit", why)
-
+class CheckoutTests(unittest.TestCase):
     def test_symlink_parent_and_traversal_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1057,11 +701,6 @@ class SourceTests(unittest.TestCase):
             for name in ("link/a.py", "../a.py", "/tmp/a.py"):
                 with self.assertRaises(OSError):
                     remote_features._checkout_file(root, name)
-
-    def test_disabled_source_does_not_read_checkout(self):
-        self.assertEqual(
-            remote_features.collect_source({"CLOSED_FEATURES_SOURCE": "false"}), (None, "turned off by the workflow")
-        )
 
 
 if __name__ == "__main__":
