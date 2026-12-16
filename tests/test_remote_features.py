@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import lzma
+import os
 import subprocess
 import sys
 import tempfile
@@ -609,10 +610,9 @@ class WarmstartTests(unittest.TestCase):
         steps = {step.split("\n", 1)[0]: step for step in action.split("\n    - name: ")}
         remote = steps["Generate review journeys and Flow review"]
         self.assertIn("GUIDE_STATE: ${{ runner.temp }}/codeboarding-review/head-pointer", remote)
-        self.assertIn(
-            'cp "$STAGE_DIR/head/metadata.json" "$ARTIFACT_DIR/review_guide.json" "$STAGE_DIR/pointer/"', remote
-        )
+        self.assertIn("steps.review_analyze.outputs.current", remote)
         kept = steps["Keep the guide for this pull request's next run"]
+        self.assertIn("steps.remote_features.outputs.pointer == 'true'", kept)
         self.assertIn("name: ${{ steps.state.outputs.warmstart_name }}", kept)
         self.assertIn("out/pointer", kept)
         self.assertIn("overwrite: true", kept)
@@ -627,6 +627,51 @@ class WarmstartTests(unittest.TestCase):
         )
         pointer = (_SCRIPT.parent / "action" / "review-analyze-head.sh").read_text(encoding="utf-8")
         self.assertIn('pointer="$work/head-pointer"', pointer)
+
+    def test_the_guide_is_staged_on_the_pointer_whether_the_head_was_stored_or_reused(self):
+        action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
+        step = action[action.index("- name: Generate review journeys and Flow review") :]
+        lines = step[step.index("      run: |\n") :].splitlines()[1:]
+        script = "\n".join(
+            line[8:] for line in lines[: next(i for i, l in enumerate(lines) if not l.startswith("        "))]
+        )
+        for case, staged, current, want in (
+            ("stored this run", True, "", "staged"),
+            ("reused unchanged", False, "true", "found"),
+            ("not analysed", False, "", None),
+        ):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for name in ("out/head", "found", "artifact", "state"):
+                    (root / name).mkdir(parents=True)
+                if staged:
+                    (root / "out/head/metadata.json").write_text('{"commit": "staged"}')
+                (root / "found/metadata.json").write_text('{"commit": "found"}')
+                (root / "artifact/metadata.json").write_text('{"head_sha": "H"}')
+                (root / "artifact/review_guide.json").write_text(json.dumps(GUIDE))
+                env = {
+                    **os.environ,
+                    "GITHUB_ACTION_PATH": str(_SCRIPT.parent.parent),
+                    "GUIDE_STATE": str(root / "state"),
+                    "STAGE_DIR": str(root / "out"),
+                    "HEAD_FOUND": str(root / "found"),
+                    "CURRENT": current,
+                    "ARTIFACT_DIR": str(root / "artifact"),
+                    "GITHUB_OUTPUT": str(root / "output"),
+                    "CLOSED_FUNCTIONS_URL": "",
+                    "REPOSITORY": "o/r",
+                    "PR_NUMBER": "7",
+                }
+                subprocess.run(["bash", "-e", "-c", script], env=env, check=True, capture_output=True)
+                pointer = root / "out/pointer"
+                output = (root / "output").read_text() if (root / "output").exists() else ""
+                if want is None:
+                    self.assertFalse(pointer.exists())
+                    self.assertNotIn("pointer=true", output)
+                else:
+                    self.assertEqual(json.loads((pointer / "metadata.json").read_text())["commit"], want)
+                    self.assertEqual(json.loads((pointer / "review_guide.json").read_text()), GUIDE)
+                    self.assertIn("pointer=true", output)
 
 
 class KeptBundleTests(_ServiceCase):

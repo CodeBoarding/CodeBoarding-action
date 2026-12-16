@@ -796,6 +796,9 @@ runs:
         CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
         GUIDE_STATE: ${{ runner.temp }}/codeboarding-review/head-pointer
         STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
+        # A head analysis reused unchanged stages nothing; its stored metadata names it instead.
+        HEAD_FOUND: ${{ runner.temp }}/codeboarding-review/head-found
+        CURRENT: ${{ steps.review_analyze.outputs.current }}
         REPOSITORY: ${{ github.repository }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
@@ -836,14 +839,18 @@ runs:
           GIT_TOKEN="$GITHUB_TOKEN" fetch_commit "$REPOSITORY" "$previous" || echo '::notice::Previous commit unavailable'
         fi
         python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
-        # The pointer this run uploaded, now with the guide for the next push to continue from.
-        if [[ -f "$ARTIFACT_DIR/review_guide.json" && -f "$STAGE_DIR/head/metadata.json" ]]; then
+        # The pointer to this head, now with the guide for the next push to continue from.
+        head="$STAGE_DIR/head/metadata.json"
+        if [[ ! -f "$head" && "${CURRENT:-}" == true ]]; then head="$HEAD_FOUND/metadata.json"; fi
+        rm -rf "$STAGE_DIR/pointer"
+        if [[ -f "$ARTIFACT_DIR/review_guide.json" && -f "$head" ]]; then
           mkdir -p "$STAGE_DIR/pointer"
-          cp "$STAGE_DIR/head/metadata.json" "$ARTIFACT_DIR/review_guide.json" "$STAGE_DIR/pointer/"
+          cp "$head" "$ARTIFACT_DIR/review_guide.json" "$STAGE_DIR/pointer/"
+          echo "pointer=true" >> "$GITHUB_OUTPUT"
         fi
 
     - name: Keep the guide for this pull request's next run
-      if: steps.guard.outputs.is_fork != 'true' && steps.stage_head.outputs.store_name != '' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'
+      if: steps.guard.outputs.is_fork != 'true' && steps.remote_features.outputs.pointer == 'true' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
