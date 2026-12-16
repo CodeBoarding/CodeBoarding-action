@@ -446,7 +446,8 @@ runs:
       if: steps.guard.outputs.skip != 'true'
       shell: bash
       run: |
-        python -m pip install --disable-pip-version-check 'codeboarding==0.16.0'
+        # STAGING ONLY, never merge: engine main for #725 (incremental --depth-cap) until a release ships it.
+        python -m pip install --disable-pip-version-check 'codeboarding @ git+https://github.com/CodeBoarding/CodeBoarding@b71212bdf8e6d892c4292afeae6d2db14d42211c'
         # Fail here, with the reason, rather than mid-analysis with a traceback:
         # pinning a release does not pin what its dependencies resolve to. Run
         # the console script, not `python -c`, which would put the analyzed
