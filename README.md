@@ -114,7 +114,7 @@ The action requests 14-day retention for it; a repository or organisation policy
 
 Every analysis a run makes is stored as a workflow artifact named `codeboarding-base-<commit>-<tree>`, for the commit it describes and that commit's tree without the analysis files `sync` commits. A run hands Core the nearest stored analysis it may use, and Core brings it up to date: nothing to do when nothing changed, a replay when the depth changed, a regrouping when the CodeBoarding version or the model changed, otherwise an incremental update of the files that changed.
 
-Each review seeds the head analysis from this pull request's own previous run, so a run only covers the commits pushed since it; a small `codeboarding-warmstart-pr<N>` artifact points the next run at it and carries its latest review guide and last complete Flow review. With nothing to continue, the head starts from the merge base's analysis: the one stored for that commit, the analysis branch's entry for it, or the analysis of the base branch fewest files away from it, older or newer. Only when there is none is the base built from scratch, once: a second review that needs the same base waits for the first one's job instead: it takes the base when that job has stored it, fails with a link to that run when it failed, and builds the base itself only when that run was cancelled or timed out. Sync continues from the analysis branch's latest entry, or from a stored analysis of the same files grown from it, such as a pull request's head after a squash merge. A run that fails keeps its static analysis briefly, so the next one starting from scratch does not redo it. `fresh_analysis: true` reuses nothing.
+Each review seeds the head analysis from this pull request's own previous run, so a run only covers the commits pushed since it; a small `codeboarding-warmstart-pr<N>` artifact points the next run at it and carries its latest review guide and latest usable Flow review. With nothing to continue, the head starts from the merge base's analysis: the one stored for that commit, the analysis branch's entry for it, or the analysis of the base branch fewest files away from it, older or newer. Only when there is none is the base built from scratch, once: a second review that needs the same base waits for the first one's job instead: it takes the base when that job has stored it, fails with a link to that run when it failed, and builds the base itself only when that run was cancelled or timed out. Sync continues from the analysis branch's latest entry, or from a stored analysis of the same files grown from it, such as a pull request's head after a squash merge. A run that fails keeps its static analysis briefly, so the next one starting from scratch does not redo it. `fresh_analysis: true` reuses nothing.
 
 A missing artifact, an expired one, or a token without `actions: read` all mean the run looks further, and at worst analyzes from scratch. Any other GitHub API error is retried once, and then fails the run rather than paying for an analysis from scratch. The token is `github_token`, even when the workflow also exports `GH_TOKEN`. Stored analyses are read only when the run that produced them worked on this repository's own code, so a fork cannot leave one behind for a later run to load. On GitHub Enterprise Server, where `actions/upload-artifact@v4` is unsupported, nothing is stored or reused and every review derives from the committed baseline.
 
@@ -181,7 +181,7 @@ tier name.
 
 The review guide is the exception to "directly": its code runs on CodeBoarding's service,
 so your key travels with that request, is used for that run and is neither stored nor logged.
-A provider the service cannot call, such as a custom base URL, LiteLLM or a self-hosted Ollama,
+A provider the service cannot call, such as a custom base URL, LiteLLM, Anthropic, Bedrock or Ollama,
 keeps its key on the runner: no guide is requested, and the run never falls back to
 CodeBoarding's model.
 
@@ -199,13 +199,15 @@ findings. The request body, the same xz-compressed bytes the service receives, i
 request does not fail the review.
 
 The `codeboarding-warmstart-pr<N>` pointer keeps two things for the next push, each on its own:
-the latest guide, and the last complete review (`ok`, with or without findings). A failed guide
-request keeps the guide before it, and a `partial` or `unchecked` review never replaces a complete
-one, so after an unchecked push the next one still continues from the earlier findings, while an
-`ok` review with no findings clears them. The next run sends the guide as `previous`, so the
-service repairs the journeys that changed, and the review as `previousWarnings`, so a finding keeps
-its ID while its consequence stays. Each goes with the diff from the commit it was made for, and
-only when it was made for this repository, this pull request and an earlier commit.
+the latest valid guide and the latest usable Flow review. A nonempty `partial` review supplies
+verified findings for reassessment. An empty `partial`, an `unchecked` review or a failed request
+preserves the earlier review. Only an `ok` review with no findings clears it. The current review
+artifact always reflects this run alone.
+
+The next run sends `previous` and `previousWarnings` with the diff since each was generated,
+only for this repository and pull request. A fresh analysis ignores both inputs but keeps them
+available if generation fails. After a rebase, or if the previous commit cannot be confirmed as
+an ancestor within the fetched history, the service reviews the current change from scratch.
 
 ### Providers
 

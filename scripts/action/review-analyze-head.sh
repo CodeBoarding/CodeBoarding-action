@@ -16,9 +16,9 @@ export BASE_DIGEST
 grown_from_base() { [ -n "$BASE_DIGEST" ] && [ "$(json_field "$1/metadata.json" base_digest)" = "$BASE_DIGEST" ]; }
 
 seed_source=base exact=false
+# Fresh analysis skips the graph seed but still needs the saved review if this request fails.
+fetch_stored "${WARMSTART_NAME:-}" "$pointer" || true
 if [ "${FRESH_ANALYSIS:-false}" != true ] && [ -n "${HEAD_NAME:-}" ]; then
-  # Fetched whichever analysis is taken: it also carries this pull request's last review guide.
-  fetch_stored "${WARMSTART_NAME:-}" "$pointer" || true
   if fetch_stored "$HEAD_NAME" "$found" && grown_from_base "$found"; then
     exact=true
   elif [ -d "$pointer" ] && grown_from_base "$pointer"; then

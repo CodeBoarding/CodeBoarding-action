@@ -409,22 +409,15 @@ class CredentialTests(unittest.TestCase):
                     "MODEL": "general",
                     "AGENT_MODEL": "analysis",
                 }
-                if provider == "aws_bedrock":
-                    env["AWS_BEDROCK_REGION"] = "eu-west-1"
-                    host = host.format(region="eu-west-1")
                 env[f"{provider.upper()}_BASE_URL"] = f"https://{host}/v1"
                 headers = remote_features.model_headers(env)
                 self.assertEqual(headers["x-llm-api-key"], "k")
                 self.assertEqual(headers["x-llm-model"], "analysis")
-                if provider == "aws_bedrock":
-                    self.assertEqual(headers["x-llm-region"], "eu-west-1")
 
     def test_key_is_unwrapped_the_way_the_analysis_reads_it(self):
-        bedrock = {"LLM": "aws_bedrock", "AWS_BEDROCK_REGION": "us-east-1"}
         for env, want in (
-            ({"LLM": "anthropic", "ANTHROPIC_API_KEY": ' ANTHROPIC_API_KEY="sk-ant-test"\n'}, "sk-ant-test"),
             ({"LLM": "openai", "OPENAI_API_KEY": "'sk-test'"}, "sk-test"),
-            ({**bedrock, "AWS_BEDROCK_API_KEY": "AWS_BEARER_TOKEN_BEDROCK=abc="}, "abc="),
+            ({"LLM": "openai", "OPENAI_API_KEY": "OPENAI_API_KEY=abc="}, "abc="),
         ):
             with self.subTest(llm=env["LLM"]):
                 self.assertEqual(remote_features.model_headers(env)["x-llm-api-key"], want)
@@ -434,7 +427,10 @@ class CredentialTests(unittest.TestCase):
             {"LLM": "litellm", "LITELLM_API_KEY": "k"},
             {"LLM": "ollama", "OLLAMA_API_KEY": "k", "OLLAMA_BASE_URL": "http://10.0.0.5:11434"},
             {"LLM": "openai", "OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "https://gateway.corp/v1"},
-            {"LLM": "anthropic"},
+            {"LLM": "anthropic", "ANTHROPIC_API_KEY": "k"},
+            {"LLM": "aws_bedrock", "AWS_BEDROCK_API_KEY": "k"},
+            {"LLM": "ollama", "OLLAMA_API_KEY": "k"},
+            {"LLM": "openai"},
         ):
             self.assertEqual(remote_features.model_headers(env), {"x-llm-provider": env["LLM"]})
 
@@ -566,7 +562,7 @@ class EndpointTests(_ServiceCase):
 
 
 class WarmstartTests(unittest.TestCase):
-    """The pointer's latest guide goes back as `previous` and its last complete Flow review as
+    """The pointer's latest guide goes back as `previous` and its latest usable Flow review as
     `previousWarnings`, independently, each with the push since the commit it was made for."""
 
     def setUp(self):
@@ -663,6 +659,21 @@ class WarmstartTests(unittest.TestCase):
                 if ctx is None:
                     self.assertIn("previous", body, "the guide does not depend on the warnings")
 
+    def test_fresh_analysis_reads_no_previous_context(self):
+        self.env["FRESH_ANALYSIS"] = "true"
+        self.assertEqual(set(self.sent()), {"version", "repo", "pr", "files"})
+
+    def test_divergent_push_omits_both_deltas(self):
+        git = ["git", "-C", str(self.checkout)]
+        subprocess.run([*git, "checkout", "-q", "--detach", self.base], check=True)
+        subprocess.run(
+            [*git, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-qm", "rebased"], check=True
+        )
+        head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        body = self.sent(ctx={**self.ctx, "head": head})
+        self.assertNotIn("previous", body)
+        self.assertNotIn("previousWarnings", body)
+
     def test_without_saved_state_or_room_both_are_left_out(self):
         empty = json.loads(lzma.decompress(remote_features.guide_request(self.ctx, self.inputs, self.env)))
         self.assertEqual(set(empty), {"version", "repo", "pr", "files"})
@@ -685,32 +696,33 @@ class WarmstartTests(unittest.TestCase):
         self.assertIn("out/pointer", kept)
         self.assertIn("overwrite: true", kept)
         order = list(steps)
-        self.assertLess(
-            order.index("Point this pull request's next run at it"),
-            order.index("Generate review journeys and Flow review"),
-        )
+        self.assertEqual(action.count("name: ${{ steps.state.outputs.warmstart_name }}"), 1)
         self.assertLess(
             order.index("Generate review journeys and Flow review"),
             order.index("Keep the guide for this pull request's next run"),
         )
 
     def test_the_pointer_is_staged_whether_the_head_was_stored_or_reused(self):
-        last = {**SAVED_GUIDE, "headSha": "L"}
+        last = self.guide
+        new = {**last, "headSha": self.head}
         for case, staged, current, made, want in (
-            ("stored this run", True, "", True, ("staged", SAVED_GUIDE)),
-            ("reused unchanged", False, "true", True, ("found", SAVED_GUIDE)),
+            ("stored this run", True, "", new, ("staged", new)),
+            ("reused unchanged", False, "true", new, ("found", new)),
             ("guide request failed", True, "", False, ("staged", last)),
-            ("not analysed", False, "", True, None),
+            ("missing provenance", True, "", {**new, "provenance": None}, ("staged", last)),
+            ("wrong commit", True, "", {**new, "headSha": self.base}, ("staged", last)),
+            ("not analysed", False, "", new, None),
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 for name in ("out/head", "found", "artifact", "state"):
                     (root / name).mkdir(parents=True)
+                (root / "artifact/metadata.json").write_text(json.dumps({"head_sha": self.head}))
                 if staged:
                     (root / "out/head/metadata.json").write_text('{"commit": "staged"}')
                 (root / "found/metadata.json").write_text('{"commit": "found"}')
                 if made:
-                    (root / "artifact/review_guide.json").write_text(json.dumps(SAVED_GUIDE))
+                    (root / "artifact/review_guide.json").write_text(json.dumps(made))
                 (root / "state/review_guide.json").write_text(json.dumps(last))
                 _run_step(
                     GUIDE_STATE=str(root / "state"),
@@ -797,22 +809,28 @@ class PushChainTests(unittest.TestCase):
             "GITHUB_TOKEN": "ghs_run",
             "RUNNER_TEMP": str(run),
             "GUIDE_STATE": str(state),
+            "STAGE_DIR": str(out),
+            "GITHUB_OUTPUT": str(run / "output"),
         }
-        # The step's shell block runs remote_features.py here (in-process, so the stubs apply), then
-        # stages the pointer; it runs below without a service URL, so only its staging part acts.
         with mock.patch("builtins.print"):
             remote_features.main(env)
-        _run_step(
-            **{k: v for k, v in env.items() if k != "CLOSED_FUNCTIONS_URL"},
-            STAGE_DIR=str(out),
-            HEAD_FOUND=str(run / "found"),
-            CURRENT="",
-            GITHUB_OUTPUT=str(run / "output"),
-        )
         self.pointer = {p.name: p.read_text() for p in (out / "pointer").iterdir()}
         [body] = sent
         files = {p.name: json.loads(p.read_text()) for p in artifact.glob("*.json")}
         return body, files, {k: json.loads(v) for k, v in self.pointer.items()}
+
+    def test_partial_findings_survive_an_empty_partial_review(self):
+        partial = {**FLOW_REVIEW, "status": "partial", "issues": ["incomplete_diff"]}
+        _, files, pointer = self.push(0, partial)
+        saved = files["warnings.json"]
+        self.assertEqual(pointer["warnings.json"], saved)
+        body, files, pointer = self.push(1, {**partial, "findings": []})
+        self.assertEqual(body["previousWarnings"]["warnings"], saved)
+        self.assertEqual(files["warnings.json"]["findings"], [])
+        self.assertEqual(pointer["warnings.json"], saved)
+        body, _, _ = self.push(2, FLOW_REVIEW)
+        self.assertEqual(body["previousWarnings"]["from"], self.shas[0])
+        self.assertEqual(body["previous"]["from"], self.shas[1])
 
     def test_a_good_review_survives_an_unchecked_one_and_an_empty_one_clears_it(self):
         A, B, C, D = self.shas

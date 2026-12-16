@@ -8,8 +8,8 @@ repository, pull request and head it describes (see save_guide). The request, ex
 as closed/bundle.json.xz, so a guide can be generated again from the same inputs.
 
 This pull request's warmstart pointer (GUIDE_STATE) keeps two things from earlier pushes, each on its
-own: the latest guide, and the last complete Flow review (status `ok`, with or without findings), which a
-partial or unchecked review never replaces. The request sends them independently, each with the diff
+own: the latest guide and the latest complete review or nonempty partial review.
+The request sends them independently, each with the diff
 from the commit it was made for: the guide as `previous`, so the service can repair the journeys, and
 the review as `previousWarnings`, so findings keep their IDs. Each is sent only when it answers for this
 repository and this pull request, and was made for an earlier commit than this head.
@@ -69,6 +69,7 @@ import lzma
 import os
 import pickle
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -91,11 +92,8 @@ MAX_FILES = 300
 MAX_FILE_BYTES = 300_000
 # Fixed hosts matching closed_functions/llm.py; never supplied by a remote service.
 PROVIDER_HOSTS = {
-    "ollama": "ollama.com",
     "openrouter": "openrouter.ai",
     "openai": "api.openai.com",
-    "anthropic": "api.anthropic.com",
-    "aws_bedrock": "bedrock-runtime.{region}.amazonaws.com",
     "google": "generativelanguage.googleapis.com",
     "cerebras": "api.cerebras.ai",
     "deepseek": "api.deepseek.com",
@@ -550,13 +548,9 @@ def model_headers(env: dict) -> dict[str, str]:
     key = _api_key(env, llm)
     base_url = env.get(f"{llm.upper()}_BASE_URL", "").strip()
     host = PROVIDER_HOSTS.get(llm)
-    if host and llm == "aws_bedrock":
-        host = host.format(region=env.get("AWS_BEDROCK_REGION", "").strip())
     if not key or not host or (base_url and urlparse(base_url).hostname != host):
         return {"x-llm-provider": llm}
     headers = {"x-llm-api-key": key, "x-llm-provider": llm}
-    if env.get(f"{llm.upper()}_REGION", "").strip():
-        headers["x-llm-region"] = env[f"{llm.upper()}_REGION"].strip()
     # The analysis's own order, so a run's remote features use its analysis model.
     model = env.get("AGENT_MODEL", "").strip() or env.get("MODEL", "").strip()
     if model:
@@ -605,13 +599,13 @@ def _post(url: str, body: bytes, headers: dict[str, str], timeout: int = 600) ->
         raise RuntimeError(reason) from error
 
 
-def _encode(body: dict, max_json_bytes: int, what: str = "bundle", preset: int = 9 | lzma.PRESET_EXTREME) -> bytes:
+def _encode(body: dict, max_json_bytes: int, what: str = "bundle") -> bytes:
     """The request as sent, xz-compressed JSON, or TooLarge when it is over either of the service's
     limits. The JSON is measured before compressing it, which is the slow part, and it is compressed once."""
     text = json.dumps(body).encode()
     if len(text) > max_json_bytes:
         raise TooLarge(f"its {what} is {len(text) / 1e6:.0f} MB of JSON, over the service's limit")
-    data = lzma.compress(text, preset=preset)
+    data = lzma.compress(text, preset=9 | lzma.PRESET_EXTREME)
     if len(data) > MAX_COMPRESSED_BYTES:
         message = f"its {what} is {len(data) / 1e6:.1f} MB compressed, over the service's limit"
         raise TooLarge(message, fits=len(text) * MAX_COMPRESSED_BYTES // len(data))
@@ -625,80 +619,90 @@ def _delta(env: dict, old: str, head: str) -> str:
         + ["--stat", "-p", "-U2", old, head, "--"],
         stderr=subprocess.DEVNULL,
     )
-    return delta.decode(errors="replace")[:MAX_DELTA_CHARS]
+    # One extra character lets the service distinguish an exact fit from a clipped push.
+    return delta.decode(errors="replace")[: MAX_DELTA_CHARS + 1]
 
 
-def _saved(env: dict, name: str):
-    """A file from this pull request's warmstart pointer (GUIDE_STATE), or None when there is none."""
-    path = Path(env.get("GUIDE_STATE") or "") / name
-    return json.loads(path.read_text()) if env.get("GUIDE_STATE") and path.is_file() else None
-
-
-def _earlier(old, head) -> bool:
-    return isinstance(old, str) and bool(SHA.fullmatch(old)) and bool(SHA.fullmatch(head or "")) and old != head
-
-
-def previous_guide(ctx: dict, env: dict) -> dict | None:
-    """This pull request's latest guide of an earlier push, from its pointer, with the diff pushed since
-    the commit it was made for: `{from, to, guide, delta}`, the guide unchanged. None when there is none,
-    it does not answer for this repository and this pull request, or it was made for this head. The
-    pointer's own metadata is not consulted: it can describe a head analysis another pull request
-    stored, and its artifact is already this pull request's."""
-    guide = _saved(env, GUIDE_NAME)
-    if guide is None:
+def _usable(path: Path, ctx: dict) -> dict | None:
+    """Only store history we would send back for this repository and pull request."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
         return None
-    old, source = guide.get("headSha"), guide.get("provenance") or {}
-    if not (
-        _earlier(old, ctx["head"])
-        and guide.get("version") == 3
-        and source.get("repo") == ctx["repo"]
-        and source.get("pr") == ctx["pr"]
-    ):
-        print("::notice::The previous guide does not answer for this pull request; requesting a fresh guide")
+    if not isinstance(data, dict) or not isinstance(data.get("headSha"), str) or not SHA.fullmatch(data["headSha"]):
         return None
-    return {"from": old, "to": ctx["head"], "guide": guide, "delta": _delta(env, old, ctx["head"])}
+    source = data
+    if path.name == GUIDE_NAME:
+        if data.get("version") != 3 or not isinstance(data.get("journeys"), list):
+            return None
+        source = data.get("provenance")
+    else:
+        findings, issues = data.get("findings"), data.get("issues")
+        if not isinstance(findings, list) or not isinstance(issues, list):
+            return None
+        if data.get("status") == "partial":
+            if not issues or not findings:
+                return None
+        elif data.get("status") != "ok" or issues:
+            return None
+    if not isinstance(source, dict) or type(source.get("pr")) is not int:
+        return None
+    return data if (source.get("repo"), source["pr"]) == (ctx["repo"], ctx["pr"]) else None
 
 
-def previous_warnings(ctx: dict, env: dict) -> dict | None:
-    """This pull request's last complete Flow review (status ok, empty or not), from its pointer, with the
-    diff pushed since the commit it reviewed: `{from, to, delta, warnings}`, the saved object unchanged.
-    It can be older than the previous guide: a partial or unchecked review never replaces it. None when
-    there is none, it does not answer for this repository and this pull request, or it reviewed this
-    head."""
-    warnings = _saved(env, WARNINGS_NAME)
-    if warnings is None:
-        return None
-    old = warnings.get("headSha")
-    if not (
-        _earlier(old, ctx["head"])
-        and warnings.get("repo") == ctx["repo"]
-        and warnings.get("pr") == ctx["pr"]
-        and warnings.get("status") == "ok"
-        and isinstance(warnings.get("findings"), list)
-    ):
-        print("::notice::The previous warnings do not answer for this pull request; reviewing afresh")
-        return None
-    return {"from": old, "to": ctx["head"], "delta": _delta(env, old, ctx["head"]), "warnings": warnings}
+def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
+    stage = Path(env["STAGE_DIR"])
+    metadata = stage / "head/metadata.json"
+    if not metadata.is_file() and env.get("CURRENT") == "true":
+        metadata = Path(env["HEAD_FOUND"]) / "metadata.json"
+    if not metadata.is_file():
+        return
+    pointer = stage / "pointer"
+    pointer.mkdir(exist_ok=True)
+    shutil.copyfile(metadata, pointer / "metadata.json")
+    for name in (GUIDE_NAME, WARNINGS_NAME):
+        current = _usable(artifact / name, ctx)
+        if not current or current["headSha"] != ctx["head"]:
+            current = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+        if current:
+            (pointer / name).write_text(json.dumps(current))
+        else:
+            (pointer / name).unlink(missing_ok=True)
+    with open(env["GITHUB_OUTPUT"], "a") as output:
+        print("pointer=true", file=output)
 
 
 def guide_request(ctx: dict, inputs: dict[str, str], env: dict) -> bytes:
-    """The review guide's request, compressed once, with the previous guide and the previous complete
+    """The review guide's request, compressed once, with the previous guide and the previous
     warnings when each is usable, independently. Without both when they do not fit; TooLarge when even the
     request without them does not fit."""
     body = {"version": 1, "repo": ctx["repo"], "pr": ctx["pr"], "files": inputs}
     extra = {}
-    for key, read, what in (
-        ("previous", previous_guide, "guide"),
-        ("previousWarnings", previous_warnings, "warnings"),
-    ):
-        try:
-            found = read(ctx, env)
-        except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.CalledProcessError) as error:
-            print(f"::notice::Previous {what} unusable ({type(error).__name__}); leaving them out")
+    if env.get("FRESH_ANALYSIS") == "true" or not env.get("GUIDE_STATE") or not SHA.fullmatch(ctx["head"] or ""):
+        return _encode(body, MAX_FEATURE_JSON_BYTES)
+    deltas = {}
+    for key, name, what in (("previous", GUIDE_NAME, "guide"), ("previousWarnings", WARNINGS_NAME, "warnings")):
+        saved = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+        if not saved:
             continue
-        if found:
-            print(f"Journey analysis: continuing from the {what} of {found['from'][:7]}.")
-            extra[key] = found
+        old, head = saved["headSha"], ctx["head"]
+        if old == head:
+            print(f"Journey analysis: regenerating {what} for the same head.")
+            continue
+        if old not in deltas:
+            try:
+                subprocess.run(
+                    ["git", "-C", env["CHECKOUT_DIR"], "merge-base", "--is-ancestor", old, head],
+                    check=True,
+                    stderr=subprocess.DEVNULL,
+                )
+                deltas[old] = _delta(env, old, head)
+            except (OSError, subprocess.CalledProcessError):
+                print(f"::notice::Cannot confirm history from {old[:7]} or read its diff; reviewing afresh")
+                deltas[old] = None
+        if deltas[old] is not None:
+            print(f"Journey analysis: continuing from the {what} of {old[:7]}.")
+            extra[key] = {"from": old, "to": head, what: saved, "delta": deltas[old]}
     if extra:
         try:
             return _encode({**body, **extra}, MAX_FEATURE_JSON_BYTES)
@@ -774,6 +778,7 @@ def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Pat
 
 def main(env: dict | None = None) -> int:
     env = dict(os.environ if env is None else env)
+    ctx = None
     try:
         artifact = Path(env["ARTIFACT_DIR"])
         metadata = json.loads((artifact / "metadata.json").read_text())
@@ -803,6 +808,12 @@ def main(env: dict | None = None) -> int:
         run_review_guide(service_url, data, headers, artifact)
     except Exception as error:  # never fail the review over the guide
         print(f"::warning::Requesting the review guide failed: {type(error).__name__}: {error}")
+    finally:
+        if env.get("STAGE_DIR") and ctx:
+            try:
+                _stage_pointer(ctx, env, artifact)
+            except (OSError, ValueError, KeyError) as error:
+                print(f"::notice::Could not stage review history ({type(error).__name__})")
     return 0
 
 

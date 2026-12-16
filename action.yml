@@ -744,17 +744,6 @@ runs:
         overwrite: true
         if-no-files-found: ignore
 
-    - name: Point this pull request's next run at it
-      if: steps.guard.outputs.is_fork != 'true' && steps.stage_head.outputs.store_name != '' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'
-      continue-on-error: true
-      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-      with:
-        name: ${{ steps.state.outputs.warmstart_name }}
-        path: ${{ runner.temp }}/cb-state/${{ github.action }}/out/head/metadata.json
-        retention-days: ${{ inputs.warmstart_retention_days }}
-        overwrite: true
-        if-no-files-found: ignore
-
     - name: Render review diagram
       id: review_render
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
@@ -789,11 +778,10 @@ runs:
 
     # After the artifact holds the analysis and before it is uploaded: the guide is one more
     # file in it. Uses production by default; an empty URL disables it. It never fails the run.
-    # The latest guide and last complete Flow review of this pull request ride on its pointer
-    # (see the upload below).
+    # Stage one pointer after the request, even when the guide is disabled or unavailable.
     - name: Generate review journeys and Flow review
       id: remote_features
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && inputs.review_guide_url != ''
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
       continue-on-error: true
       shell: bash
       env:
@@ -804,6 +792,8 @@ runs:
         HEAD_FOUND: ${{ runner.temp }}/codeboarding-review/head-found
         CURRENT: ${{ steps.review_analyze.outputs.current }}
         REPOSITORY: ${{ github.repository }}
+        HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
+        FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
         HEAD_ANALYSIS_PATH: ${{ steps.review_analyze.outputs.analysis_path }}
@@ -814,9 +804,6 @@ runs:
         LLM: ${{ inputs.llm }}
         MODEL: ${{ inputs.model }}
         AGENT_MODEL: ${{ inputs.agent_model }}
-        ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
-        AWS_BEDROCK_API_KEY: ${{ inputs.aws_bedrock_api_key }}
-        AWS_BEDROCK_REGION: ${{ inputs.aws_bedrock_region }}
         CEREBRAS_API_KEY: ${{ inputs.cerebras_api_key }}
         DEEPSEEK_API_KEY: ${{ inputs.deepseek_api_key }}
         DEEPSEEK_BASE_URL: ${{ inputs.deepseek_base_url }}
@@ -825,8 +812,6 @@ runs:
         GOOGLE_API_KEY: ${{ inputs.google_api_key }}
         KIMI_API_KEY: ${{ inputs.kimi_api_key }}
         KIMI_BASE_URL: ${{ inputs.kimi_base_url }}
-        OLLAMA_API_KEY: ${{ inputs.ollama_api_key }}
-        OLLAMA_BASE_URL: ${{ inputs.ollama_base_url }}
         OPENAI_API_KEY: ${{ inputs.openai_api_key }}
         OPENAI_BASE_URL: ${{ inputs.openai_base_url }}
         OPENROUTER_API_KEY: ${{ inputs.openrouter_api_key }}
@@ -838,32 +823,13 @@ runs:
         VERCEL_BASE_URL: ${{ inputs.vercel_base_url }}
       run: |
         source "$GITHUB_ACTION_PATH/scripts/action/analysis-state.sh"
-        # The commits the saved guide and the saved warnings were made for, which can differ.
-        for saved in review_guide.json warnings.json; do
-          previous="$(json_field "$GUIDE_STATE/$saved" headSha)"
-          if [[ "$previous" =~ ^[0-9a-f]{40}$ ]]; then
-            GIT_TOKEN="$GITHUB_TOKEN" fetch_commit "$REPOSITORY" "$previous" || echo "::notice::The commit of the previous $saved is unavailable"
-          fi
-        done
-        python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
-        # The pointer to this head, for the next push to continue from. It keeps, each on its own,
-        # the latest guide (this run's, else the saved one) and the last complete Flow review (this
-        # run's when its status is ok, else the saved one): a partial or unchecked review never
-        # replaces a complete one.
-        head="$STAGE_DIR/head/metadata.json"
-        if [[ ! -f "$head" && "${CURRENT:-}" == true ]]; then head="$HEAD_FOUND/metadata.json"; fi
-        guide="$ARTIFACT_DIR/review_guide.json"
-        [[ -f "$guide" ]] || guide="$GUIDE_STATE/review_guide.json"
-        warnings="$ARTIFACT_DIR/warnings.json"
-        [[ "$(json_field "$warnings" status)" == ok ]] || warnings="$GUIDE_STATE/warnings.json"
-        rm -rf "$STAGE_DIR/pointer"
-        if [[ -f "$head" ]] && [[ -f "$guide" || -f "$warnings" ]]; then
-          mkdir -p "$STAGE_DIR/pointer"
-          cp "$head" "$STAGE_DIR/pointer/metadata.json"
-          [[ ! -f "$guide" ]] || cp "$guide" "$STAGE_DIR/pointer/review_guide.json"
-          [[ ! -f "$warnings" ]] || cp "$warnings" "$STAGE_DIR/pointer/warnings.json"
-          echo "pointer=true" >> "$GITHUB_OUTPUT"
+        # Deepen the shallow checkout before checking whether saved commits are ancestors.
+        if [[ "${FRESH_ANALYSIS:-false}" != true && -n "$CLOSED_FUNCTIONS_URL" && ( -f "$GUIDE_STATE/review_guide.json" || -f "$GUIDE_STATE/warnings.json" ) ]] &&
+           [[ "$(git -C "$CHECKOUT_DIR" rev-parse --is-shallow-repository)" == true ]]; then
+          git -C "$CHECKOUT_DIR" -c "$(GIT_TOKEN="$GITHUB_TOKEN" git_auth)" fetch --depth=65 "${GITHUB_SERVER_URL%/}/${REPOSITORY}.git" "$HEAD_SHA" ||
+            echo "::notice::Could not deepen history; only proven ancestors will be used"
         fi
+        python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
 
     - name: Keep the guide for this pull request's next run
       if: steps.guard.outputs.is_fork != 'true' && steps.remote_features.outputs.pointer == 'true' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'
