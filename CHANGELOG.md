@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.21.0](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.20.0...v1.21.0) (2026-12-16)
+
+
+### Features
+
+* report failed runs to PostHog and say why the relay failed ([#192](https://github.com/CodeBoarding/CodeBoarding-action/issues/192)) ([7b81f93](https://github.com/CodeBoarding/CodeBoarding-action/commit/7b81f9399591a1900f641843fae531a5fd5921da))
+* store every analysis by commit and tree, and let Core reuse it ([#195](https://github.com/CodeBoarding/CodeBoarding-action/issues/195)) ([1242b7b](https://github.com/CodeBoarding/CodeBoarding-action/commit/1242b7b8e7b6fe47c140f37b56aac61a063e6404))
+
+
+### Bug Fixes
+
+* refuse to run when CodeBoarding steps use different depth_cap ([#188](https://github.com/CodeBoarding/CodeBoarding-action/issues/188)) ([0e50105](https://github.com/CodeBoarding/CodeBoarding-action/commit/0e50105074db8cf7f48b022ab5b9b317cb81f87c))
+* update CodeBoarding dependency to 0.16.1 ([#203](https://github.com/CodeBoarding/CodeBoarding-action/issues/203)) ([327daaa](https://github.com/CodeBoarding/CodeBoarding-action/commit/327daaad1e9dde72752b6958a8786ec912afcf05))
+
 ## [1.20.0](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.19.2...v1.20.0) (2026-12-07)
 
 
