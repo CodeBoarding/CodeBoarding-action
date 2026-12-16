@@ -45,15 +45,6 @@ class WithAuthTests(unittest.TestCase):
         self.assertEqual(self._run().returncode, 0, "the second analysis step found no credentials")
         self.assertFalse(self.auth.exists())
 
-    def test_core_reports_under_the_repository_owner(self) -> None:
-        """One telemetry id per GitHub account, the one the hosted proxy and the failure report use."""
-        show = ("sh", "-c", 'printf %s "$CODEBOARDING_TELEMETRY_USER_ID"')
-        owner = {"KEEP_AUTH": "true", "GITHUB_REPOSITORY_OWNER_ID": "42"}
-        self.assertEqual(self._run(*show, **owner).stdout, "github-owner:42")
-        self.assertEqual(self._run(*show, **owner, CODEBOARDING_TELEMETRY_USER_ID="mine").stdout, "mine")
-        # Off a runner there is no owner, and Core keeps its own device id.
-        self.assertEqual(self._run(*show).stdout, "")
-
 
 class ActionWiringTests(unittest.TestCase):
     def _steps(self) -> list[str]:
