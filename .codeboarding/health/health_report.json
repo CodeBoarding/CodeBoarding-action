@@ -1,14 +1,14 @@
 {
   "repository_name": ".codeboarding-target",
-  "timestamp": "2026-12-08T09:22:11.342635+00:00",
-  "overall_score": 0.9997109826589595,
+  "timestamp": "2026-12-16T21:51:38.490770+00:00",
+  "overall_score": 0.9988700564971752,
   "check_summaries": [
     {
       "check_name": "function_size",
       "description": "Checks that functions/methods do not exceed line count thresholds",
       "languages": [],
       "check_type": "standard",
-      "total_entities_checked": 172,
+      "total_entities_checked": 175,
       "findings_count": 0,
       "warning_count": 0,
       "score": 1.0,
@@ -28,16 +28,23 @@
       "description": "Detects unused imports, variables, functions, and dead code via LSP diagnostics",
       "languages": [],
       "check_type": "standard",
-      "total_entities_checked": 1,
-      "findings_count": 1,
+      "total_entities_checked": 2,
+      "findings_count": 2,
       "warning_count": 0,
-      "score": 0.95,
+      "score": 0.9,
       "finding_groups": [
         {
           "severity": "info",
           "threshold": 0,
           "description": "Variables declared but never used",
           "entities": [
+            {
+              "entity_name": "[unused_variable] \"_format\" is not accessed",
+              "file_path": "scripts/oidc_relay.py",
+              "line_start": 128,
+              "line_end": 128,
+              "metric_value": 0.0
+            },
             {
               "entity_name": "[unused_variable] \"_args\" is not accessed",
               "file_path": "scripts/problem_history.py",
@@ -51,6 +58,12 @@
     }
   ],
   "file_summaries": [
+    {
+      "file_path": "scripts/oidc_relay.py",
+      "total_findings": 1,
+      "warning_findings": 0,
+      "composite_risk_score": 10.0
+    },
     {
       "file_path": "scripts/problem_history.py",
       "total_findings": 1,
