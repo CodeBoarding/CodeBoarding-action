@@ -572,6 +572,14 @@ class WarmstartTests(unittest.TestCase):
         self.assertIn("-previous\n+current", previous["delta"])
         self.assertNotIn("base", previous["delta"].split("@@")[-1])
 
+    def test_a_guide_carried_past_a_failed_push_diffs_from_its_own_commit(self):
+        # The push to self.old got no guide, so its pointer kept the one made for self.base.
+        guide = {**self.guide, "headSha": self.base}
+        previous = self.sent(guide=guide)["previous"]
+        self.assertEqual((previous["from"], previous["to"]), (self.base, self.head))
+        self.assertEqual(previous["guide"], guide)
+        self.assertIn("-base\n+current", previous["delta"])
+
     def test_a_guide_that_does_not_answer_for_this_push_is_not_sent(self):
         source = self.guide["provenance"]
         for case, change in {
@@ -579,7 +587,6 @@ class WarmstartTests(unittest.TestCase):
             "another repository": {"guide": {**self.guide, "provenance": {**source, "repo": "o/other"}}},
             "a guide of another pull request": {"guide": {**self.guide, "provenance": {**source, "pr": 8}}},
             "a pointer of another pull request": {"pointer": {**self.pointer, "pr_number": "8"}},
-            "a pointer naming another commit": {"pointer": {**self.pointer, "commit": self.base}},
             "this head again": {
                 "guide": {**self.guide, "headSha": self.head},
                 "pointer": {**self.pointer, "commit": self.head},
@@ -635,10 +642,12 @@ class WarmstartTests(unittest.TestCase):
         script = "\n".join(
             line[8:] for line in lines[: next(i for i, l in enumerate(lines) if not l.startswith("        "))]
         )
-        for case, staged, current, want in (
-            ("stored this run", True, "", "staged"),
-            ("reused unchanged", False, "true", "found"),
-            ("not analysed", False, "", None),
+        last = {**GUIDE, "headSha": "L"}
+        for case, staged, current, made, want in (
+            ("stored this run", True, "", True, ("staged", GUIDE)),
+            ("reused unchanged", False, "true", True, ("found", GUIDE)),
+            ("guide request failed", True, "", False, ("staged", last)),
+            ("not analysed", False, "", True, None),
         ):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -648,7 +657,9 @@ class WarmstartTests(unittest.TestCase):
                     (root / "out/head/metadata.json").write_text('{"commit": "staged"}')
                 (root / "found/metadata.json").write_text('{"commit": "found"}')
                 (root / "artifact/metadata.json").write_text('{"head_sha": "H"}')
-                (root / "artifact/review_guide.json").write_text(json.dumps(GUIDE))
+                if made:
+                    (root / "artifact/review_guide.json").write_text(json.dumps(GUIDE))
+                (root / "state/review_guide.json").write_text(json.dumps(last))
                 env = {
                     **os.environ,
                     "GITHUB_ACTION_PATH": str(_SCRIPT.parent.parent),
@@ -669,8 +680,8 @@ class WarmstartTests(unittest.TestCase):
                     self.assertFalse(pointer.exists())
                     self.assertNotIn("pointer=true", output)
                 else:
-                    self.assertEqual(json.loads((pointer / "metadata.json").read_text())["commit"], want)
-                    self.assertEqual(json.loads((pointer / "review_guide.json").read_text()), GUIDE)
+                    self.assertEqual(json.loads((pointer / "metadata.json").read_text())["commit"], want[0])
+                    self.assertEqual(json.loads((pointer / "review_guide.json").read_text()), want[1])
                     self.assertIn("pointer=true", output)
 
 

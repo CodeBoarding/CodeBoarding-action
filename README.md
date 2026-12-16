@@ -198,8 +198,9 @@ request does not fail the review.
 
 On a later push the guide travels with the `codeboarding-warmstart-pr<N>` pointer, and the next
 run sends it back with the diff pushed since, so the service repairs the journeys that changed and
-a finding keeps its ID while its consequence stays. It is sent only when it was made for this
-repository, this pull request and the commit the pointer names; otherwise the guide starts fresh.
+a finding keeps its ID while its consequence stays. When a push's guide request fails, its pointer
+keeps the last good guide, so the next push continues from that one. It is sent only when it was made
+for this repository, this pull request and an earlier commit; otherwise the guide starts fresh.
 
 ### Providers
 
