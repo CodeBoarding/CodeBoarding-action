@@ -15,6 +15,8 @@ import unittest
 from http.client import HTTPConnection, parse_headers
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 
@@ -248,11 +250,25 @@ class RelayFailureTests(unittest.TestCase):
             def log_message(self, *_args):
                 pass
 
+        refusals = []
+
+        def recording_urlopen(*args, **kwargs):
+            try:
+                return urlopen(*args, **kwargs)
+            except HTTPError as error:
+                refusals.append(error)
+                raise
+
         upstream = _Server(Upstream)
         upstream.start()
         self.addCleanup(upstream.close)
-        self.assertEqual(self._relay(upstream.url), [(429, refusal)])
+        with mock.patch.object(oidc_relay, "urlopen", recording_urlopen):
+            self.assertEqual(self._relay(upstream.url), [(429, refusal)])
         self.assertEqual(self.stderr.getvalue(), "")
+        # An unclosed refusal leaks its connection; only some Python versions warn about it, and
+        # then at garbage collection in the relay's thread, so check the response itself.
+        self.assertEqual(len(refusals), 1)
+        self.assertTrue(refusals[0].closed)
 
 
 def _closed_port_url() -> str:

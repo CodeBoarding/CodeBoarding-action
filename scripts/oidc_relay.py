@@ -171,7 +171,8 @@ class _RelayHandler(BaseHTTPRequestHandler):
                 with urlopen(request, timeout=self.config.upstream_timeout) as response:  # nosec B310 - proxy URL
                     status, answer, body = response.status, dict(response.headers.items()), response.read()
             except HTTPError as response:
-                status, answer, body = response.code, dict(response.headers.items()), response.read()
+                with response:  # the refusal holds the upstream connection open until closed
+                    status, answer, body = response.code, dict(response.headers.items()), response.read()
         except (RelayError, HTTPException, OSError) as exc:
             code = _failure_code(exc)
             message = f"CodeBoarding OIDC relay request failed: {_REASONS[code]}"
