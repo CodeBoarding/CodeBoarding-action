@@ -572,6 +572,10 @@ class WarmstartTests(unittest.TestCase):
         self.assertIn("-previous\n+current", previous["delta"])
         self.assertNotIn("base", previous["delta"].split("@@")[-1])
 
+    def test_a_pointer_reused_from_another_pull_request_still_sends_this_ones_guide(self):
+        # Two pull requests on one head share its stored analysis, and so its metadata's pr_number.
+        self.assertEqual(self.sent(pointer={**self.pointer, "pr_number": "8"})["previous"]["guide"], self.guide)
+
     def test_a_guide_carried_past_a_failed_push_diffs_from_its_own_commit(self):
         # The push to self.old got no guide, so its pointer kept the one made for self.base.
         guide = {**self.guide, "headSha": self.base}
@@ -586,7 +590,6 @@ class WarmstartTests(unittest.TestCase):
             "another pull request": {"ctx": {**self.ctx, "pr": 8}},
             "another repository": {"guide": {**self.guide, "provenance": {**source, "repo": "o/other"}}},
             "a guide of another pull request": {"guide": {**self.guide, "provenance": {**source, "pr": 8}}},
-            "a pointer of another pull request": {"pointer": {**self.pointer, "pr_number": "8"}},
             "this head again": {
                 "guide": {**self.guide, "headSha": self.head},
                 "pointer": {**self.pointer, "commit": self.head},
