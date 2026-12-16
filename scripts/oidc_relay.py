@@ -20,6 +20,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Mapping
@@ -42,12 +43,31 @@ _HOP_BY_HOP = {
 }
 
 
+# Why the relay answered a request itself, by the `code` of its 502 body. Core records that
+# body as the failure's message, so each reason is a fixed string: an exception's text can
+# hold a URL or a token.
+_REASONS = {
+    "oidc_mint_failed": "could not mint a GitHub OIDC token",
+    "license_unreadable": "could not read the CodeBoarding license",
+    "upstream_timeout": "the CodeBoarding proxy did not answer in time",
+    "upstream_unreachable": "could not reach the CodeBoarding proxy",
+    "upstream_incomplete": "the CodeBoarding proxy's answer was cut short",
+}
+
+
+class RelayError(RuntimeError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 @dataclass(frozen=True)
 class RelayConfig:
     upstream_base_url: str
     id_token_request_url: str
     id_token_request_token: str
     license_file: Path | None = None
+    upstream_timeout: float = 310
 
 
 def _with_audience(url: str) -> str:
@@ -68,11 +88,11 @@ def _mint_oidc_token(config: RelayConfig) -> str:
         with urlopen(request, timeout=15) as response:  # nosec B310 - GitHub runner URL
             payload = json.loads(response.read())
     except (HTTPError, URLError, OSError, ValueError) as exc:
-        raise RuntimeError("could not mint a GitHub OIDC token") from exc
+        raise RelayError("oidc_mint_failed", "could not mint a GitHub OIDC token") from exc
 
     token = payload.get("value") if isinstance(payload, dict) else None
     if not isinstance(token, str) or not token.strip():
-        raise RuntimeError("GitHub returned an empty OIDC token")
+        raise RelayError("oidc_mint_failed", "GitHub returned an empty OIDC token")
     return token.strip()
 
 
@@ -82,15 +102,24 @@ def _authorization(config: RelayConfig) -> str:
         try:
             license_key = config.license_file.read_text(encoding="utf-8").strip()
         except OSError as exc:
-            raise RuntimeError("could not read CodeBoarding license") from exc
+            raise RelayError("license_unreadable", "could not read CodeBoarding license") from exc
         if not license_key:
-            raise RuntimeError("CodeBoarding license is empty")
+            raise RelayError("license_unreadable", "CodeBoarding license is empty")
         token = f"{token}~codeboarding-license~{license_key}"
     return f"Bearer {token}"
 
 
 def _upstream_url(base_url: str, path: str) -> str:
     return base_url.rstrip("/") + (path if path.startswith("/") else f"/{path}")
+
+
+def _failure_code(exc: Exception) -> str:
+    if isinstance(exc, RelayError):
+        return exc.code
+    cause = getattr(exc, "reason", exc)  # urlopen wraps a connection's errors in URLError
+    if isinstance(cause, HTTPException):
+        return "upstream_incomplete"
+    return "upstream_timeout" if isinstance(cause, TimeoutError) else "upstream_unreachable"
 
 
 class _RelayHandler(BaseHTTPRequestHandler):
@@ -122,6 +151,9 @@ class _RelayHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _handle(self) -> None:
+        # Read first: a body left unread when the relay answers itself would be taken for
+        # the next request on this kept-alive connection.
+        data = self._request_body()
         try:
             headers = {
                 key: value
@@ -131,19 +163,23 @@ class _RelayHandler(BaseHTTPRequestHandler):
             headers["Authorization"] = _authorization(self.config)
             request = Request(
                 _upstream_url(self.config.upstream_base_url, self.path),
-                data=self._request_body(),
+                data=data,
                 headers=headers,
                 method=self.command,
             )
             try:
-                with urlopen(request, timeout=310) as response:  # nosec B310 - configured proxy URL
-                    self._send(response.status, dict(response.headers.items()), response.read())
+                with urlopen(request, timeout=self.config.upstream_timeout) as response:  # nosec B310 - proxy URL
+                    status, answer, body = response.status, dict(response.headers.items()), response.read()
             except HTTPError as response:
-                self._send(response.code, dict(response.headers.items()), response.read())
-        except (RuntimeError, URLError, OSError) as exc:
-            body = json.dumps({"error": {"message": "CodeBoarding OIDC relay request failed."}}).encode()
-            self._send(502, {"Content-Type": "application/json"}, body)
+                status, answer, body = response.code, dict(response.headers.items()), response.read()
+        except (RelayError, HTTPException, OSError) as exc:
+            code = _failure_code(exc)
+            message = f"CodeBoarding OIDC relay request failed: {_REASONS[code]}"
+            error = json.dumps({"error": {"message": message, "type": "oidc_relay", "code": code}}).encode()
+            self._send(502, {"Content-Type": "application/json"}, error)
             print(f"OIDC relay request failed: {exc}", file=sys.stderr)
+            return
+        self._send(status, answer, body)
 
     do_GET = _handle
     do_POST = _handle

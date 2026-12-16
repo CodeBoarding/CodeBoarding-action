@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
 import subprocess
@@ -24,9 +25,9 @@ class WithAuthTests(unittest.TestCase):
         (self.auth / "tier").write_text("byok", encoding="utf-8")
         (self.auth / "provider-name").write_text("openai", encoding="utf-8")
 
-    def _run(self, **extra: str) -> subprocess.CompletedProcess:
+    def _run(self, *command: str, **extra: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [str(WITH_AUTH), "true"],
+            [str(WITH_AUTH), *(command or ["true"])],
             env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(self.runner_temp), **extra},
             capture_output=True,
             text=True,
@@ -43,6 +44,15 @@ class WithAuthTests(unittest.TestCase):
         # The next step analyzes, then removes them.
         self.assertEqual(self._run().returncode, 0, "the second analysis step found no credentials")
         self.assertFalse(self.auth.exists())
+
+    def test_core_reports_under_the_repository_owner(self) -> None:
+        """One telemetry id per GitHub account, the one the hosted proxy and the failure report use."""
+        show = ("sh", "-c", 'printf %s "$CODEBOARDING_TELEMETRY_USER_ID"')
+        owner = {"KEEP_AUTH": "true", "GITHUB_REPOSITORY_OWNER_ID": "42"}
+        self.assertEqual(self._run(*show, **owner).stdout, "github-owner:42")
+        self.assertEqual(self._run(*show, **owner, CODEBOARDING_TELEMETRY_USER_ID="mine").stdout, "mine")
+        # Off a runner there is no owner, and Core keeps its own device id.
+        self.assertEqual(self._run(*show).stdout, "")
 
 
 class ActionWiringTests(unittest.TestCase):
@@ -72,6 +82,27 @@ class ActionWiringTests(unittest.TestCase):
         self.assertIn("clear-auth.sh", cleanup)
         self.assertIn("always()", cleanup)
         self.assertGreater(names.index("Remove analysis credentials"), names.index("Analyze pull request"))
+
+    def test_a_failed_or_cancelled_run_is_reported_after_the_credentials_are_gone(self) -> None:
+        steps = self._steps()
+        names = [s.splitlines()[0] for s in steps]
+        report = steps[names.index("Report the failed run to CodeBoarding")]
+        self.assertIn("if: (failure() || cancelled()) && steps.guard.outputs.skip != 'true'", report)
+        self.assertIn("continue-on-error: true", report)
+        self.assertIn('python -I "$GITHUB_ACTION_PATH/scripts/report_run_failure.py"', report)
+        self.assertGreater(
+            names.index("Report the failed run to CodeBoarding"), names.index("Remove analysis credentials")
+        )
+        # Each step by id, one line each: toJSON(steps) would print every step's outputs in the log.
+        lines = report.split("FAILED_STEPS: >-\n", 1)[1].splitlines()
+        failed_steps = list(itertools.takewhile(lambda line: line.startswith("          "), lines))
+        ids = set(re.findall(r"\n      id: (\w+)", ACTION))
+        self.assertGreaterEqual(len(failed_steps), 2)
+        for line in failed_steps:
+            match = re.fullmatch(r"          \$\{\{ steps\.(\w+)\.outcome == 'failure' && '(\w+)' \|\| '' \}\}", line)
+            self.assertIsNotNone(match, line)
+            self.assertEqual(match[1], match[2], line)
+            self.assertIn(match[1], ids, f"FAILED_STEPS names a step that does not exist: {match[1]}")
 
 
 if __name__ == "__main__":
