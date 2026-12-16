@@ -177,8 +177,8 @@ class _RelayHandler(BaseHTTPRequestHandler):
             code = _failure_code(exc)
             message = f"CodeBoarding OIDC relay request failed: {_REASONS[code]}"
             error = json.dumps({"error": {"message": message, "type": "oidc_relay", "code": code}}).encode()
+            print(f"OIDC relay request failed: {exc}", file=sys.stderr)  # before the answer the caller waits on
             self._send(502, {"Content-Type": "application/json"}, error)
-            print(f"OIDC relay request failed: {exc}", file=sys.stderr)
             return
         self._send(status, answer, body)
 
