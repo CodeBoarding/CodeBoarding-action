@@ -34,10 +34,10 @@ Core to compare, and it brings any analysis it is handed up to date.
 
 | Artifact | Contents | Retention | Read by |
 |---|---|---|---|
-| `codeboarding-review-<run>-<attempt>` | `analysis.json`, `health_report.json`, `metadata.json` | 14 days | the webview, humans |
+| `codeboarding-review-<run>-<attempt>` | `analysis.json`, `health_report.json`, `metadata.json`, and `review_guide.json` and `warnings.json` when the guide was generated | 14 days | the webview, humans |
 | `codeboarding-base-<commit>-<tree>` (sync's commit, a review's merge base) | the working directory: graph, pickle, fingerprint, `metadata.json` | 30 days, renewed while still referenced | any later run |
 | `codeboarding-base-<commit>-<tree>` (a review's head) | the same | **5 days**, `warmstart_retention_days` | that pull request's later runs, the sync of its squash merge |
-| `codeboarding-warmstart-pr<N>` | the head's `metadata.json`, a pointer to its newest head analysis, and that head's `review_guide.json` once the guide is generated | `warmstart_retention_days` | that pull request's next run |
+| `codeboarding-warmstart-pr<N>` | the head's `metadata.json`, a pointer to its newest head analysis, plus the pull request's latest `review_guide.json` and last complete (`ok`) `warnings.json`, each possibly from an earlier push | `warmstart_retention_days` | that pull request's next run |
 | `codeboarding-base-<commit>-<tree>-partial` | the static analysis of a sync or review base that failed, timed out or was cancelled, no graph | 3 days | the next run that builds that commit from scratch |
 | `codeboarding-building-<commit>` | a claim: this run is building that commit's base | 1 day | reviews and syncs that need the same base |
 

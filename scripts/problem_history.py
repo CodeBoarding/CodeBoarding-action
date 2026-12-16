@@ -2,7 +2,7 @@
 """Keep this repository's problem history on codeboarding/briefing, when the workflow opts in.
 
 Collects facts only: the issues and merged pull requests since the last update, and each merged pull
-request's Flow review (its review guide's `flowReview`) from its review artifact. POST /v1/briefing folds them into the current
+request's Flow review (warnings.json) from its review artifact. POST /v1/briefing folds them into the current
 ledger and returns the new one, which is committed as problems.json on an orphan branch that is never
 merged. Every rule about what counts as a problem, how urgent it is and whether it is fixed lives in the
 service. Nothing here fails the run.
@@ -66,10 +66,10 @@ MAX_OPEN_NUMBERS = 5000
 # Successful runs on a head commit whose artifacts are listed before giving up on its review.
 MAX_RUNS_PER_PR = 6
 MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
-# metadata.json is read from an artifact only up to this size, and review_guide.json up to the
-# service's response limit (MAX_RESPONSE_BYTES in licensing-aws remote_analysis/handler.py).
+# metadata.json is read from an artifact only up to this size, and warnings.json up to the service's
+# response limit (MAX_RESPONSE_BYTES in licensing-aws remote_analysis/handler.py), which bounds it.
 MAX_MEMBER_BYTES = 1024 * 1024
-MAX_GUIDE_BYTES = 6 * 1024 * 1024
+MAX_WARNINGS_BYTES = 6 * 1024 * 1024
 # The review artifact's retention-days in action.yml; an unread merge older than this has nothing left to find.
 REVIEW_RETENTION_DAYS = 14
 MAX_BODY_CHARS = 2000
@@ -540,17 +540,20 @@ def _member(z: zipfile.ZipFile, name: str, limit: int = MAX_MEMBER_BYTES):
     return json.loads(z.read(info))
 
 
-def read_flow_review(archive: bytes, pr: int) -> dict | None:
-    """The guide's `flowReview` from a review artifact, unchanged, when its metadata.json says it answers
-    for this pull request and the review was checked (`ok` or `partial`). A missing or unchecked review
-    is None: it says nothing about the change, so the pull request stays unread and is looked for again."""
+def read_flow_review(archive: bytes, repo: str, pr: int, sha: str) -> dict | None:
+    """A review artifact's warnings.json, unchanged, when it names this repository, pull request and
+    merged head commit, the artifact's metadata.json names this pull request, and the review was checked
+    (`ok` or `partial`). A missing or
+    unchecked review is None: it says nothing about the change, so the pull request stays unread and is
+    looked for again."""
     with zipfile.ZipFile(io.BytesIO(archive)) as z:
         meta = _member(z, "metadata.json")
         if not isinstance(meta, dict) or str(meta.get("pr_number")) != str(pr):
             return None
-        guide = _member(z, "review_guide.json", MAX_GUIDE_BYTES)
-    review = guide.get("flowReview") if isinstance(guide, dict) else None
+        review = _member(z, "warnings.json", MAX_WARNINGS_BYTES)
     if not isinstance(review, dict) or review.get("status") not in ("ok", "partial"):
+        return None
+    if (str(review.get("repo") or "").lower(), review.get("pr"), review.get("headSha")) != (repo.lower(), pr, sha):
         return None
     return review if isinstance(review.get("findings"), list) else None
 
@@ -576,7 +579,7 @@ def review_findings(gh: GitHub, repo: str, pr: int, sha: str) -> dict | None:
             if (artifact.get("size_in_bytes") or 0) > MAX_ARTIFACT_BYTES:
                 too_big = True
                 continue
-            review = read_flow_review(gh.download(artifact["archive_download_url"]), pr)
+            review = read_flow_review(gh.download(artifact["archive_download_url"]), repo, pr, sha)
             if review:
                 return review
     if too_big:

@@ -2,15 +2,17 @@
 """Ask the CodeBoarding service for a pull request's review guide, with its Flow review.
 
 Runs after the review analysis, and nothing here fails the run. POST /v1/review-guide answers with
-the guide, whose `flowReview` holds the review's status and findings; the guide is stored unchanged as
-review_guide.json in the review artifact. The request, exactly as sent, is stored as
-closed/bundle.json.xz, so a guide can be generated again from the same inputs.
+the guide, whose `flowReview` holds the review's status and findings. The review artifact gets two files
+from it: review_guide.json, the guide without `flowReview`, and warnings.json, that review with the
+repository, pull request and head it describes (see save_guide). The request, exactly as sent, is stored
+as closed/bundle.json.xz, so a guide can be generated again from the same inputs.
 
-When this pull request's warmstart pointer (GUIDE_STATE) carries the guide of an earlier push, the
-request adds it as `previous`, with the diff pushed since, so the service can repair the journeys and
-keep the findings' IDs. It is sent only when the guide answers for this repository and this pull
-request, and was made for an earlier commit than this head. A push whose guide request failed keeps the
-last good guide on its pointer, so the diff is always from the commit that guide was made for.
+This pull request's warmstart pointer (GUIDE_STATE) keeps two things from earlier pushes, each on its
+own: the latest guide, and the last complete Flow review (status `ok`, with or without findings), which a
+partial or unchecked review never replaces. The request sends them independently, each with the diff
+from the commit it was made for: the guide as `previous`, so the service can repair the journeys, and
+the review as `previousWarnings`, so findings keep their IDs. Each is sent only when it answers for this
+repository and this pull request, and was made for an earlier commit than this head.
 
 What a request sends
 --------------------
@@ -106,6 +108,9 @@ PROVIDER_HOSTS = {
 }
 # The review guide's request as sent, kept in the review artifact's closed/ directory (see keep_bundle).
 BUNDLE_NAME = "bundle.json.xz"
+# The review artifact's guide, without its Flow review, and that review on its own.
+GUIDE_NAME = "review_guide.json"
+WARNINGS_NAME = "warnings.json"
 # The most of the push since the previous guide that is sent; the service reads no more.
 MAX_DELTA_CHARS = 18_000
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -613,48 +618,92 @@ def _encode(body: dict, max_json_bytes: int, what: str = "bundle", preset: int =
     return data
 
 
+def _delta(env: dict, old: str, head: str) -> str:
+    """The diff pushed from commit `old` to this head, cut to what the service reads."""
+    delta = subprocess.check_output(
+        ["git", "-C", env["CHECKOUT_DIR"], "diff", "--no-ext-diff", "--no-textconv", "--no-renames"]
+        + ["--stat", "-p", "-U2", old, head, "--"],
+        stderr=subprocess.DEVNULL,
+    )
+    return delta.decode(errors="replace")[:MAX_DELTA_CHARS]
+
+
+def _saved(env: dict, name: str):
+    """A file from this pull request's warmstart pointer (GUIDE_STATE), or None when there is none."""
+    path = Path(env.get("GUIDE_STATE") or "") / name
+    return json.loads(path.read_text()) if env.get("GUIDE_STATE") and path.is_file() else None
+
+
+def _earlier(old, head) -> bool:
+    return isinstance(old, str) and bool(SHA.fullmatch(old)) and bool(SHA.fullmatch(head or "")) and old != head
+
+
 def previous_guide(ctx: dict, env: dict) -> dict | None:
-    """This pull request's guide of an earlier push, from its warmstart pointer (GUIDE_STATE), with the
-    diff pushed since: `{from, to, guide, delta}`, the guide unchanged, so its Flow review's findings
-    keep their IDs. None when there is none, or it does not answer for this repository and this pull
-    request, or it was made for this head. The pointer's own metadata is not consulted: it can describe a
-    head analysis another pull request stored, and its artifact is already this pull request's."""
-    state = Path(env.get("GUIDE_STATE") or "")
-    if not env.get("GUIDE_STATE") or not (state / "review_guide.json").is_file():
+    """This pull request's latest guide of an earlier push, from its pointer, with the diff pushed since
+    the commit it was made for: `{from, to, guide, delta}`, the guide unchanged. None when there is none,
+    it does not answer for this repository and this pull request, or it was made for this head. The
+    pointer's own metadata is not consulted: it can describe a head analysis another pull request
+    stored, and its artifact is already this pull request's."""
+    guide = _saved(env, GUIDE_NAME)
+    if guide is None:
         return None
-    guide = json.loads((state / "review_guide.json").read_text())
-    old, head = guide.get("headSha"), ctx["head"]
-    source = guide.get("provenance") or {}
+    old, source = guide.get("headSha"), guide.get("provenance") or {}
     if not (
-        isinstance(old, str)
-        and SHA.fullmatch(old)
-        and SHA.fullmatch(head or "")
-        and old != head
+        _earlier(old, ctx["head"])
         and guide.get("version") == 3
         and source.get("repo") == ctx["repo"]
         and source.get("pr") == ctx["pr"]
     ):
         print("::notice::The previous guide does not answer for this pull request; requesting a fresh guide")
         return None
-    delta = subprocess.check_output(
-        ["git", "-C", env["CHECKOUT_DIR"], "diff", "--no-ext-diff", "--no-textconv", "--no-renames"]
-        + ["--stat", "-p", "-U2", old, head, "--"],
-        stderr=subprocess.DEVNULL,
-    )
-    return {"from": old, "to": head, "guide": guide, "delta": delta.decode(errors="replace")[:MAX_DELTA_CHARS]}
+    return {"from": old, "to": ctx["head"], "guide": guide, "delta": _delta(env, old, ctx["head"])}
+
+
+def previous_warnings(ctx: dict, env: dict) -> dict | None:
+    """This pull request's last complete Flow review (status ok, empty or not), from its pointer, with the
+    diff pushed since the commit it reviewed: `{from, to, delta, warnings}`, the saved object unchanged.
+    It can be older than the previous guide: a partial or unchecked review never replaces it. None when
+    there is none, it does not answer for this repository and this pull request, or it reviewed this
+    head."""
+    warnings = _saved(env, WARNINGS_NAME)
+    if warnings is None:
+        return None
+    old = warnings.get("headSha")
+    if not (
+        _earlier(old, ctx["head"])
+        and warnings.get("repo") == ctx["repo"]
+        and warnings.get("pr") == ctx["pr"]
+        and warnings.get("status") == "ok"
+        and isinstance(warnings.get("findings"), list)
+    ):
+        print("::notice::The previous warnings do not answer for this pull request; reviewing afresh")
+        return None
+    return {"from": old, "to": ctx["head"], "delta": _delta(env, old, ctx["head"]), "warnings": warnings}
 
 
 def guide_request(ctx: dict, inputs: dict[str, str], env: dict) -> bytes:
-    """The review guide's request, compressed once, with the previous guide when there is a usable one.
-    TooLarge when even the request without it does not fit."""
+    """The review guide's request, compressed once, with the previous guide and the previous complete
+    warnings when each is usable, independently. Without both when they do not fit; TooLarge when even the
+    request without them does not fit."""
     body = {"version": 1, "repo": ctx["repo"], "pr": ctx["pr"], "files": inputs}
-    try:
-        previous = previous_guide(ctx, env)
-        if previous:
-            print(f"Journey analysis: continuing from the guide of {previous['from'][:7]}.")
-            return _encode({**body, "previous": previous}, MAX_FEATURE_JSON_BYTES)
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.CalledProcessError, TooLarge) as error:
-        print(f"::notice::Previous guide unusable ({type(error).__name__}); requesting a fresh guide")
+    extra = {}
+    for key, read, what in (
+        ("previous", previous_guide, "guide"),
+        ("previousWarnings", previous_warnings, "warnings"),
+    ):
+        try:
+            found = read(ctx, env)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, subprocess.CalledProcessError) as error:
+            print(f"::notice::Previous {what} unusable ({type(error).__name__}); leaving them out")
+            continue
+        if found:
+            print(f"Journey analysis: continuing from the {what} of {found['from'][:7]}.")
+            extra[key] = found
+    if extra:
+        try:
+            return _encode({**body, **extra}, MAX_FEATURE_JSON_BYTES)
+        except TooLarge as error:
+            print(f"::notice::Previous guide and warnings left out: {error}")
     return _encode(body, MAX_FEATURE_JSON_BYTES)
 
 
@@ -674,6 +723,41 @@ def keep_bundle(artifact: Path, data: bytes | None) -> None:
         print(f"::notice::review-guide bundle not saved: {error}")
 
 
+def save_guide(artifact: Path, guide: dict) -> None:
+    """The service's guide as two files in the review artifact: review_guide.json, the guide without its
+    Flow review, and warnings.json, that review with the repository, pull request and head it describes:
+    `{repo, pr, headSha, status, issues, findings}`. A guide without a Flow review writes no
+    warnings.json: the change was not reviewed."""
+    review = guide.get("flowReview")
+    guide = {key: value for key, value in guide.items() if key != "flowReview"}
+    (artifact / GUIDE_NAME).write_text(json.dumps(guide, ensure_ascii=False, indent=1))
+    journeys = guide.get("journeys")
+    count = f" ({len(journeys)} journeys)" if isinstance(journeys, list) else ""
+    print(f"Journey analysis: saved {GUIDE_NAME}{count}.")
+    if not isinstance(review, dict):
+        print("::notice::Flow review missing: this change was not checked")
+        return
+    source = guide.get("provenance") or {}
+    warnings = {
+        "repo": source.get("repo"),
+        "pr": source.get("pr"),
+        "headSha": guide.get("headSha"),
+        "status": review.get("status"),
+        "issues": review.get("issues"),
+        "findings": review.get("findings"),
+    }
+    (artifact / WARNINGS_NAME).write_text(json.dumps(warnings, ensure_ascii=False, indent=1))
+    findings = warnings["findings"] if isinstance(warnings["findings"], list) else []
+    if warnings["status"] == "ok":
+        print(f"Flow review: {len(findings)} findings.")
+    elif warnings["status"] == "partial":
+        issues = ", ".join(map(str, warnings["issues"] or []))
+        print(f"::notice::Flow review partial ({issues}): {len(findings)} findings")
+    else:
+        # Unchecked: no finding is not the same as no problem.
+        print(f"::notice::Flow review {warnings['status'] or 'missing'}: this change was not checked")
+
+
 def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Path) -> None:
     try:
         keep_bundle(artifact, data)
@@ -683,21 +767,7 @@ def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Pat
         guide = answer.get("guide")
         if not isinstance(guide, dict):
             raise ValueError("the service returned no guide")
-        (artifact / "review_guide.json").write_text(json.dumps(guide, ensure_ascii=False, indent=1))
-        journeys = guide.get("journeys")
-        count = f" ({len(journeys)} journeys)" if isinstance(journeys, list) else ""
-        print(f"Journey analysis: saved review_guide.json{count}.")
-        review = guide.get("flowReview") if isinstance(guide.get("flowReview"), dict) else {}
-        findings = review.get("findings") if isinstance(review.get("findings"), list) else []
-        if review.get("status") == "ok":
-            print(f"Flow review: {len(findings)} findings.")
-        elif review.get("status") == "partial":
-            print(
-                f"::notice::Flow review partial ({', '.join(map(str, review.get('issues') or []))}): {len(findings)} findings"
-            )
-        else:
-            # Missing or unchecked: no finding is not the same as no problem.
-            print(f"::notice::Flow review {review.get('status') or 'missing'}: this change was not checked")
+        save_guide(artifact, guide)
     except Exception as error:
         print(f"::notice::review-guide {'skipped' if isinstance(error, Skip) else 'failed'}: {error}")
 

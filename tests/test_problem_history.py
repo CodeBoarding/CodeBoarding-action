@@ -34,7 +34,14 @@ ENV = {
     "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.test/token",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc",
 }
-REVIEW = {"status": "ok", "issues": [], "findings": [{"id": "charge-twice", "kind": "risk", "anchors": []}]}
+REVIEW = {
+    "repo": "o/r",
+    "pr": 41,
+    "headSha": "head41",
+    "status": "ok",
+    "issues": [],
+    "findings": [{"id": "charge-twice", "kind": "risk", "anchors": []}],
+}
 
 
 def ledger(**fields):
@@ -129,13 +136,12 @@ class FakeGitHub(problem_history.GitHub):
         self.refusal = None  # the message of a 422 every ref update gets, like a ruleset's
 
     def add_review(self, pr, run, review=REVIEW, **artifact):
-        """A successful CodeBoarding run on head{pr} whose review artifact's guide holds `review`."""
+        """A successful CodeBoarding run on head{pr} whose review artifact's warnings.json holds `review`."""
         self.runs.setdefault(f"head{pr}", []).append(review_run(run))
         url = f"zip{run}"
         self.artifacts[run] = [{"name": f"codeboarding-review-{run}-1", "archive_download_url": url, **artifact}]
-        self.archives[url] = _zip(
-            {"metadata.json": {"pr_number": str(pr)}, "review_guide.json": {"version": 3, "flowReview": review}}
-        )
+        warnings = {**review, "pr": pr, "headSha": f"head{pr}"}
+        self.archives[url] = _zip({"metadata.json": {"pr_number": str(pr)}, "warnings.json": warnings})
 
     def calls(self, needle):
         """The variables of every GraphQL request whose query contains `needle`."""
@@ -682,34 +688,44 @@ class ArtifactTests(_Patched):
     def test_only_a_checked_flow_review_of_this_pr_is_read_unchanged(self):
         meta = {"metadata.json": {"pr_number": "41"}}
         partial = {**REVIEW, "status": "partial", "issues": ["incomplete_diff"]}
+        empty = {**REVIEW, "findings": []}
         for files, want in (
-            ({**meta, "review_guide.json": {"flowReview": REVIEW}}, REVIEW),
-            ({**meta, "review_guide.json": {"flowReview": partial}}, partial),
+            ({**meta, "warnings.json": REVIEW}, REVIEW),
+            ({**meta, "warnings.json": partial}, partial),
+            ({**meta, "warnings.json": empty}, empty),
             # Unchecked or missing says nothing about the change: never read as a clean review.
-            ({**meta, "review_guide.json": {"flowReview": {**REVIEW, "status": "unchecked", "findings": []}}}, None),
-            ({**meta, "review_guide.json": {"flowReview": {**REVIEW, "status": None}}}, None),
-            ({**meta, "review_guide.json": {"flowReview": {"status": "ok"}}}, None),
-            ({**meta, "review_guide.json": {"journeys": []}}, None),
-            ({**meta, "review_guide.json": []}, None),
-            ({**meta, "analysis.json": "{}"}, None),
-            ({"metadata.json": {"pr_number": "7"}, "review_guide.json": {"flowReview": REVIEW}}, None),
-            ({"review_guide.json": {"flowReview": REVIEW}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "status": "unchecked", "findings": []}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "status": None}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "findings": None}}, None),
+            # A review of another merge never imports its findings into this one.
+            ({**meta, "warnings.json": {**REVIEW, "pr": 7}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "pr": "41"}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "repo": "o/other"}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "repo": None}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "headSha": "head40"}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "headSha": None}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "repo": "O/R"}}, {**REVIEW, "repo": "O/R"}),
+            ({**meta, "warnings.json": []}, None),
+            # The review lives in warnings.json only; a guide is not read for it.
+            ({**meta, "review_guide.json": {"flowReview": REVIEW}}, None),
+            ({"metadata.json": {"pr_number": "7"}, "warnings.json": REVIEW}, None),
+            ({"warnings.json": REVIEW}, None),
         ):
             with self.subTest(files=files):
-                self.assertEqual(problem_history.read_flow_review(_zip(files), 41), want)
+                self.assertEqual(problem_history.read_flow_review(_zip(files), "o/r", 41, "head41"), want)
 
     def test_an_oversized_file_in_an_artifact_is_not_read(self):
-        big = {"flowReview": {**REVIEW, "findings": ["x" * (6 << 20)]}}
+        big = {**REVIEW, "findings": ["x" * (6 << 20)]}
         for files, limit in (
-            ({"metadata.json": {"pr_number": "41", "pad": "x" * (1 << 20)}, "review_guide.json": {}}, "1 MB"),
-            ({"metadata.json": {"pr_number": "41"}, "review_guide.json": big}, "6 MB"),
+            ({"metadata.json": {"pr_number": "41", "pad": "x" * (1 << 20)}, "warnings.json": {}}, "1 MB"),
+            ({"metadata.json": {"pr_number": "41"}, "warnings.json": big}, "6 MB"),
         ):
             with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, f"over {limit}, not read"):
-                problem_history.read_flow_review(_zip(files), 41)
-        # A guide past metadata's limit is still read.
-        large = {"flowReview": {**REVIEW, "findings": ["x" * (2 << 20)]}}
-        files = {"metadata.json": {"pr_number": "41"}, "review_guide.json": large}
-        self.assertEqual(problem_history.read_flow_review(_zip(files), 41), large["flowReview"])
+                problem_history.read_flow_review(_zip(files), "o/r", 41, "head41")
+        # Warnings past metadata's limit are still read.
+        large = {**REVIEW, "findings": ["x" * (2 << 20)]}
+        files = {"metadata.json": {"pr_number": "41"}, "warnings.json": large}
+        self.assertEqual(problem_history.read_flow_review(_zip(files), "o/r", 41, "head41"), large)
 
     def test_an_unchecked_review_falls_back_to_an_older_run_of_the_same_head(self):
         gh = FakeGitHub()
@@ -736,8 +752,8 @@ class ArtifactTests(_Patched):
             {"name": "codeboarding-review-3-1-extra", "archive_download_url": "nope"},
             {"name": "codeboarding-review-3-1", "archive_download_url": "z3"},
         ]
-        gh.archives["z3"] = _zip({"metadata.json": {"pr_number": "41"}, "review_guide.json": {"flowReview": REVIEW}})
-        self.assertEqual(problem_history.review_findings(gh, "o/r", 41, "h"), REVIEW)
+        gh.archives["z3"] = _zip({"metadata.json": {"pr_number": "41"}, "warnings.json": {**REVIEW, "headSha": "h"}})
+        self.assertEqual(problem_history.review_findings(gh, "o/r", 41, "h"), {**REVIEW, "headSha": "h"})
         self.assertEqual(gh.downloads, ["z3"])
         self.assertIn("&event=pull_request&status=success&", gh.listed[0])
 
