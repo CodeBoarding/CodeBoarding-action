@@ -1,85 +1,213 @@
-"""The review comment's shape: the status line the web platform reads, and the machine-readable line."""
+"""The review comment: the lines the web platform reads, the Flow review's findings and flows, and the
+history it carries from push to push."""
 
-import os
+import json
 import re
-import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILD_COMMENT = ROOT / "scripts" / "action" / "build-review-comment.sh"
+sys.path.insert(0, str(ROOT / "scripts"))
+import review_comment as rc  # noqa: E402
+
+DIFF = {
+    "components": [
+        {
+            "name": "Ledger",
+            "component_id": "1",
+            "diff_status": "modified",
+            "components": [{"name": "Retry Scheduler", "component_id": "1.2", "diff_status": "added"}],
+        },
+        {"name": "Payments", "component_id": "2", "diff_status": "unchanged"},
+    ],
+    "components_relations": [
+        {
+            "relation": "settles",
+            "src_name": "Payments",
+            "dst_name": "Ledger",
+            "src_id": "2",
+            "dst_id": "1",
+            "diff_status": "added",
+        }
+    ],
+}
 
 
-def _build(root: Path, **extra: str) -> str:
-    diagram = root / "diagram.md"
-    diagram.write_text("```mermaid\ngraph LR\n```\n", encoding="utf-8")
-    output = root / "github-output"
-    output.write_text("", encoding="utf-8")
-    env = {
-        "PATH": os.environ["PATH"],
-        "GITHUB_OUTPUT": str(output),
-        "RUNNER_TEMP": str(root),
-        "GITHUB_SERVER_URL": "https://github.com",
-        "GITHUB_REPOSITORY": "owner/repo",
-        "GITHUB_RUN_ID": "1234",
-        "DIAGRAM": str(diagram),
-        "N_CHANGED": "3",
-        "ARTIFACT_URL": "",
-        "PR_NUMBER": "605",
-        "HEAD_SHA": "abc123",
-        **extra,
+def finding(fid, kind="warning", component="1.2", journey="J1"):
+    return {
+        "id": fid,
+        "kind": kind,
+        "category": "product",
+        "title": f"Title of {fid}",
+        "description": f"What {fid} means.",
+        "check": f"Is {fid} intended?",
+        "anchors": [
+            {
+                "role": "origin",
+                "side": "head",
+                "file": "src/ledger/retry.ts",
+                "line": 52,
+                "component": component,
+                "steps": [{"journey": journey, "step": 1}],
+            }
+        ],
     }
-    subprocess.run([str(BUILD_COMMENT)], env=env, capture_output=True, text=True, check=True)
-    outputs: dict[str, str] = {}
-    for line in output.read_text(encoding="utf-8").splitlines():
-        key, _, value = line.partition("=")
-        outputs[key] = value
-    return Path(outputs["path"]).read_text(encoding="utf-8")
 
 
-class ReviewCommentTests(unittest.TestCase):
-    def test_status_line_and_platform_link_as_the_web_platform_reads_them(self) -> None:
+JOURNEYS = [
+    {
+        "id": "J1",
+        "kind": "flow",
+        "title": "Refund retries",
+        "description": "Failed refunds are retried. Then more.",
+        "steps": [{"component": "2"}, {"component": "1"}, {"component": "1"}, {"component": "1.2"}],
+    },
+]
+
+
+def build(tmp: Path, *, findings=None, status="ok", journeys=JOURNEYS, history=None, head="b" * 40, **env):
+    artifact = tmp / "artifact"
+    artifact.mkdir(exist_ok=True)
+    if findings is not None:
+        (artifact / "warnings.json").write_text(json.dumps({"status": status, "issues": [], "findings": findings}))
+    (artifact / "review_guide.json").write_text(json.dumps({"version": 3, "journeys": journeys}))
+    (tmp / "diff.json").write_text(json.dumps(DIFF))
+    (tmp / "history.json").write_text(json.dumps(history or {}))
+    return rc.build(
+        {
+            "GITHUB_REPOSITORY": "owner/repo",
+            "GITHUB_SERVER_URL": "https://github.com",
+            "GITHUB_RUN_ID": "1234",
+            "PR_NUMBER": "605",
+            "HEAD_SHA": head,
+            "N_CHANGED": "3",
+            "ARTIFACT_DIR": str(artifact),
+            "DIFF": str(tmp / "diff.json"),
+            "HISTORY": str(tmp / "history.json"),
+            **env,
+        }
+    )
+
+
+def history_of(body: str) -> dict:
+    return rc.read_history(body)
+
+
+class WebPlatformContractTests(unittest.TestCase):
+    def test_heading_status_and_summary_line_as_the_web_platform_reads_them(self):
         with tempfile.TemporaryDirectory() as tmp:
-            body = _build(Path(tmp))
-            self.assertTrue(body.startswith("### CodeBoarding review\n\n**Status:** 3 changed components\n"))
-            self.assertIn(
-                "See the full change in [CodeBoarding](https://app.codeboarding.org/owner/repo/pull/605?utm_source=github",
-                body,
+            body = build(Path(tmp), findings=[])
+        self.assertRegex(body, re.compile(r"^###\s+CodeBoarding review\s*$", re.M))
+        match = re.search(r"\*\*Status:\*\*\s*(\d+)\s+changed\s+components?", body)
+        self.assertEqual(match.group(1) if match else None, "3")
+        self.assertEqual(
+            body.rstrip("\n").splitlines()[-1],
+            "<!-- codeboarding: platform_url=https://app.codeboarding.org/owner/repo/pull/605 changed=3"
+            f" analysed_files_changed=unknown head={'b' * 40} flow_review=ok risks=0 warnings=0 flows=1 push=1 -->",
+        )
+        self.assertIn("```mermaid", body)
+        self.assertIn("no risks found", body)
+
+    def test_no_analysed_file_changed_is_said_and_explained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=[], ANALYSED_FILES_CHANGED="0")
+        self.assertIn("**Status:** 3 changed components (no analysed file changed)", body)
+        self.assertIn("grouped the same code differently", body)
+        self.assertIn("analysed_files_changed=0 ", body)
+
+    def test_without_a_flow_review_the_comment_says_it_was_not_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=None)
+        self.assertIn("not checked for risks", body)
+        self.assertIn("flow_review=missing", body)
+
+
+class FindingsTests(unittest.TestCase):
+    def test_a_risk_is_an_alert_with_its_line_and_its_place_on_the_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=[finding("double-refund", kind="risk")])
+        self.assertIn("> [!CAUTION]\n> **Title of double-refund**", body)
+        self.assertIn("**1 risk to resolve**", body)
+        digest = "files#diff-" + __import__("hashlib").sha256(b"src/ledger/retry.ts").hexdigest() + "R52"
+        self.assertIn(digest, body)
+        self.assertIn("?c=1.2&f=src%2Fledger%2Fretry.ts&l=52&utm_source=github", body)
+
+    def test_the_diagram_marks_the_drawn_component_a_risk_starts_in(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=[finding("double-refund", kind="risk", component="1.2")])
+        self.assertIn('n_Ledger["⚠ Ledger"]', body)
+        self.assertIn("class n_Ledger risk;", body)
+        self.assertNotIn("⚠ Payments", body)
+
+    def test_a_warning_marks_no_component(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=[finding("slow-retry")])
+        self.assertIn("**Confirm before merge**", body)
+        self.assertNotIn("class n_Ledger risk;", body)
+
+    def test_flows_link_to_their_summary_and_count_what_touches_them(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=[finding("double-refund", kind="risk")])
+        self.assertIn("[**Refund retries**](https://app.codeboarding.org/owner/repo/pull/605?flow=J1&c=2&", body)
+        self.assertIn("Payments → Ledger → Retry Scheduler · 4 steps · ⚠ 1 risk", body)
+        self.assertIn("Failed refunds are retried.\n", body)
+
+
+class HistoryTests(unittest.TestCase):
+    def test_the_next_push_tags_what_is_new_and_folds_what_was_resolved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = build(Path(tmp), findings=[finding("rounding")], head="a" * 40)
+            second = build(
+                Path(tmp),
+                findings=[finding("double-refund", kind="risk")],
+                history=history_of(first),
+                head="b" * 40,
+                journeys=[{**JOURNEYS[0], "title": "Refund settlement"}],
             )
+        self.assertIn("push 2", second)
+        self.assertIn("🆕 **Title of double-refund**", second)
+        self.assertIn("<details><summary>✓ Resolved (1)</summary>", second)
+        self.assertIn("~~Title of rounding~~ · warning · fixed in push 2", second)
+        self.assertIn("🆕 [**Refund settlement**]", second)
+        self.assertIn("No longer touched: Refund retries", second)
+        self.assertIn("Since push 1: 1 new risk · 1 resolved · 1 new flow · [see only these changes]", second)
+        self.assertIn(f"range={'a' * 40}..{'b' * 40}", second)
 
-    def test_the_machine_readable_line_ends_the_body(self) -> None:
+    def test_an_incomplete_review_resolves_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
-            body = _build(Path(tmp))
-            last = body.rstrip("\n").splitlines()[-1]
-            self.assertEqual(
-                last,
-                "<!-- codeboarding: platform_url=https://app.codeboarding.org/owner/repo/pull/605 changed=3 analysed_files_changed=unknown head=abc123 -->",
+            first = build(
+                Path(tmp), findings=[finding("rounding"), finding("double-refund", kind="risk")], head="a" * 40
             )
-            # The status regex the web platform uses must still find the status line, not the marker.
-            match = re.search(r"\*\*Status:\*\*\s*(\d+)\s+changed\s+components?", body)
-            self.assertIsNotNone(match)
-            self.assertEqual(match.group(1) if match else None, "3")
+            second = build(Path(tmp), findings=[finding("rounding")], status="partial", history=history_of(first))
+        self.assertNotIn("Resolved", second)
+        self.assertIn("**Not rechecked on this push**", second)
+        self.assertIn("risk · Title of double-refund · from push 1", second)
+        self.assertIn("partly reviewed", second)
 
-    def test_no_analysed_file_changed_is_said_in_the_status_and_the_marker(self) -> None:
+    def test_a_rerun_of_the_same_head_keeps_its_push_and_its_tags(self):
         with tempfile.TemporaryDirectory() as tmp:
-            body = _build(Path(tmp), N_CHANGED="0", ANALYSED_FILES_CHANGED="0")
-            self.assertIn("**Status:** 0 changed components (no analysed file changed)\n", body)
-            self.assertNotIn("grouped the same code", body)
-            self.assertIn("changed=0 analysed_files_changed=0 head=abc123", body)
+            first = build(Path(tmp), findings=[finding("rounding")], head="a" * 40)
+            second = build(Path(tmp), findings=[finding("double-refund", kind="risk")], history=history_of(first))
+            again = build(Path(tmp), findings=[finding("double-refund", kind="risk")], history=history_of(second))
+        self.assertEqual(history_of(again)["push"], 2)
+        self.assertIn("🆕 **Title of double-refund**", again)
+        self.assertIn("fixed in push 2", again)
+        self.assertIn(f"range={'a' * 40}..{'b' * 40}", again)
 
-    def test_components_that_differ_with_no_file_changed_are_called_regrouping(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            body = _build(Path(tmp), N_CHANGED="3", ANALYSED_FILES_CHANGED="0")
-            self.assertIn("**Status:** 3 changed components (no analysed file changed)\n", body)
-            self.assertIn("grouped the same code differently", body)
-            self.assertIn("changed=3 analysed_files_changed=0 head=abc123", body)
+    def test_the_history_line_survives_titles_that_would_end_an_html_comment(self):
+        history = {"push": 3, "head": "c", "findings": [{"id": "x", "title": "a --> b", "first": 1}], "flows": []}
+        line = rc.history_line(history)
+        self.assertEqual(line.count("-->"), 1)
+        self.assertEqual(rc.read_history(f"text\n{line}\n"), history)
 
-    def test_a_changed_analysed_file_gets_no_verdict_even_at_zero_components(self) -> None:
+    def test_without_access_to_the_comment_history_starts_again(self):
         with tempfile.TemporaryDirectory() as tmp:
-            body = _build(Path(tmp), N_CHANGED="0", ANALYSED_FILES_CHANGED="2")
-            self.assertIn("**Status:** 0 changed components\n", body)
-            self.assertIn("changed=0 analysed_files_changed=2 head=abc123", body)
+            output = Path(tmp) / "out"
+            rc.history_command({"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)})
+            self.assertEqual(output.read_text(), "block=\n")
+            self.assertEqual(json.loads((Path(tmp) / rc.HISTORY_FILE).read_text()), {})
 
 
 if __name__ == "__main__":

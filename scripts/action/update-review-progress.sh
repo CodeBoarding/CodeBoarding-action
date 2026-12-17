@@ -36,6 +36,11 @@ else
   second="2. ⏳ Analysing this PR's changes"
 fi
 
+# The comment's history line (see review_comment.py) rides along, so the next run still finds it.
+tail="$marker"
+[ -z "${HISTORY_BLOCK:-}" ] || tail="$HISTORY_BLOCK
+$marker"
+
 platform="https://app.codeboarding.org/$REPOSITORY/pull/$PR_NUMBER?utm_source=github&utm_medium=pr_comment&utm_campaign=gh_action"
 run_url="${GITHUB_SERVER_URL:-https://github.com}/$REPOSITORY/actions/runs/${GITHUB_RUN_ID:-}"
 body="$(printf '%s\n\n%s\n   %s\n%s\n\n%s\n\n%s\n%s' \
@@ -43,5 +48,5 @@ body="$(printf '%s\n\n%s\n   %s\n%s\n\n%s\n\n%s\n%s' \
   "$first" "$why" "$second" \
   "Open it in [CodeBoarding]($platform) meanwhile: the files, comments and review are there already, and the diff appears when the run finishes." \
   "<sub>run [${GITHUB_RUN_ID:-}]($run_url) · attempt ${GITHUB_RUN_ATTEMPT:-1}</sub>" \
-  "$marker")"
+  "$tail")"
 gh api -X PATCH "repos/$REPOSITORY/issues/comments/$id" -f body="$body" >/dev/null

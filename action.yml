@@ -355,6 +355,20 @@ runs:
         CB_IN_VERCEL_BASE_URL: ${{ inputs.vercel_base_url }}
       run: "$GITHUB_ACTION_PATH/scripts/action/verify-credentials.sh"
 
+    # Before anything rewrites the review comment: the comment carries its own history (push
+    # count, findings seen and resolved, flows), and every message that replaces it while this run
+    # works keeps that line, so a run that fails or is cancelled loses none of it.
+    - name: Read the review comment's history
+      id: review_history
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.guard.outputs.pr_number != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        COMMENT_HEADER: ${{ steps.guard.outputs.comment_id }}
+        PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/review_comment.py" history
+
     # Said in the pull request, not only in the Actions tab, because the person who has
     # to add the secret is the one reading the pull request.
     - name: Report LLM configuration failure
@@ -373,6 +387,7 @@ runs:
           No analysis ran, and no CodeBoarding hosted usage was consumed.
 
           <sub>run [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) - attempt ${{ github.run_attempt }}</sub>
+          ${{ steps.review_history.outputs.block }}
 
     # Fires on a refusal AND on the check failing to reach a verdict at all. The step
     # above is `continue-on-error` so the refusal can be reported before the job dies,
@@ -423,6 +438,7 @@ runs:
           Open it in [CodeBoarding](https://app.codeboarding.org/${{ github.repository }}/pull/${{ steps.guard.outputs.pr_number }}?utm_source=github&utm_medium=pr_comment&utm_campaign=gh_action) meanwhile: the files, comments and review are there already, and the diff appears when the run finishes.
 
           <sub>run [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) · attempt ${{ github.run_attempt }}</sub>
+          ${{ steps.review_history.outputs.block }}
 
     - name: Checkout analysis target
       if: steps.guard.outputs.skip != 'true'
@@ -590,6 +606,7 @@ runs:
         FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}
         # For the progress comment while a base is built from scratch.
         PROGRESS_HEADER: ${{ steps.guard.outputs.comment_id }}
+        HISTORY_BLOCK: ${{ steps.review_history.outputs.block }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         BASE_REF: ${{ steps.guard.outputs.base_ref }}
         REPOSITORY: ${{ github.repository }}
@@ -861,7 +878,10 @@ runs:
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
       shell: bash
       env:
-        DIAGRAM: ${{ steps.review_render.outputs.diagram_md }}
+        # The diff drawn again with the Flow review's risks marked, and the history read at the start.
+        DIFF: ${{ steps.review_render.outputs.diff_json }}
+        HISTORY: ${{ runner.temp }}/codeboarding-review-history.json
+        ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
         N_CHANGED: ${{ steps.review_render.outputs.n_changed }}
         ARTIFACT_URL: ${{ steps.upload_review_artifact_dotcom.outputs.artifact-url }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
@@ -871,7 +891,7 @@ runs:
         HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
         # Analysed files whose content hash differs between base and head, from the render step.
         ANALYSED_FILES_CHANGED: ${{ steps.review_render.outputs.analysed_files_changed }}
-      run: "$GITHUB_ACTION_PATH/scripts/action/build-review-comment.sh"
+      run: python3 "$GITHUB_ACTION_PATH/scripts/review_comment.py" build
 
     - name: Post review comment
       id: review_comment
@@ -1097,3 +1117,4 @@ runs:
           ${{ steps.depth.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
 
           See the [workflow logs](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}).
+          ${{ steps.review_history.outputs.block }}
