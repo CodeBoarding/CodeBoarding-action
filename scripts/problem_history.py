@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
-"""Keep this repository's problem history on codeboarding/briefing, when the workflow opts in.
+"""Update this repository's problem history beside its analysis on codeboarding/baseline, when the
+workflow opts in.
 
 Collects facts only: the issues and merged pull requests since the last update, and each merged pull
 request's Flow review (warnings.json) from its review artifact. POST /v1/briefing folds them into the current
-ledger and returns the new one, which is committed as problems.json on an orphan branch that is never
-merged. Every rule about what counts as a problem, how urgent it is and whether it is fixed lives in the
+ledger and returns the new one. This script only writes it to PROBLEMS_FILE and names the blob it was made
+from; the Deliver baseline step commits it as .codeboarding/problems.json in the same codeboarding/baseline
+commit as the analysis, or keeps the branch's own when that moved on. Every rule about what counts as a problem, how urgent it is and whether it is fixed lives in the
 service. Nothing here fails the run.
 
 The service is sent the run's OIDC token, never GITHUB_TOKEN, which can write to this repository: a job
 without `id-token: write` skips the update.
 
-Environment: CLOSED_FUNCTIONS_URL, REPOSITORY, BRANCH, PUSH_SHA, PUSH_BEFORE, GITHUB_TOKEN, GITHUB_API_URL,
-GITHUB_GRAPHQL_URL, ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN, and optionally LICENSE_KEY.
+Environment: CLOSED_FUNCTIONS_URL, REPOSITORY, BRANCH, BASELINE_BRANCH, PROBLEMS_FILE, PUSH_SHA, PUSH_BEFORE,
+GITHUB_TOKEN, GITHUB_OUTPUT, GITHUB_API_URL, GITHUB_GRAPHQL_URL, ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN, and optionally
+LICENSE_KEY. Outputs problems_file and problems_base (the blob id of the ledger it started from, empty for none).
 """
 
 from __future__ import annotations
@@ -37,13 +40,13 @@ from remote_features import (
     TooLarge,
     _bearer,
     _encode,
-    _error_message,
     _github,
     _post,
 )  # noqa: E402
 
-LEDGER_BRANCH = "codeboarding/briefing"
-LEDGER_PATH = "problems.json"
+# The webview reads the ledger from here; codeboarding-baseline.sh PROBLEMS_PATH names the same file.
+LEDGER_BRANCH = "codeboarding/baseline"
+LEDGER_PATH = ".codeboarding/problems.json"
 ISSUE_OVERLAP = timedelta(minutes=5)
 # A pull request merged moments before the last one folded in may have been missed by that run.
 MERGED_OVERLAP = timedelta(hours=1)
@@ -112,8 +115,9 @@ query($owner:String!,$name:String!){
     issues(first:1, states:[OPEN], orderBy:{field:UPDATED_AT, direction:ASC}){ nodes{ updatedAt } } } }"""
 # The ledger branch's head and how many updates it holds, which says whose turn it is to be read again.
 LEDGER_REF_QUERY = """
-query($owner:String!,$name:String!,$ref:String!){
-  repository(owner:$owner, name:$name){ ref(qualifiedName:$ref){ target{ oid ... on Commit{ history(first:1){ totalCount } } } } } }"""
+query($owner:String!,$name:String!,$ref:String!,$path:String!){
+  repository(owner:$owner, name:$name){ ref(qualifiedName:$ref){ target{ oid ... on Commit{
+    history(first:1){ totalCount } file(path:$path){ oid } } } } } }"""
 # Issues read again by number, this many to a request.
 ISSUES_PER_QUERY = 25
 MERGED_QUERY = """
@@ -142,10 +146,6 @@ class GraphQLError(RuntimeError):
         errors = [e for e in errors if isinstance(e, dict)]
         self.types = {e.get("type") for e in errors}
         super().__init__(f"GitHub GraphQL: {'; '.join(e.get('message', '') for e in errors) or 'no data'}")
-
-
-class Conflict(Exception):
-    """Another run moved the ledger branch between our read and our write."""
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -337,26 +337,23 @@ def issue_facts(node: dict) -> dict:
     }
 
 
-def read_ledger(gh: GitHub, repo: str) -> tuple[str | None, dict | None, int]:
-    """The ledger branch's head, its problems.json and how many commits it holds; (None, None, 0) before
-    the first update."""
+def read_ledger(gh: GitHub, repo: str) -> tuple[str, dict | None, int]:
+    """The blob id of problems.json at the baseline branch's head, the ledger it holds, and how many
+    commits the branch holds; ("", None, n) when there is none yet. Nothing else is read: a repository
+    whose ledger is only on an older branch starts fresh."""
     owner, name = repo.split("/", 1)
-    variables = {"owner": owner, "name": name, "ref": f"refs/heads/{LEDGER_BRANCH}"}
+    variables = {"owner": owner, "name": name, "ref": f"refs/heads/{LEDGER_BRANCH}", "path": LEDGER_PATH}
     target = (gh.graphql(LEDGER_REF_QUERY, variables)["repository"].get("ref") or {}).get("target") or {}
-    head = target.get("oid")
-    if not head:
-        return None, None, 0
     updates = (target.get("history") or {}).get("totalCount") or 0
-    try:
-        raw = gh.call("GET", f"/repos/{repo}/contents/{LEDGER_PATH}?ref={head}", accept="application/vnd.github.raw")
-    except HTTPError as e:
-        if e.code == 404:
-            return head, None, updates
-        raise
+    blob = (target.get("file") or {}).get("oid") or ""
+    if not target.get("oid") or not blob:
+        return "", None, updates
+    # Read by blob id, so the text is exactly the file the id names even when the branch moves meanwhile.
+    raw = gh.call("GET", f"/repos/{repo}/git/blobs/{blob}", accept="application/vnd.github.raw")
     ledger = json.loads(raw)
     if not isinstance(ledger, dict):
         raise Skip(f"{LEDGER_PATH} on {LEDGER_BRANCH} is not a ledger")
-    return head, ledger, updates
+    return blob, ledger, updates
 
 
 def open_issue_numbers(gh: GitHub, repo: str) -> dict:
@@ -717,35 +714,19 @@ def _newest_pr(*lists) -> int | None:
     return max(merged, key=lambda m: m["mergedAt"])["number"] if merged else None
 
 
-def commit_ledger(gh: GitHub, repo: str, head: str | None, ledger: dict, message: str) -> str:
-    """One commit holding only problems.json on top of `head`; Conflict when the branch moved."""
-    text = json.dumps(ledger, ensure_ascii=False, separators=(",", ":"))
-    blob = gh.json(f"/repos/{repo}/git/blobs", "POST", {"content": text, "encoding": "utf-8"})["sha"]
-    entry = {"path": LEDGER_PATH, "mode": "100644", "type": "blob", "sha": blob}
-    tree = gh.json(f"/repos/{repo}/git/trees", "POST", {"tree": [entry]})["sha"]
-    payload = {"message": message, "tree": tree, "parents": [head] if head else []}
-    commit = gh.json(f"/repos/{repo}/git/commits", "POST", payload)["sha"]
-    try:
-        if head:
-            gh.json(f"/repos/{repo}/git/refs/heads/{LEDGER_BRANCH}", "PATCH", {"sha": commit, "force": False})
-        else:
-            gh.json(f"/repos/{repo}/git/refs", "POST", {"ref": f"refs/heads/{LEDGER_BRANCH}", "sha": commit})
-    except HTTPError as e:
-        if e.code != 422:
-            raise
-        message = " ".join(_error_message(e).split())
-        # Only a lost race is worth a retry: not a fast-forward, or the branch appeared since it was read.
-        if not message or re.search(r"fast.forward|already exists", message, re.I):
-            raise Conflict() from e
-        raise Skip(
-            f"GitHub refused to write {LEDGER_BRANCH}: {message}. A ruleset that covers it, or a branch named"
-            f" {LEDGER_BRANCH.split('/')[0]}, stops the update; exempt the branch or rename that one"
-        ) from e
-    return commit
+def hand_over(env: dict, ledger: dict, base: str) -> None:
+    """Writes the ledger to PROBLEMS_FILE, then names it and its starting blob in the step's outputs, which
+    is what the Deliver baseline step reads. Renamed into place, so a run stopped midway hands over nothing."""
+    path = Path(env["PROBLEMS_FILE"])
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(json.dumps(ledger, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    partial.replace(path)
+    with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write(f"problems_file={path}\nproblems_base={base}\n")
 
 
 def update(gh: GitHub, env: dict, now: datetime | None = None) -> str:
-    """Collect, ask the service, commit; the notice to print."""
+    """Collect, ask the service, hand the ledger to the baseline commit; the notice to print."""
     repo, base = env["REPOSITORY"], env["CLOSED_FUNCTIONS_URL"].rstrip("/")
     if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL") or not env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
         # _bearer would fall back to GITHUB_TOKEN, which here can write to the repository.
@@ -754,36 +735,25 @@ def update(gh: GitHub, env: dict, now: datetime | None = None) -> str:
             " Add `id-token: write` to the sync job's permissions"
         )
     now = now or datetime.now(timezone.utc)
-    head, ledger, updates = read_ledger(gh, repo)
+    blob, ledger, updates = read_ledger(gh, repo)
     facts = collect(gh, env, ledger, now, updates)
-    for retried in (False, True):
-        data, dropped = pack(build_request(env, ledger, facts))
-        answer = _post(f"{base}/v1/briefing", data, _bearer(env), timeout=SERVICE_TIMEOUT)
-        new = answer.get("ledger") if isinstance(answer, dict) else None
-        if not isinstance(new, dict) or new.get("schema") != 1 or str(new.get("repo", "")).lower() != repo.lower():
-            raise ValueError("the service returned no ledger for this repository")
-        summary = answer.get("summary") or {}
-        count = summary.get("problems", len(new.get("problems") or []))
-        pr = _newest_pr(new.get("merged"), facts["merged"])
-        through = f"#{pr}" if pr else env.get("PUSH_SHA", "")[:7]
-        try:
-            sha = commit_ledger(gh, repo, head, new, f"Update problem history ({count} problems, through {through})")
-        except Conflict:
-            if retried:
-                raise Skip(f"{LEDGER_BRANCH} moved twice while this run updated it; the next sync carries on")
-            # Another run updated it first: fold our facts into its ledger instead. They are a superset
-            # of what that ledger lacks, and the service merges what it already holds. Its issues may
-            # postdate our list of open ones, so this request lets the service drop none.
-            head, ledger, _ = read_ledger(gh, repo)
-            facts = {**facts, "openIssues": {"numbers": [], "complete": False}}
-            continue
-        line = (
-            f"Problem history: {count} problems ({summary.get('open', '?')} open, {summary.get('added', '?')} new),"
-            f" through {through}; committed {sha[:7]} to {LEDGER_BRANCH}"
-        )
-        if dropped:
-            line += f"; left out the findings of #{', #'.join(dropped)} to stay under the request limit"
-        return "; ".join([line, *facts["notes"]])
+    data, dropped = pack(build_request(env, ledger, facts))
+    answer = _post(f"{base}/v1/briefing", data, _bearer(env), timeout=SERVICE_TIMEOUT)
+    new = answer.get("ledger") if isinstance(answer, dict) else None
+    if not isinstance(new, dict) or new.get("schema") != 1 or str(new.get("repo", "")).lower() != repo.lower():
+        raise ValueError("the service returned no ledger for this repository")
+    hand_over(env, new, blob)
+    summary = answer.get("summary") or {}
+    count = summary.get("problems", len(new.get("problems") or []))
+    pr = _newest_pr(new.get("merged"), facts["merged"])
+    through = f"#{pr}" if pr else env.get("PUSH_SHA", "")[:7]
+    line = (
+        f"Problem history: {count} problems ({summary.get('open', '?')} open, {summary.get('added', '?')} new),"
+        f" through {through}; saved with the analysis on {LEDGER_BRANCH}"
+    )
+    if dropped:
+        line += f"; left out the findings of #{', #'.join(dropped)} to stay under the request limit"
+    return "; ".join([line, *facts["notes"]])
 
 
 def _stop() -> None:

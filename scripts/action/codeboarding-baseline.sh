@@ -75,17 +75,41 @@ from_codeboarding_baseline() {
   mkdir -p "$scratch"
   git -C "$CHECKOUT_DIR" archive "$entry" .codeboarding | tar -x -C "$scratch" ||
     fail "Could not extract the analysis ${entry:0:7} from $BASELINE_BRANCH."
-  # source.json is provenance, not engine state.
-  rm -f "$scratch/.codeboarding/source.json"
+  # source.json is provenance and problems.json the Briefing's, not engine state.
+  rm -f "$scratch/.codeboarding/source.json" "$scratch/$PROBLEMS_PATH"
   replace_state "$scratch/.codeboarding" "$state" "$config_from"
   echo "::notice::Starting from the analysis of ${analysed:0:7} saved on $BASELINE_BRANCH."
 }
 
 # ---- Writing ----
 
+# Where the Briefing's problem history lives in each commit, beside the analysis.
+# The webview reads it from BASELINE_BRANCH, so the path is part of the contract.
+PROBLEMS_PATH=.codeboarding/problems.json
+
+# Writes the problem history of the commit being built to $1/$PROBLEMS_PATH: this
+# run's, from PROBLEMS_FILE, when it was made from the history tip $2 holds
+# (PROBLEMS_BASE, the blob id it was read as, empty when there was none), and
+# otherwise tip $2's own, unchanged, so a run whose update failed, was off, or
+# started from an older history never drops or rewinds it.
+place_problem_history() {
+  local tree="$1" tip="$2" held=""
+  [ -z "$tip" ] || held="$(git rev-parse -q --verify "$tip:$PROBLEMS_PATH" || true)"
+  rm -f "$tree/$PROBLEMS_PATH"
+  if [ -n "${PROBLEMS_FILE:-}" ] && [ -f "$PROBLEMS_FILE" ]; then
+    if [ "$held" = "${PROBLEMS_BASE:-}" ]; then
+      cp "$PROBLEMS_FILE" "$tree/$PROBLEMS_PATH"
+      return 0
+    fi
+    echo "::notice::Another sync updated the problem history on $BASELINE_BRANCH first; keeping that one."
+  fi
+  [ -z "$held" ] || git cat-file blob "$held" > "$tree/$PROBLEMS_PATH"
+}
+
 # Saves the analysis installed by install-sync.sh as one fast-forward commit on
-# BASELINE_BRANCH, never writing to the synced branch. Called by deliver-sync.sh,
-# whose REMOTE, BASE_SHA and emit_result it uses; always exits.
+# BASELINE_BRANCH, never writing to the synced branch, with the problem history
+# place_problem_history picks. Called by deliver-sync.sh, whose REMOTE, BASE_SHA
+# and emit_result it uses; always exits.
 save_to_codeboarding_baseline() {
   local branch="$BASELINE_BRANCH" tree="$RUNNER_TEMP/codeboarding-baseline-tree"
   local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files new_tree tip tip_source parent commit push_output now
@@ -103,8 +127,6 @@ json.dump({
     "source_sha": sys.argv[2],
     "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }, open(sys.argv[1], "w"), indent=2)' "$tree/.codeboarding/source.json" "$BASE_SHA"
-  GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$tree" -C "$tree" add -A -f .codeboarding
-  new_tree="$(GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree)"
   git config user.name 'codeboarding-review[bot]'
   git config user.email 'codeboarding-review[bot]@users.noreply.github.com'
   local trailers=(-m "CodeBoarding-Source: $BASE_SHA
@@ -121,6 +143,13 @@ CodeBoarding-Branch: $SYNCED_BRANCH")
       git fetch -q --depth=1 "$REMOTE" "refs/heads/$branch"
       # The parent is what was fetched, not what ls-remote saw: the branch may move in between.
       tip="$(git rev-parse FETCH_HEAD)"
+    fi
+    # Built for each try: the problem history to keep depends on the tip.
+    place_problem_history "$tree" "$tip"
+    rm -f "$index"
+    GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$tree" -C "$tree" add -A -f .codeboarding
+    new_tree="$(GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree)"
+    if [ -n "$tip" ]; then
       tip_source="$(git log -1 --format='%(trailers:key=CodeBoarding-Source,valueonly)' "$tip" | tr -d '[:space:]')"
       # Building on any other branch would leave it holding nothing but .codeboarding/.
       if [ -z "$tip_source" ] || [ "$(git ls-tree --name-only "$tip")" != .codeboarding ]; then

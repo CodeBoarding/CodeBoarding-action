@@ -1,10 +1,12 @@
-"""Problem history: the facts a sync run collects, the request it sends, and the ledger commit it makes."""
+"""Problem history: the facts a sync run collects, the request it sends, and the ledger it hands to the
+baseline commit."""
 
 import importlib.util
 import io
 import json
 import lzma
 import random
+import tempfile
 import re
 import sys
 import threading
@@ -124,16 +126,16 @@ class FakeGitHub(problem_history.GitHub):
     """The ledger branch, issues, pull requests, runs and artifacts of one repository, in memory."""
 
     def __init__(self, head=None, stored=None):
+        """`head` is the baseline branch's tip and `stored` the problems.json it holds, None for none."""
         self.api, self.graphql_url, self.token = "https://api.test", "https://api.test/graphql", "t"
         self.head = head
-        self.ledgers = {head: stored} if head and stored is not None else {}
+        self.blob = f"blob-{head}" if head and stored is not None else None
+        self.ledgers = {self.blob: stored} if self.blob else {}
         self.issue_pages, self.merged_pages, self.file_pages = {}, [], {}
         self.open_pages, self.oldest_open, self.by_number = [], None, {}
         self.runs, self.artifacts, self.archives, self.downloads, self.listed = {}, {}, {}, [], []
-        self.graphql_calls, self.writes, self.commits = [], [], {}
-        self.updates = 1 if head else 0  # commits on the ledger branch
-        self.races = []  # (head, ledger) another run writes just before our next ref update
-        self.refusal = None  # the message of a 422 every ref update gets, like a ruleset's
+        self.graphql_calls, self.writes = [], []
+        self.updates = 1 if head else 0  # commits on the baseline branch
 
     def add_review(self, pr, run, review=REVIEW, **artifact):
         """A successful CodeBoarding run on head{pr} whose review artifact's warnings.json holds `review`."""
@@ -150,7 +152,10 @@ class FakeGitHub(problem_history.GitHub):
     def graphql(self, query, variables):
         self.graphql_calls.append((query, variables))
         if query is ph.LEDGER_REF_QUERY:
-            target = {"oid": self.head, "history": {"totalCount": self.updates}}
+            assert variables["ref"] == "refs/heads/codeboarding/baseline", variables
+            assert variables["path"] == ".codeboarding/problems.json", variables
+            file = {"oid": self.blob} if self.blob else None
+            target = {"oid": self.head, "history": {"totalCount": self.updates}, "file": file}
             return {"repository": {"ref": {"target": target} if self.head else None}}
         if query is ph.OPEN_NUMBERS_QUERY:
             return {"repository": {"issues": _page(self.open_pages, variables["c"])}}
@@ -176,11 +181,8 @@ class FakeGitHub(problem_history.GitHub):
         return json.dumps(self._route(method, path, payload)).encode()
 
     def _route(self, method, path, payload):
-        if method == "GET" and "/contents/problems.json?ref=" in path:
-            ref = path.split("ref=")[1]
-            if ref not in self.ledgers:
-                raise _http_error(404)
-            return self.ledgers[ref]
+        if method == "GET" and "/git/blobs/" in path:
+            return self.ledgers[path.rsplit("/", 1)[1]]
         if method == "GET" and "/actions/runs?head_sha=" in path:
             self.listed.append(path)
             runs = self.runs.get(re.search(r"head_sha=(\w+)", path).group(1), [])
@@ -190,32 +192,7 @@ class FakeGitHub(problem_history.GitHub):
         if method == "GET" and "/artifacts?name=" in path:
             return {"artifacts": self.artifacts.get(int(re.search(r"runs/(\d+)/", path).group(1)), [])}
         self.writes.append((method, path, payload))
-        if path.endswith("/git/blobs"):
-            return {"sha": "blob1"}
-        if path.endswith("/git/trees"):
-            return {"sha": "tree1"}
-        if path.endswith("/git/commits"):
-            sha = f"commit{len(self.commits) + 1}"
-            self.commits[sha] = payload
-            return {"sha": sha}
-        if self.races:
-            self.head, raced = self.races.pop(0)
-            self.ledgers[self.head] = raced
-            self.updates += 1
-        if self.refusal:
-            raise _http_error(422, self.refusal)
-        if method == "PATCH" and path.endswith("/git/refs/heads/codeboarding/briefing"):
-            if self.commits[payload["sha"]]["parents"] != [self.head] or payload["force"]:
-                raise _http_error(422, "Update is not a fast forward")
-        elif method == "POST" and path.endswith("/git/refs"):
-            if self.head is not None:
-                raise _http_error(422, "Reference already exists")
-        else:
-            raise AssertionError(f"unexpected {method} {path}")
-        self.head = payload["sha"]
-        self.updates += 1
-        self.ledgers[self.head] = json.loads(self.writes[-4][2]["content"])
-        return {}
+        raise AssertionError(f"unexpected {method} {path}")
 
 
 def _patched(**names):
@@ -247,13 +224,25 @@ class _Patched(unittest.TestCase):
     def body(self):
         return self.seen[0]["body"]
 
+    def env(self):
+        """ENV with this test's PROBLEMS_FILE and GITHUB_OUTPUT, both in a fresh directory."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.problems, self.output = Path(tmp.name, "problems.json"), Path(tmp.name, "output")
+        self.output.write_text("", encoding="utf-8")
+        return {**ENV, "PROBLEMS_FILE": str(self.problems), "GITHUB_OUTPUT": str(self.output)}
+
+    def handed_over(self):
+        """The step outputs written, as a dict."""
+        return dict(line.split("=", 1) for line in self.output.read_text(encoding="utf-8").splitlines())
+
     def run_update(self, gh, **caps):
         with mock.patch("builtins.print"), _patched(**caps):
-            return problem_history.update(gh, dict(ENV), NOW)
+            return problem_history.update(gh, self.env(), NOW)
 
     def run_main(self, gh):
         with mock.patch.object(problem_history, "GitHub", return_value=gh), mock.patch("builtins.print") as out:
-            self.assertEqual(problem_history.main(dict(ENV)), 0)
+            self.assertEqual(problem_history.main(self.env()), 0)
         return out.call_args.args[0]
 
 
@@ -445,19 +434,12 @@ class OpenIssuesTests(_Patched):
                 self.assertEqual(len(gh.calls(ph.OPEN_NUMBERS_QUERY)), 50)
                 self.assertEqual("over 5000 open issues" in notice, not complete)
 
-    def test_a_capped_issue_read_or_a_retry_lets_the_service_drop_nothing(self):
+    def test_a_capped_issue_read_lets_the_service_drop_nothing(self):
         gh = FakeGitHub("h1", ledger(issuesThrough="2026-11-01T00:00:00Z"))
         gh.open_pages = [[{"number": 1}]]
         gh.issue_pages[(None, "ASC")] = [[issue_node(1), issue_node(2)]]
         self.run_update(gh, MAX_ISSUES=1)
         self.assertEqual(self.body["openIssues"]["complete"], False)
-
-        self.seen.clear()
-        gh = FakeGitHub("h1", ledger(merged=[]))
-        gh.open_pages = [[{"number": 1}]]
-        gh.races.append(("h2", ledger(merged=[])))
-        self.run_update(gh)
-        self.assertEqual([s["body"]["openIssues"]["complete"] for s in self.seen], [True, False])
 
     def test_the_list_is_read_by_the_first_update_of_each_day(self):
         for updated, read in (
@@ -899,76 +881,46 @@ class ArtifactTests(_Patched):
         self.assertEqual(seen, [("/zip", "Bearer t"), ("/blob", None)])
 
 
-class CommitTests(_Patched):
-    def test_each_update_is_one_commit_of_one_file_on_the_branch(self):
-        branch = "refs/heads/codeboarding/briefing"
-        created = ("POST", "/repos/o/r/git/refs", {"ref": branch, "sha": "commit1"})
-        moved = ("PATCH", f"/repos/o/r/git/{branch}", {"sha": "commit1", "force": False})
+class HandOverTests(_Patched):
+    def test_the_ledger_is_handed_to_the_baseline_commit_with_the_blob_it_started_from(self):
         last = ledger(merged=[{"number": 40, "mergedAt": "2026-11-01T00:00:00Z"}])
-        for head, stored, merged, through, ref in (
-            (None, None, [[pr_node(41, "2026-11-06T00:00:00Z")]], "#41", created),  # an orphan branch
-            ("h1", last, [], "#40", moved),  # fast-forwarded
-            (None, None, [], "abc1234", created),  # no merged pull request names the push
+        for head, stored, merged, through, base in (
+            (None, None, [[pr_node(41, "2026-11-06T00:00:00Z")]], "#41", ""),  # no baseline branch yet
+            ("h1", None, [], "abc1234", ""),  # a baseline without a ledger starts fresh
+            ("h1", last, [], "#40", "blob-h1"),  # the last baseline ledger
         ):
             with self.subTest(through=through):
+                self.seen.clear()
                 gh = FakeGitHub(head, stored)
                 gh.merged_pages = merged
                 notice = self.run_update(gh)
-                blob, tree, commit, written = gh.writes
-                self.assertEqual(blob[1], "/repos/o/r/git/blobs")
-                self.assertEqual(
-                    tree[2]["tree"], [{"path": "problems.json", "mode": "100644", "type": "blob", "sha": "blob1"}]
-                )
-                message = f"Update problem history (3 problems, through {through})"
-                self.assertEqual(commit[2], {"message": message, "tree": "tree1", "parents": [head] if head else []})
-                self.assertEqual((written, gh.head, gh.ledgers[gh.head]["repo"]), (ref, "commit1", "o/r"))
+                self.assertEqual(self.body["ledger"], stored)
+                self.assertEqual(gh.writes, [])  # nothing is written to GitHub from here
+                self.assertEqual(json.loads(self.problems.read_text(encoding="utf-8"))["repo"], "o/r")
+                self.assertEqual(self.handed_over(), {"problems_file": str(self.problems), "problems_base": base})
                 summary = f"Problem history: 3 problems (2 open, 1 new), through {through}"
-                self.assertEqual(notice, f"{summary}; committed commit1 to codeboarding/briefing")
+                self.assertEqual(notice, f"{summary}; saved with the analysis on codeboarding/baseline")
 
-    def test_a_concurrent_update_is_reread_and_the_request_rebuilt_once(self):
-        gh = FakeGitHub("h1", ledger(merged=[]))
-        theirs = ledger(merged=[{"number": 44, "mergedAt": "2026-11-07T11:00:00Z"}])
-        gh.races.append(("h2", theirs))
+    def test_no_older_branch_is_read(self):
+        gh = FakeGitHub()
         self.run_update(gh)
-        first, second = (s["body"] for s in self.seen)
-        self.assertEqual((first["ledger"]["merged"], second["ledger"]), ([], theirs))
-        self.assertEqual(first["issuesThrough"], second["issuesThrough"])
-        self.assertEqual((gh.commits["commit2"]["parents"], gh.head), (["h2"], "commit2"))
+        refs = [v["ref"] for v in gh.calls("ref(qualifiedName:")]
+        self.assertEqual(refs, ["refs/heads/codeboarding/baseline"])
+        self.assertIsNone(self.body["ledger"])
 
-    def test_two_conflicts_give_up_without_failing_the_run(self):
+    def test_a_failed_update_hands_over_nothing(self):
         gh = FakeGitHub("h1", ledger())
-        gh.races += [("h2", ledger()), ("h3", ledger())]
-        line = self.run_main(gh)
-        self.assertEqual(len(self.seen), 2)
-        self.assertEqual(
-            line,
-            "::notice::Problem history skipped: codeboarding/briefing moved twice while this run updated it;"
-            " the next sync carries on",
-        )
-        self.assertEqual(gh.head, "h3")
+        with mock.patch.object(problem_history, "_post", side_effect=RuntimeError("the service answered 500")):
+            line = self.run_main(gh)
+        self.assertTrue(line.startswith("::warning::Updating the problem history failed"))
+        self.assertEqual((self.problems.exists(), self.handed_over()), (False, {}))
 
-    def test_a_ruleset_refusal_is_a_clear_notice_and_not_retried(self):
-        for head, message in (
-            ("h1", "Repository rule violations found\n\nCannot update this protected ref.\n\n"),
-            (None, "Reference update failed"),
-        ):
-            with self.subTest(message=message):
-                self.seen.clear()
-                gh = FakeGitHub(head, ledger() if head else None)
-                gh.refusal = message
-                line = self.run_main(gh)
-                self.assertEqual(len(self.seen), 1)
-                self.assertTrue(line.startswith("::notice::Problem history skipped: GitHub refused to write"))
-                self.assertIn(" ".join(message.split()), line)
-                self.assertIn("a branch named codeboarding", line)
-                self.assertNotIn("\n", line)
-
-    def test_a_ledger_for_another_repository_is_not_committed(self):
+    def test_a_ledger_for_another_repository_is_not_handed_over(self):
         gh = FakeGitHub()
         with mock.patch.object(problem_history, "_post", return_value={"ledger": ledger(repo="x/y")}):
             with self.assertRaisesRegex(ValueError, "no ledger"):
                 self.run_update(gh)
-        self.assertEqual(gh.writes, [])
+        self.assertEqual((self.problems.exists(), self.handed_over()), (False, {}))
 
 
 class MainTests(unittest.TestCase):
@@ -1047,12 +999,16 @@ class WiringTests(unittest.TestCase):
             "inputs.review_guide_url != ''",
             "continue-on-error: true",
             'scripts/problem_history.py"',
+            # in_place analysis has no baseline branch to hold the ledger.
+            "steps.guard.outputs.analysis_branch != ''",
         ):
             self.assertIn(wired, self.step())
-        self.assertLess(
-            self.ACTION.index("- name: Store the analysis\n"),
-            self.ACTION.index("- name: Update problem history"),
-        )
+        # The ledger is committed by Deliver baseline, so it is made first and handed over.
+        order = [self.ACTION.index(f"- name: {n}\n") for n in ("Store the analysis", "Update problem history", "Deliver baseline")]
+        self.assertEqual(order, sorted(order))
+        deliver = self.ACTION[order[2] : self.ACTION.index("\n\n", order[2])]
+        self.assertIn("PROBLEMS_FILE: ${{ steps.problem_history.outputs.problems_file }}", deliver)
+        self.assertIn("PROBLEMS_BASE: ${{ steps.problem_history.outputs.problems_base }}", deliver)
 
     def test_the_step_uses_only_keys_a_composite_run_step_accepts(self):
         # The runner refuses an action.yml whose composite step has any other key, timeout-minutes included,
@@ -1063,7 +1019,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("continue-on-error", keys)
 
     def test_shares_the_remote_features_transport(self):
-        for shared in (ph._bearer, ph._post, ph._github, ph._encode, ph._error_message):
+        for shared in (ph._bearer, ph._post, ph._github, ph._encode):
             self.assertEqual(shared.__module__, "remote_features")
 
 

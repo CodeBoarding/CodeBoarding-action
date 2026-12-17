@@ -63,7 +63,9 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         for name in ("analysis.json", "fingerprint.json", "static_analysis.pkl"):
             (self.analysis / name).write_text(f"{content} {name}\n", encoding="utf-8")
 
-    def _deliver(self, expect_ok: bool = True) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
+    def _deliver(
+        self, expect_ok: bool = True, **extra: str
+    ) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
         output = self.root / "github-output"
         output.write_text("", encoding="utf-8")
         result = subprocess.run(
@@ -82,6 +84,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
                 "REPOSITORY": "owner/repo",
                 "SYNCED_BRANCH": "main",
                 "BASELINE_BRANCH": BRANCH,
+                **extra,
             },
             capture_output=True,
             text=True,
@@ -142,6 +145,77 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         message = git(self.remote, "log", "-1", "--format=%B", BRANCH)
         self.assertIn(f"CodeBoarding-Source: {new_main}", message)
         self.assertIn("CodeBoarding-Branch: main", message, "the branch it keeps the analysis of")
+
+    def _ledger(self, name: str) -> dict[str, str]:
+        """The problem history step's hand-over: a ledger file, and the blob it started from."""
+        path = self.root / f"problems-{name}.json"
+        path.write_text(json.dumps({"schema": 1, "repo": "owner/repo", "run": name}), encoding="utf-8")
+        held = subprocess.run(
+            ["git", "rev-parse", "-q", "--verify", f"{BRANCH}:.codeboarding/problems.json"],
+            cwd=self.remote, capture_output=True, text=True, check=False,
+        ).stdout.strip()
+        return {"PROBLEMS_FILE": str(path), "PROBLEMS_BASE": held}
+
+    def _problems(self, ref: str = BRANCH) -> str | None:
+        shown = subprocess.run(
+            ["git", "show", f"{ref}:.codeboarding/problems.json"], cwd=self.remote, capture_output=True, text=True
+        )
+        return json.loads(shown.stdout)["run"] if shown.returncode == 0 else None
+
+    def test_the_problem_history_is_saved_in_the_same_commit_as_the_analysis(self) -> None:
+        self._deliver(**self._ledger("first"))
+        (only,) = self._branch_log()
+        self.assertEqual(self._problems(), "first")
+        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"), "first analysis.json")
+
+        self._push_code("feature")
+        self._analysis("second")
+        self._deliver(**self._ledger("second"))
+
+        log = self._branch_log()
+        self.assertEqual(len(log), 2)
+        self.assertEqual(log[0].split()[1:], [only.split()[0]], "a fast-forward on the last baseline")
+        self.assertEqual((self._problems(), self._problems(f"{BRANCH}~1")), ("second", "first"))
+        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"), "second analysis.json")
+
+    def test_a_sync_without_an_update_keeps_the_last_problem_history(self) -> None:
+        # The update failed, timed out or is off: the analysis is saved, the list stays.
+        self._deliver(**self._ledger("first"))
+        self._push_code("feature")
+        self._analysis("second")
+
+        _result, values = self._deliver()
+
+        self.assertEqual(values["committed"], "true")
+        self.assertEqual(len(self._branch_log()), 2)
+        self.assertEqual(self._problems(), "first")
+        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"), "second analysis.json")
+
+    def test_a_ledger_made_from_an_older_history_never_replaces_a_newer_one(self) -> None:
+        # Two syncs read the same history; the other saved its update first.
+        self._deliver(**self._ledger("first"))
+        stale = self._ledger("stale")
+        self._push_code("other")
+        self._analysis("other")
+        self._deliver(**self._ledger("newer"))
+        self._push_code("mine")
+        self._analysis("mine")
+
+        result, values = self._deliver(**stale)
+
+        self.assertEqual(values["committed"], "true", "the analysis is still saved")
+        self.assertEqual(self._problems(), "newer")
+        self.assertIn("Another sync updated the problem history", result.stdout)
+
+    def test_a_replayed_sync_adds_no_commit_and_no_duplicate(self) -> None:
+        self._deliver(**self._ledger("first"))
+        replay = self._ledger("first")
+        self.assertEqual(replay["PROBLEMS_BASE"], git(self.remote, "rev-parse", f"{BRANCH}:.codeboarding/problems.json"))
+
+        _result, values = self._deliver(**replay)
+
+        self.assertEqual(values["committed"], "false")
+        self.assertEqual(len(self._branch_log()), 1)
 
     def test_a_rerun_on_the_same_commit_adds_nothing(self) -> None:
         self._deliver()

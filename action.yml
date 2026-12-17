@@ -168,9 +168,10 @@ inputs:
     description: >-
       Off by default: nothing is sent or written. When 'true', every sync run (a push to the
       analysed branch) sends this repository's issues and merged pull requests to the CodeBoarding
-      service at review_guide_url, and commits the problem list it returns as problems.json on
-      codeboarding/briefing, an orphan branch in this repository with one commit per update that is
-      never merged and runs no workflow. The sync job then needs contents: write, issues: read,
+      service at review_guide_url, and saves the problem list it returns as
+      .codeboarding/problems.json in the same codeboarding/baseline commit as the analysis. It needs
+      the default codeboarding_analysis_location; with in_place it does not run. A run whose update
+      fails keeps the last saved list. The sync job then needs contents: write, issues: read,
       pull-requests: read, actions: read and id-token: write: the service is sent the run's OIDC
       token, never its GITHUB_TOKEN, and without id-token: write the update is skipped. It never
       fails the run.
@@ -642,6 +643,26 @@ runs:
         overwrite: false
         if-no-files-found: ignore
 
+    # Opt-in; never fails the run. A composite step cannot set timeout-minutes (the runner rejects
+    # the key), so the script stops itself after 10 minutes. Runs before Deliver baseline, which
+    # commits the ledger it hands over beside the analysis; in_place analysis has no baseline branch
+    # to hold it, so the step does not run there.
+    - name: Update problem history
+      id: problem_history
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.problem_history == 'true' && inputs.review_guide_url != '' && steps.guard.outputs.analysis_branch != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
+        REPOSITORY: ${{ github.repository }}
+        BRANCH: ${{ steps.guard.outputs.synced_branch }}
+        PROBLEMS_FILE: ${{ runner.temp }}/codeboarding-problems.json
+        PUSH_SHA: ${{ github.sha }}
+        PUSH_BEFORE: ${{ github.event.before }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        LICENSE_KEY: ${{ inputs.license_key }}
+      run: python3 "$GITHUB_ACTION_PATH/scripts/problem_history.py"
+
     - name: Deliver baseline
       id: sync_commit
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync'
@@ -656,24 +677,10 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github_token }}
         GITHUB_SERVER_URL: ${{ github.server_url }}
         REPOSITORY: ${{ github.repository }}
+        # Set only when the problem history step handed over a ledger; otherwise the tip's is kept.
+        PROBLEMS_FILE: ${{ steps.problem_history.outputs.problems_file }}
+        PROBLEMS_BASE: ${{ steps.problem_history.outputs.problems_base }}
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
-
-    # Opt-in; never fails the run. A composite step cannot set timeout-minutes (the runner rejects
-    # the key), so the script stops itself after 10 minutes.
-    - name: Update problem history
-      id: problem_history
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.problem_history == 'true' && inputs.review_guide_url != ''
-      continue-on-error: true
-      shell: bash
-      env:
-        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
-        REPOSITORY: ${{ github.repository }}
-        BRANCH: ${{ steps.guard.outputs.synced_branch }}
-        PUSH_SHA: ${{ github.sha }}
-        PUSH_BEFORE: ${{ github.event.before }}
-        GITHUB_TOKEN: ${{ inputs.github_token }}
-        LICENSE_KEY: ${{ inputs.license_key }}
-      run: python3 "$GITHUB_ACTION_PATH/scripts/problem_history.py"
 
     - name: Write sync summary
       if: always() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync'
