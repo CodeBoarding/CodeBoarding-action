@@ -210,7 +210,7 @@ only for this repository and pull request. A fresh analysis ignores both inputs 
 available if generation fails. After a rebase, or if the previous commit cannot be confirmed as
 an ancestor within the fetched history, the service reviews the current change from scratch.
 
-A second request, `POST /v1/interface`, sent beside the guide's, reads what one commit provides to and requires from other
+A second request, `POST /v1/interface`, reads what one commit provides to and requires from other
 repositories: the packages it publishes and depends on, the symbols it imports, the HTTP routes it
 serves and calls, the services and hosts it runs or reaches, and the repositories and actions it uses.
 The service parses and calls no model, so no provider headers are sent. The request carries the
@@ -278,20 +278,35 @@ one, and the log names how many and which.
 The answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
 
 - In a review, the head's goes in the artifact as `closed/interface.json` and the merge base's as
-  `closed/interface.base.json`. When the base analysis the review used holds the merge base's interface
-  from the head's extractor version, which it does when sync saved it, that file is copied without asking
-  the service again. An error document is never copied. When the head's interface failed, the base is not
-  asked for and no `closed/interface.base.json` is saved, since there is nothing to compare it with.
-- In sync, it is read after the analysis and before delivery, and saved beside `analysis.json` in the
-  same commit, wherever sync commits the analysis: on `codeboarding/baseline`, or with
-  `codeboarding_analysis_location: in_place` under `.codeboarding/` on the code branch itself (a rerun
-  that changes nothing commits nothing), and in the base analysis published for reviews. Sync sends only the run's OIDC token, never `github_token`, which can write to the repository,
-  so the sync job needs `id-token: write`.
+  `closed/interface.base.json`, both from one extractor version: a stored base from another version is
+  asked for again, a stored head is asked for again when the service read the base with a newer version,
+  and a base that still does not match is left out. When the head's interface failed, the base is not
+  asked for and no `closed/interface.base.json` is saved, since there is nothing to compare it with. It is
+  read in a process of its own, started before the guide's request, that shares nothing with it: it mints
+  its own OIDC token in memory (no license file), works in a directory of its own, writes nothing the
+  guide's request reads, and stops itself after 5 minutes. The step waits for it at most 30 seconds past
+  that, counted from the step's start, then takes its files into the artifact, which is uploaded after.
+- In sync, it is read after the analysis is stored and before delivery, and committed beside
+  `analysis.json` in the same commit, wherever sync commits the analysis: on `codeboarding/baseline`, or
+  with `codeboarding_analysis_location: in_place` under `.codeboarding/` on the code branch itself (a
+  rerun that changes nothing commits nothing). The step stops itself after 5 minutes. Sync sends only the
+  run's OIDC token, never `github_token`, which can write to the repository, so the sync job needs
+  `id-token: write`.
+
+Every final answer, an interface or an error that asking again could not change (`too_many_entries`,
+`over_budget`), is also stored for 30 days as the artifact `codeboarding-interface-<commit>-<tree>`, with
+a `metadata.json` that names the request it answers: the service URL, the tags, the component tree, the
+rules the evidence is collected by and the request's format. A later run that reads the same commit and
+tree with the same request reuses it without collecting or sending anything; any change to the request
+asks again. A run that gets no final answer (an outage, a timeout, a refused caller) hands on the stored
+final one, when there is one, and stores nothing, so the store only ever holds final answers and a good
+answer is never replaced by a failure. A fork's head is never stored, nothing is stored or reused on GitHub
+Enterprise Server, and `fresh_analysis: true` reuses nothing stored.
 
 **Sync now sends this repository's manifests and configuration files (secrets blanked), import statements, address lines and file list to the service on every push** while
 `review_guide_url` is set, which is the default. Set it to `''` to keep them on the runner.
 
-When the service gives no interface, an error document is saved in its place, wherever the interface
+When a run has no interface, an error document is saved in its place, wherever the interface
 would have been, so a reader can tell a failed read from none:
 
 ```json
@@ -304,8 +319,8 @@ route, `over_budget` for an extraction over its time or memory, `too_many_entrie
 cap on entries (the only code that also carries the service's `family`), `too_large` for an interface too
 large to answer and `failed` when the service broke. `error` is `request_failed` for anything else: an
 error answer that names no code, a `too_many_entries` answer without its family, no answer within 3
-minutes, an answer that is no interface of the commit asked about, a request too large to send, or in
-sync a missing `id-token: write`. `detail` is one line for people, at most 500 characters, a cut one
+minutes or within the step's 5, an answer that is no interface of the commit asked about, a request too
+large to send, or in sync a missing `id-token: write`. `detail` is one line for people, at most 500 characters, a cut one
 ending in `...`. Each is one line in the log, a notice unless the service answered 401, 402, 403 or 404
 or the request was not sent; none fails the run or the step. A sync whose interface step crashed before
 saving anything stores a `request_failed` error document too, so the committed analysis never keeps an

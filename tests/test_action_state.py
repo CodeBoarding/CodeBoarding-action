@@ -292,7 +292,9 @@ class NameTests(StoreTestCase):
         tree = self._git(self.work, "rev-parse", f"{plain}^{{tree}}")
         self.assertEqual(names["base_name"], f"codeboarding-base-{analysed}-{tree}")
         self.assertEqual(names["claim_name"], f"codeboarding-building-{analysed}")
+        self.assertEqual(names["interface_base_name"], f"codeboarding-interface-{analysed}-{tree}")
         self.assertNotIn("head_name", names)
+        self.assertNotIn("interface_head_name", names)
 
     def test_the_user_configuration_is_part_of_the_tree(self) -> None:
         first = self.commit({"app.py": "pass\n"})
@@ -315,6 +317,8 @@ class NameTests(StoreTestCase):
         self.assertEqual(names["head_name"], f"codeboarding-base-{head}-{tree(head)}")
         self.assertEqual(names["warmstart_name"], "codeboarding-warmstart-pr7")
         self.assertEqual(names["claim_name"], f"codeboarding-building-{base}")
+        self.assertEqual(names["interface_base_name"], f"codeboarding-interface-{base}-{tree(base)}")
+        self.assertEqual(names["interface_head_name"], f"codeboarding-interface-{head}-{tree(head)}")
         self.assertTrue((self.stage_dir / "claim" / "claim.json").is_file())
 
     def test_a_fork_gets_no_name_it_could_store_under(self) -> None:
@@ -324,7 +328,9 @@ class NameTests(StoreTestCase):
         names = self.names(MERGE_BASE_SHA=base, PR_NUMBER="7", IS_FORK="true")
 
         self.assertIn("base_name", names, "a fork review still reads the stored base")
+        self.assertIn("interface_base_name", names, "and its stored interface")
         self.assertNotIn("head_name", names)
+        self.assertNotIn("interface_head_name", names)
         self.assertNotIn("warmstart_name", names)
         self.assertFalse((self.stage_dir / "claim").exists())
 
@@ -838,19 +844,97 @@ class SyncTests(StoreTestCase):
         self.assertEqual((self.calls()[0]["seed"], self.calls()[0]["static"]), (None, "kept static"))
 
 
+class InterfaceFetchTests(StoreTestCase):
+    """fetch-state.sh with OPTIONAL=true, as the interface reads its store: never a failure, and quiet on a miss."""
+
+    def fetch(self, name: str) -> subprocess.CompletedProcess:
+        env = self.env(ARTIFACT_NAME=name, DEST=str(self.root / "stored"), OPTIONAL="true", GITHUB_OUTPUT="")
+        return subprocess.run([str(SCRIPTS / "fetch-state.sh")], env=env, capture_output=True, text=True, check=False)
+
+    def test_a_stored_interface_is_fetched(self) -> None:
+        self.store("codeboarding-interface-b", {"interface.json": "final", "metadata.json": "{}"})
+
+        result = self.fetch("codeboarding-interface-b")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "stored" / "interface.json").read_text(), "final")
+
+    def test_a_miss_says_nothing(self) -> None:
+        self.store("codeboarding-interface-h", {"interface.json": "head final"})
+
+        result = self.fetch("codeboarding-interface-b")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "stored").exists())
+        self.assertNotIn("::", result.stdout + result.stderr)
+
+    def test_an_api_error_is_one_plain_line_and_no_failure(self) -> None:
+        self.gh["fail"] = ["actions/artifacts"]
+
+        result = self.fetch("codeboarding-interface-b")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(
+            "Going on without codeboarding-interface-b: Could not list the stored analyses in owner/repo.",
+            result.stdout,
+        )
+        self.assertNotIn("::error::", result.stdout + result.stderr)
+
+
 class InterfaceWiringTests(unittest.TestCase):
     def _steps(self) -> list[str]:
         return (ROOT / "action.yml").read_text(encoding="utf-8").split("\n    - name: ")
 
-    def test_sync_reads_the_interface_wherever_it_commits_the_analysis(self) -> None:
+    def _step(self, name: str) -> str:
+        return next(s for s in self._steps() if s.startswith(f"{name}\n"))
+
+    def _condition(self, name: str) -> str:
+        return next(line for line in self._step(name).splitlines() if line.strip().startswith("if:"))
+
+    def test_sync_reads_the_interface_after_storing_the_analysis_and_before_delivery(self) -> None:
         # in_place commits interface.json beside analysis.json too, on GitHub Enterprise Server as on GitHub.com.
         names = [s.split("\n", 1)[0] for s in self._steps()]
-        step = next(s for s in self._steps() if s.startswith("Read the interface\n"))
-        self.assertLess(names.index("Read the interface"), names.index("Deliver baseline"))
-        condition = next(line for line in step.splitlines() if line.strip().startswith("if:"))
+        order = ["Store the analysis", "Read the interface", "Store the interface", "Deliver baseline"]
+        self.assertEqual([names.index(name) for name in order], sorted(names.index(name) for name in order))
+        condition = self._condition("Read the interface")
         self.assertIn("inputs.review_guide_url != ''", condition)
         self.assertNotIn("analysis_branch", condition)
         self.assertNotIn("server_url", condition)
+
+    def test_delivery_commits_what_the_interface_step_handed_on(self) -> None:
+        handed_on = "${{ runner.temp }}/codeboarding-interface/closed/interface.json"
+        self.assertIn(f"INTERFACE_PATH: {handed_on}\n", self._step("Deliver baseline"))
+        for step in ("Read the interface", "Generate review journeys and Flow review and read the interface"):
+            self.assertIn("INTERFACE_DIR: ${{ runner.temp }}/codeboarding-interface\n", self._step(step))
+
+    def test_each_interface_upload_stores_what_its_step_staged_under_the_name_it_gives(self) -> None:
+        for upload, output, role in (
+            ("Store the interface", "steps.interface.outputs.base_store", "base"),
+            ("Store the head interface", "steps.remote_features.outputs.head_store", "head"),
+            ("Store the base interface", "steps.remote_features.outputs.base_store", "base"),
+        ):
+            with self.subTest(upload):
+                step = self._step(upload)
+                self.assertIn(f"name: ${{{{ {output} }}}}\n", step)
+                self.assertIn(f"path: ${{{{ runner.temp }}}}/codeboarding-interface/{role}\n", step)
+                self.assertIn("retention-days: 30\n", step)
+                self.assertIn("steps.guard.outputs.is_fork != 'true'", self._condition(upload))
+                self.assertIn("github.server_url == 'https://github.com'", self._condition(upload))
+
+    def test_the_store_is_read_only_where_it_is_kept_and_not_on_a_fresh_analysis(self) -> None:
+        for step, names in (
+            ("Read the interface", ("INTERFACE_BASE_NAME",)),
+            (
+                "Generate review journeys and Flow review and read the interface",
+                ("INTERFACE_BASE_NAME", "INTERFACE_HEAD_NAME"),
+            ),
+        ):
+            with self.subTest(step):
+                text = self._step(step)
+                self.assertIn("FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}\n", text)
+                for name in names:
+                    line = next(line for line in text.splitlines() if line.strip().startswith(f"{name}:"))
+                    self.assertIn("github.server_url == 'https://github.com' && steps.state.outputs.", line)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Copies Core's persisted artifacts, and the analysed commit's interface, into .codeboarding, and prints
 # each path it installs or removes for delivery to stage. INTERFACE is the interface step's state
-# (read, off or failed); REPOSITORY and ANALYZED_SHA name the commit an error document is stored for.
+# (read, off or failed) and INTERFACE_PATH the interface.json it hands on; REPOSITORY and ANALYZED_SHA name
+# the commit an error document is stored for.
 set -euo pipefail
 # Stdout is captured by the caller, so the error goes to stderr; the reason goes
 # to the step's outputs for the job summary.
@@ -53,15 +54,14 @@ elif [ -e "$health_target" ]; then
 fi
 printf '%s\n' "$health_target"
 
-# The analysed commit's interface, or the error document stored when the service gave none:
-# remote_features.py sync writes it beside the analysis directory, not in it, so it is never one a seed
-# carried over from another commit. A step that tried and stopped before writing either (INTERFACE=failed,
-# a crash) gets an error document here, so the commit never keeps an older commit's interface. A run that
-# did not ask (off) removes the last one. The error document's notice goes to stderr: stdout is the path list.
-interface_source="$(dirname "$ANALYSIS_DIR")/interface.json"
+# The analysed commit's interface, or the error document stored when the service gave none, as
+# remote_features.py sync hands it on in its own directory, so never one a seed carried over from another
+# commit. A step that tried and stopped before handing on either (INTERFACE=failed, a crash) gets an error
+# document here, so the commit never keeps an older commit's interface. A run that did not ask (off) removes
+# the last one. The error document's notice goes to stderr: stdout is the path list.
 interface_target="$output/interface.json"
-if [ -f "$interface_source" ]; then
-  cp "$interface_source" "$interface_target"
+if [ "$INTERFACE" != off ] && [ -f "${INTERFACE_PATH:-}" ]; then
+  cp "$INTERFACE_PATH" "$interface_target"
 elif [ "$INTERFACE" = failed ]; then
   python3 "$ACTION_PATH/scripts/remote_features.py" interface-error "$interface_target" \
     "$REPOSITORY" "$ANALYZED_SHA" "the interface step stopped before storing a result" >&2

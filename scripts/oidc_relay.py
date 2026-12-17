@@ -98,6 +98,7 @@ def _mint_oidc_token(config: RelayConfig) -> str:
 
 def _authorization(config: RelayConfig) -> str:
     token = _mint_oidc_token(config)
+    license_key = ""
     if config.license_file is not None:
         try:
             license_key = config.license_file.read_text(encoding="utf-8").strip()
@@ -105,8 +106,13 @@ def _authorization(config: RelayConfig) -> str:
             raise RelayError("license_unreadable", "could not read CodeBoarding license") from exc
         if not license_key:
             raise RelayError("license_unreadable", "CodeBoarding license is empty")
-        token = f"{token}~codeboarding-license~{license_key}"
-    return f"Bearer {token}"
+    return authorization(token, license_key)
+
+
+def authorization(token: str, license_key: str) -> str:
+    """The Authorization value the proxy and the service read: the OIDC token, and the license after it
+    when there is one."""
+    return f"Bearer {token}~codeboarding-license~{license_key}" if license_key else f"Bearer {token}"
 
 
 def _upstream_url(base_url: str, path: str) -> str:

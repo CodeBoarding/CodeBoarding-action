@@ -309,7 +309,13 @@ class InterfaceDeliveryCases:
     ref: str  # the branch that commit lands on
 
     def _sync(self, **extra: str) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
-        return self._deliver(BASELINE_BRANCH=self.location, **extra)
+        return self._deliver(BASELINE_BRANCH=self.location, INTERFACE_PATH=str(self._interface()), **extra)
+
+    def _interface(self) -> Path:
+        """Where remote_features.py sync hands the interface on: its own directory, never the analysis's."""
+        path = self.analysis.parent.parent / "codeboarding-interface" / "closed" / "interface.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
 
     def _committed_interface(self) -> str:
         return git(self.remote, "show", f"{self.ref}:.codeboarding/interface.json")
@@ -318,9 +324,8 @@ class InterfaceDeliveryCases:
         return git(self.remote, "ls-tree", "-r", "--name-only", self.ref).splitlines()
 
     def test_the_interface_this_run_read_is_in_the_commit_of_its_analysis_and_a_rerun_adds_nothing(self) -> None:
-        # remote_features.py sync writes it beside the analysis directory, never in it.
         interface = '{"schema": 1, "extractor": "2026.12.2", "sha": "s",  "entries": []}'
-        (self.analysis.parent / "interface.json").write_text(interface, encoding="utf-8")
+        self._interface().write_text(interface, encoding="utf-8")
 
         self._sync(INTERFACE="read")
         tip = git(self.remote, "rev-parse", self.ref)
@@ -335,7 +340,7 @@ class InterfaceDeliveryCases:
 
     def test_a_changed_interface_on_the_same_commit_is_committed_whatever_names_it_lists(self) -> None:
         # One line: a line filter on "timestamp" would hide any change to it.
-        interface = self.analysis.parent / "interface.json"
+        interface = self._interface()
         interface.write_text('{"extractor": "1", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
         self._sync(INTERFACE="read")
         interface.write_text('{"extractor": "2", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
@@ -353,7 +358,7 @@ class InterfaceDeliveryCases:
 
     def test_the_error_document_a_failed_read_saved_replaces_the_last_interface(self) -> None:
         # remote_features.py sync saves it in place of the interface: never an older commit's interface.
-        interface = self.analysis.parent / "interface.json"
+        interface = self._interface()
         interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
         self._sync(INTERFACE="read")
         sha = self._push_code("feature")
@@ -368,7 +373,7 @@ class InterfaceDeliveryCases:
 
     def test_a_step_that_stopped_before_saving_anything_commits_an_error_document(self) -> None:
         # INTERFACE=failed with no file: the step crashed. The commit says so rather than keep the last one.
-        interface = self.analysis.parent / "interface.json"
+        interface = self._interface()
         interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
         self._sync(INTERFACE="read")
         interface.unlink()
@@ -390,9 +395,9 @@ class InterfaceDeliveryCases:
         self.assertIn(line, result.stderr)
 
     def test_a_later_run_that_did_not_ask_for_the_interface_drops_it(self) -> None:
-        # Turning the interface off (source off, no service URL, the step skipped) is no outage: nothing stale
+        # Turning the interface off (no service URL, the step skipped) is no outage: nothing stale
         # stays behind.
-        interface = self.analysis.parent / "interface.json"
+        interface = self._interface()
         interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
         self._sync(INTERFACE="read")
         interface.unlink()
