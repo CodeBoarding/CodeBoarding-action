@@ -1,11 +1,11 @@
 {
  "metadata":{
-  "generated_at":"2026-12-16T21:54:48.326998+00:00",
-  "source_tree_hash":"4d82d80a6618d0c6b22b209c1f09198e15f5e40015322680e9cd6ca5c7af615e",
+  "generated_at":"2026-12-17T07:56:14.301348+00:00",
+  "source_tree_hash":"d96bb92164c73f478b19b0fe40725aa897e8fc43bbc92d32824e3fe154fadab2",
   "repo_name":".codeboarding-target",
   "depth_level":2,
   "depth_cap":2,
-  "file_coverage_summary":{"total_files":75,"analyzed":8,"not_analyzed":67,"not_analyzed_by_reason":{"other":40,"codeboardingignore":27}},
+  "file_coverage_summary":{"total_files":73,"analyzed":8,"not_analyzed":65,"not_analyzed_by_reason":{"other":38,"codeboardingignore":27}},
   "tree_spec":{
    "version":5,
    "scopes":{
@@ -50,7 +50,7 @@
    "output_version":1
   }
  },
- "description":"This scope provides automation utilities and GitHub Action preflight checkers for CodeBoarding runs. It validates repository workflow depth caps and LLM credentials before execution, runs the analysis engine CLI, proxies short-lived OIDC authentication tokens, renders visual architecture diffs, and captures failure telemetry.",
+ "description":"This scope provides automation utilities and GitHub Action preflight checkers for CodeBoarding runs. It validates repository workflow depth caps and LLM credentials before execution, runs the analysis engine CLI, proxies short-lived OIDC authentication tokens, queries remote review and merge-risk features, renders visual architecture diffs, and captures failure telemetry.",
  "files":{
   "scripts/analyze_repository.py":{
    "content_hash":"fd2cb22a23f8d209",
@@ -65,47 +65,46 @@
    }
   },
   "scripts/diff_to_mermaid.py":{
-   "content_hash":"409269e5baccdba9",
-   "module_hash":"f7391bc4274c4ea8",
+   "content_hash":"971ca8096df85a11",
+   "module_hash":"f314904ec6d874ca",
    "methods":{
-    "scripts.diff_to_mermaid._relation_dict":[57,65,"FUNCTION","801e1bc47ec57702","Sk4lnS3SYwCY"],
-    "scripts.diff_to_mermaid._diff_view":[68,107,"FUNCTION","a8473266180c9ca7","0q-7Vy1F7BLp"],
-    "scripts.diff_to_mermaid._diff_view.level":[74,95,"FUNCTION","ea47664f4403e0e3","ylg7oxy3IOnY"],
-    "scripts.diff_to_mermaid.read_analysis_json":[110,114,"FUNCTION","47fd5e4824a8bbe9","887R0djEiCUD"],
-    "scripts.diff_to_mermaid.load_analysis":[117,134,"FUNCTION","1884b94e63afc0d5","Mv6S6gLHcLQw"],
-    "scripts.diff_to_mermaid._comp_id":[140,141,"FUNCTION","0cb8d9398468a0e6","5S_Dtq8NKTqd"],
-    "scripts.diff_to_mermaid._comp_name":[144,145,"FUNCTION","399b6e3662e7ce1f","_jro0LT923le"],
-    "scripts.diff_to_mermaid._file_methods":[148,149,"FUNCTION","b54d71b9e1b80e63","H7sykVUe3Tlf"],
-    "scripts.diff_to_mermaid._methods_by_file":[152,159,"FUNCTION","4ba9b19ab0f246f2","F-wUteD5Q0M6"],
-    "scripts.diff_to_mermaid._has_structural_changes":[162,165,"FUNCTION","d4511a8ccbf2073d","jB6kejQQzLes"],
-    "scripts.diff_to_mermaid._has_method_changes":[168,173,"FUNCTION","737fc9898cef0f98","PaT4a6cHtXNj"],
-    "scripts.diff_to_mermaid._content_changed":[176,179,"FUNCTION","85ed060789d16481","g3TrlhJs-Cyp"],
-    "scripts.diff_to_mermaid._changed_files":[182,189,"FUNCTION","4985f13a96d808b6","lfInwtQPvpEg"],
-    "scripts.diff_to_mermaid.analysed_files_changed":[192,204,"FUNCTION","06bc4749ffc8f5e6","iMxUKF80BnSM"],
-    "scripts.diff_to_mermaid._analysis_changes":[207,221,"FUNCTION","97d732e3640c7811","UfCtVx5AIvqr"],
-    "scripts.diff_to_mermaid._owns_analysis_change":[224,239,"FUNCTION","2517e5dff08a1eac","4qzjTNsbYK1J"],
-    "scripts.diff_to_mermaid._rel_key":[242,245,"FUNCTION","e8de4cfb9ef31082","TSXuYdJ72bs9"],
-    "scripts.diff_to_mermaid._diff_relations":[248,294,"FUNCTION","652dc3832988ab8d","V8WKe0nEn-6U"],
-    "scripts.diff_to_mermaid._has_changes":[297,305,"FUNCTION","785661b1b374b761","tYsFWEYK5uRI"],
-    "scripts.diff_to_mermaid._diff_components":[308,353,"FUNCTION","7f3d3b547750caa7","q5WyyKjE5fFH"],
-    "scripts.diff_to_mermaid.build_diff":[356,379,"FUNCTION","03d7ac8c994d57db","F0NkbDvZ8VGk"],
-    "scripts.diff_to_mermaid._sanitize":[385,387,"FUNCTION","0c4a83ab88d80bc0","CwtbfpWnheiC"],
-    "scripts.diff_to_mermaid._esc":[409,415,"FUNCTION","e45c5105d8af2dc4","HE1L1j0jzVeQ"],
-    "scripts.diff_to_mermaid._truncate":[418,420,"FUNCTION","751d4ca80e5e5268","tdijfpjDV15S"],
-    "scripts.diff_to_mermaid._display_status":[423,424,"FUNCTION","d5b585da051d6666","OXffzR9V7TEA"],
-    "scripts.diff_to_mermaid._Scope":[427,471,"CLASS","95389df8539e5091","XUL4Y3xipOx3"],
-    "scripts.diff_to_mermaid._Scope.__init__":[438,460,"METHOD","f1143a47440e417d","cqoXYvkFPQFL"],
-    "scripts.diff_to_mermaid._Scope.resolve":[462,471,"METHOD","5bfc527e15cdf1cd","98qsHCFEQtcr"],
-    "scripts.diff_to_mermaid._filter_changed":[474,516,"FUNCTION","91c6dccaa5a809e1","thQmRJ19faeL"],
-    "scripts.diff_to_mermaid._filter_changed.touches":[507,509,"FUNCTION","e1a0c69dff6f9b3d","qKgmwBWTdUUH"],
-    "scripts.diff_to_mermaid._init_directive":[519,538,"FUNCTION","90d7c75c50f440b4","Rdz4hLImeF3G"],
-    "scripts.diff_to_mermaid._count_changed_components":[541,548,"FUNCTION","18a0b2e0cc0785cd","q_HngE29q6de"],
-    "scripts.diff_to_mermaid._has_changed_relations":[551,555,"FUNCTION","06ad82ce29818493","a_NHTYPuQQiF"],
-    "scripts.diff_to_mermaid.render_mermaid":[558,685,"FUNCTION","8b7c6d2420ad9ae7","wY93imwZKbY9"],
-    "scripts.diff_to_mermaid.render_mermaid.build":[587,660,"FUNCTION","938fa3c85e73367b","pFxw4A2IGdPF"],
-    "scripts.diff_to_mermaid.render_mermaid.build.emit_edges":[598,610,"FUNCTION","beb1d84227b5ecb3","33tEmEKMIixO"],
-    "scripts.diff_to_mermaid.render_mermaid.build.emit_level":[612,629,"FUNCTION","bab2f4f0a975b7d6","aFEHIVfpNJT1"],
-    "scripts.diff_to_mermaid.main":[691,734,"FUNCTION","92e0174d2c12d091","JQQ_ZmE7FWra"]
+    "scripts.diff_to_mermaid._relation_dict":[55,63,"FUNCTION","801e1bc47ec57702","Sk4lnS3SYwCY"],
+    "scripts.diff_to_mermaid._diff_view":[66,105,"FUNCTION","a8473266180c9ca7","0q-7Vy1F7BLp"],
+    "scripts.diff_to_mermaid._diff_view.level":[72,93,"FUNCTION","ea47664f4403e0e3","ylg7oxy3IOnY"],
+    "scripts.diff_to_mermaid.read_analysis_json":[108,112,"FUNCTION","47fd5e4824a8bbe9","887R0djEiCUD"],
+    "scripts.diff_to_mermaid.load_analysis":[115,132,"FUNCTION","1884b94e63afc0d5","Mv6S6gLHcLQw"],
+    "scripts.diff_to_mermaid._comp_id":[138,139,"FUNCTION","0cb8d9398468a0e6","5S_Dtq8NKTqd"],
+    "scripts.diff_to_mermaid._comp_name":[142,143,"FUNCTION","399b6e3662e7ce1f","_jro0LT923le"],
+    "scripts.diff_to_mermaid._file_methods":[146,147,"FUNCTION","b54d71b9e1b80e63","H7sykVUe3Tlf"],
+    "scripts.diff_to_mermaid._methods_by_file":[150,157,"FUNCTION","4ba9b19ab0f246f2","F-wUteD5Q0M6"],
+    "scripts.diff_to_mermaid._has_structural_changes":[160,163,"FUNCTION","d4511a8ccbf2073d","jB6kejQQzLes"],
+    "scripts.diff_to_mermaid._has_method_changes":[166,171,"FUNCTION","737fc9898cef0f98","PaT4a6cHtXNj"],
+    "scripts.diff_to_mermaid._content_changed":[174,177,"FUNCTION","85ed060789d16481","g3TrlhJs-Cyp"],
+    "scripts.diff_to_mermaid._changed_files":[180,187,"FUNCTION","4985f13a96d808b6","lfInwtQPvpEg"],
+    "scripts.diff_to_mermaid.analysed_files_changed":[190,202,"FUNCTION","06bc4749ffc8f5e6","iMxUKF80BnSM"],
+    "scripts.diff_to_mermaid._analysis_changes":[205,219,"FUNCTION","97d732e3640c7811","UfCtVx5AIvqr"],
+    "scripts.diff_to_mermaid._owns_analysis_change":[222,237,"FUNCTION","2517e5dff08a1eac","4qzjTNsbYK1J"],
+    "scripts.diff_to_mermaid._rel_key":[240,243,"FUNCTION","e8de4cfb9ef31082","TSXuYdJ72bs9"],
+    "scripts.diff_to_mermaid._diff_relations":[246,292,"FUNCTION","652dc3832988ab8d","V8WKe0nEn-6U"],
+    "scripts.diff_to_mermaid._has_changes":[295,303,"FUNCTION","785661b1b374b761","tYsFWEYK5uRI"],
+    "scripts.diff_to_mermaid._diff_components":[306,351,"FUNCTION","7f3d3b547750caa7","q5WyyKjE5fFH"],
+    "scripts.diff_to_mermaid.build_diff":[354,377,"FUNCTION","03d7ac8c994d57db","F0NkbDvZ8VGk"],
+    "scripts.diff_to_mermaid._sanitize":[383,385,"FUNCTION","0c4a83ab88d80bc0","CwtbfpWnheiC"],
+    "scripts.diff_to_mermaid._esc":[407,413,"FUNCTION","e45c5105d8af2dc4","HE1L1j0jzVeQ"],
+    "scripts.diff_to_mermaid._truncate":[416,418,"FUNCTION","751d4ca80e5e5268","tdijfpjDV15S"],
+    "scripts.diff_to_mermaid._display_status":[421,422,"FUNCTION","d5b585da051d6666","OXffzR9V7TEA"],
+    "scripts.diff_to_mermaid._Scope":[425,469,"CLASS","95389df8539e5091","XUL4Y3xipOx3"],
+    "scripts.diff_to_mermaid._Scope.__init__":[436,458,"METHOD","f1143a47440e417d","cqoXYvkFPQFL"],
+    "scripts.diff_to_mermaid._Scope.resolve":[460,469,"METHOD","5bfc527e15cdf1cd","98qsHCFEQtcr"],
+    "scripts.diff_to_mermaid._filter_changed":[472,514,"FUNCTION","91c6dccaa5a809e1","thQmRJ19faeL"],
+    "scripts.diff_to_mermaid._filter_changed.touches":[505,507,"FUNCTION","e1a0c69dff6f9b3d","qKgmwBWTdUUH"],
+    "scripts.diff_to_mermaid._count_changed_components":[517,524,"FUNCTION","18a0b2e0cc0785cd","q_HngE29q6de"],
+    "scripts.diff_to_mermaid._has_changed_relations":[527,531,"FUNCTION","06ad82ce29818493","a_NHTYPuQQiF"],
+    "scripts.diff_to_mermaid.render_mermaid":[534,655,"FUNCTION","c17ef7243d185b39","wY93imwZKbY9"],
+    "scripts.diff_to_mermaid.render_mermaid.build":[557,630,"FUNCTION","ac74a770813235a9","pFxw4A2IGdPF"],
+    "scripts.diff_to_mermaid.render_mermaid.build.emit_edges":[568,580,"FUNCTION","3d07e9d0ed83691d","33tEmEKMIixO"],
+    "scripts.diff_to_mermaid.render_mermaid.build.emit_level":[582,599,"FUNCTION","bab2f4f0a975b7d6","aFEHIVfpNJT1"],
+    "scripts.diff_to_mermaid.main":[661,688,"FUNCTION","80e3fdbd64e6003f","JQQ_ZmE7FWra"]
    }
   },
   "scripts/oidc_relay.py":{
@@ -182,8 +181,8 @@
    }
   },
   "scripts/remote_features.py":{
-   "content_hash":"d3c01dcd8f2c5335",
-   "module_hash":"a6552bb440918b60",
+   "content_hash":"1baadee0ef0b9dbc",
+   "module_hash":"37cd4eb9a42ac777",
    "methods":{
     "scripts.remote_features.Skip":[140,141,"CLASS","2baab45c3c2e218f","V25eXCxxJMKn"],
     "scripts.remote_features.TooLarge":[144,150,"CLASS","bf7eef5dd7cf3c5e","fIPVHCF2Wlk3"],
@@ -246,7 +245,7 @@
    "methods":{"scripts.report_run_failure.main":[15,32,"FUNCTION","d3338089e56d07e2","nIBzm84AoRkp"]}
   },
   "scripts/action/credential_check.py":{
-   "content_hash":"26bf0dbf16311140",
+   "content_hash":"7ae989f69ac2a74f",
    "module_hash":"571f030b01ce8e80",
    "methods":{
     "scripts.action.credential_check.ConfigError":[59,73,"CLASS","426011d5d2230adc","BL_Hn5EW47i7"],
@@ -266,14 +265,14 @@
     "scripts.action.credential_check._require_id_token":[192,211,"FUNCTION","d851b0187fc2ff80","oHu1A0-S46bB"],
     "scripts.action.credential_check._resolve_byok":[214,258,"FUNCTION","450353451688c808","cWsopUD-iZ8S"],
     "scripts.action.credential_check.resolve":[261,328,"FUNCTION","c43ce3700fc188c3","VuV_4yoUGynV"],
-    "scripts.action.credential_check._is_endpoint":[331,333,"FUNCTION","d2e340c8c4019c62","taVlCvGumFk0"],
+    "scripts.action.credential_check._is_endpoint":[331,333,"FUNCTION","59360c2f9fa58eb2","taVlCvGumFk0"],
     "scripts.action.credential_check._safe_endpoint":[336,354,"FUNCTION","fe29000746501ef5","xHNzt6EHt-eW"],
     "scripts.action.credential_check._pays":[357,375,"FUNCTION","5b05786790186cee","iEmwAAoDRfPB"],
     "scripts.action.credential_check.reported_provider":[378,389,"FUNCTION","74017705ae0828bb","apoHxnGZbrn2"],
     "scripts.action.credential_check.plan_headline":[392,397,"FUNCTION","524ee91b9da8fbdf","yos07msCdqbU"],
     "scripts.action.credential_check.plan_summary":[400,426,"FUNCTION","e651d73f54fb8285","SzWnQY-8ZS9Y"],
-    "scripts.action.credential_check.write_auth_dir":[429,469,"FUNCTION","35b0b557c638ebea","1opxbdaqW8io"],
-    "scripts.action.credential_check.main":[472,509,"FUNCTION","1d67aac61f0b0b91","2uAQUkmqMJfC"]
+    "scripts.action.credential_check.write_auth_dir":[429,460,"FUNCTION","aa3738b207ab4900","1opxbdaqW8io"],
+    "scripts.action.credential_check.main":[463,500,"FUNCTION","1d67aac61f0b0b91","2uAQUkmqMJfC"]
    }
   },
   "scripts/action/depth_check.py":{
@@ -294,7 +293,7 @@
   {
    "name":"Analysis Execution and Reporting",
    "component_id":"1",
-   "description":"Executes repository analysis, provides loopback OIDC authentication relaying, renders Mermaid diff diagrams, and reports telemetry failures.",
+   "description":"Executes repository analysis, queries remote review features, relays OIDC authentication tokens, renders visual diff diagrams, and reports telemetry failures.",
    "key_entities":[
     {"qualified_name":"scripts.analyze_repository.main","reference_file":"scripts/analyze_repository.py","reference_start_line":124,"reference_end_line":170},
     {
@@ -308,8 +307,8 @@
     {
      "qualified_name":"scripts.diff_to_mermaid.load_analysis",
      "reference_file":"scripts/diff_to_mermaid.py",
-     "reference_start_line":117,
-     "reference_end_line":134
+     "reference_start_line":115,
+     "reference_end_line":132
     },
     {"qualified_name":"scripts.report_run_failure.main","reference_file":"scripts/report_run_failure.py","reference_start_line":15,"reference_end_line":32}
    ],
@@ -459,21 +458,22 @@
       {
        "qualified_name":"scripts.diff_to_mermaid.load_analysis",
        "reference_file":"scripts/diff_to_mermaid.py",
-       "reference_start_line":117,
-       "reference_end_line":134
+       "reference_start_line":115,
+       "reference_end_line":132
       },
       {
        "qualified_name":"scripts.diff_to_mermaid.analysed_files_changed",
        "reference_file":"scripts/diff_to_mermaid.py",
-       "reference_start_line":192,
-       "reference_end_line":204
+       "reference_start_line":190,
+       "reference_end_line":202
       },
       {
        "qualified_name":"scripts.diff_to_mermaid._diff_relations",
        "reference_file":"scripts/diff_to_mermaid.py",
-       "reference_start_line":248,
-       "reference_end_line":294
-      }
+       "reference_start_line":246,
+       "reference_end_line":292
+      },
+      {"qualified_name":"scripts.diff_to_mermaid.build_diff","reference_file":"scripts/diff_to_mermaid.py","reference_start_line":354,"reference_end_line":377}
      ],
      "source_cluster_ids":["1.1"],
      "can_expand":false,
@@ -508,7 +508,6 @@
       "98qsHCFEQtcr",
       "thQmRJ19faeL",
       "qKgmwBWTdUUH",
-      "Rdz4hLImeF3G",
       "q_HngE29q6de",
       "a_NHTYPuQQiF",
       "wY93imwZKbY9",
@@ -602,9 +601,10 @@
      "dst_id":"1.1",
      "is_static":true,
      "key_edges":[
-      ["jmdby3m60Pb5","-QXzTzNeWT9b","Performs GitHub REST API requests using shared remote features helper"],
-      ["4AK3cjbQpHiy","Lov83R-z_beo","Parses HTTP error response messages when committing to ledger branch"],
-      ["TeGl97LXHeSY","fIPVHCF2Wlk3","Signals oversized payload during request compression"]
+      ["jmdby3m60Pb5","-QXzTzNeWT9b","Invokes GitHub API request wrapper and handles service error and sizing exceptions"],
+      ["4AK3cjbQpHiy","V25eXCxxJMKn","Catches Skip exception on omitted briefing steps"],
+      ["4AK3cjbQpHiy","Lov83R-z_beo","Extracts error message from HTTP errors"],
+      ["TeGl97LXHeSY","fIPVHCF2Wlk3","Catches TooLarge exception during packaging of oversized history briefings"]
      ]
     }
    ]
@@ -686,6 +686,7 @@
    "is_static":true,
    "key_edges":[
     ["jmdby3m60Pb5","-QXzTzNeWT9b","Performs GitHub REST API requests using shared remote features helper"],
+    ["4AK3cjbQpHiy","V25eXCxxJMKn","Catches Skip exception on omitted briefing steps"],
     ["4AK3cjbQpHiy","Lov83R-z_beo","Parses HTTP error response messages when committing to ledger branch"],
     ["TeGl97LXHeSY","fIPVHCF2Wlk3","Signals oversized payload during request compression"]
    ]

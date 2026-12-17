@@ -1,14 +1,14 @@
 {
   "repository_name": ".codeboarding-target",
-  "timestamp": "2026-12-16T21:54:48.153517+00:00",
-  "overall_score": 0.9988700564971752,
+  "timestamp": "2026-12-17T07:55:31.729488+00:00",
+  "overall_score": 0.9988636363636364,
   "check_summaries": [
     {
       "check_name": "function_size",
       "description": "Checks that functions/methods do not exceed line count thresholds",
       "languages": [],
       "check_type": "standard",
-      "total_entities_checked": 175,
+      "total_entities_checked": 174,
       "findings_count": 0,
       "warning_count": 0,
       "score": 1.0,
