@@ -222,59 +222,60 @@ Maven, Gradle with its properties and version catalogs, .NET project and package
 configs; the full text of its configuration files (Docker Compose files, `.env.example`,
 `appsettings*.json`, Spring's `application*` and `bootstrap*` files, `.gitmodules`, `CNAME`, Kubernetes
 manifests and Helm templates, and a Helm chart's `values*.yaml`), but a Kubernetes `Secret` document,
-which is sent as empty lines; the install lines (`pip`, `uv`, `npm`, `yarn`, `pnpm`, `dotnet` and the
-like, with their `\` continuations) of workflows, Dockerfiles, CI files and shell scripts; the import,
-package and namespace statements of `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`,
-`.java`, `.kt` and `.cs` files, each with its line, read by its language's tree-sitter grammar (which the CodeBoarding release
-brings) past comments and strings, and not sent at all where the grammar cannot read it (minified JS and
-TypeScript declarations are not read); and from the same files and the step files, the few lines that
-hold an address (a string with a `/` or a dotted name such as a host or a file name), a decorator's,
-annotation's or attribute's strings and what it decorates, an environment or configuration read, a route
-handler's export, or in a step file a URL or `uses`, `curl`, `git`, `docker` and the like, each with the
-lines that open and close its call (five at most), or with its whole run of decorators and their
-declaration (twelve at most). A line over 2,000 characters is never sent. Every manifest, configuration
-file, statement and line is sent with its secrets blanked: the value of every key named like a password,
-passphrase, secret, token, key, credential, signature or `Authorization` header (a Kubernetes env
-`value:` under such a `name:` too), but not one whose last word is `version`, which names a version
-(`awsSecretsManagerVersion`), however the file writes it (every string literal form of its language and
-the code inside its interpolations, YAML block or flow collections, JSON, TOML, XML, properties and INI
-files, a Dockerfile's `ENV`, `ARG` and `LABEL`, any white space around `=` or `:`), the userinfo of every
-URL (`user:password@`, a DSN's key), every bearer or other `Authorization` credential and the password of
-a `-u` or `--user`, to its closing quote when quoted (`curl -u bot:pw`, `-u "bot:a b"`); in a sequence of
-arguments the one after a flag that names a secret (`["--password", "x"]`) is blanked, and so is the
-password of the one after `-u` or `--user` (`["curl", "--user", "bot:pw"]`), a string, sequence item or
-env-style text line that is nothing but `KEY=value` has all of a secret's value blanked, spaces included
-(`- DB_PASSWORD=correct horse`), and a Kubernetes `Secret` inside a `List` has every value blanked. In
-code, a number under such a key is blanked too and any other kept, and a string literal's text is sent
+which is sent as empty lines; the full text of its JSON Schemas (`*.schema.json`); the install lines
+(`pip`, `uv`, `npm`, `yarn`, `pnpm`, `dotnet` and the like, with their `\` continuations) of workflows,
+Dockerfiles, CI files and shell scripts; the import, package and namespace statements of `.py`, `.ts`,
+`.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.java`, `.kt` and `.cs` files, each with its line, read by its language's tree-sitter grammar (which the CodeBoarding release
+brings) past comments and strings, and not sent at all where the grammar cannot read it (minified JS and TypeScript declarations are not read); and from the
+same files and the step files, the few lines that hold an address (a string with a `/` or a dotted name
+such as a host or a file name), a decorator's, annotation's or attribute's strings and what it decorates,
+an environment or configuration read, a route handler's export, or in a step file a URL or `uses`,
+`curl`, `git`, `docker` and the like, each with the lines that open and close its call (five at most), or
+with its whole run of decorators and their declaration (twelve at most). A line over 2,000 characters is
+never sent. Every manifest, configuration file, JSON Schema, statement and line is sent with its secrets
+blanked: the value of every key named like a password, passphrase, secret, token, key, credential,
+signature or `Authorization` header (a Kubernetes env `value:` under such a `name:` too), but not one
+whose last word is `version`, which names a version (`awsSecretsManagerVersion`), however the file writes
+it (every string literal form of its language and the code inside its interpolations, YAML block or flow
+collections, JSON, TOML, XML, properties and INI files, a Dockerfile's `ENV`, `ARG` and `LABEL`, any
+white space around `=` or `:`), the userinfo of every URL (`user:password@`, a DSN's key), every bearer
+or other `Authorization` credential and the password of a `-u` or `--user`, to its closing quote when
+quoted (`curl -u bot:pw`, `-u "bot:a b"`); in a sequence of arguments the one after a flag that names a
+secret (`["--password", "x"]`) is blanked, and so is the password of the one after `-u` or `--user`
+(`["curl", "--user", "bot:pw"]`), a string, sequence item or env-style text line that is nothing but
+`KEY=value` has all of a secret's value blanked, spaces included (`- DB_PASSWORD=correct horse`), and a
+Kubernetes `Secret` inside a `List` has every value blanked. In code, a number under such a key is blanked too and any other kept, and a string literal's text is sent
 only in a shape the service reads, whatever key it is under, judged whole with each interpolation a
-placeholder (`https://x/${id}?api_key=y` sends `api_key=`): a URL
-(its query values blanked), a path or route, a host or file name whose last label is letters, `host:port`,
-a version with a dot, a range, package coordinates or an image tag, an HTTP method, a route parameter, a
-boolean or null; and as it is where it names what the code reads: a key (`{"id": x}`, `x["key"]`), a
-module it imports, the environment variable or setting it reads (`getenv("API_URL")`), a file's mode in a
-call named like `open` (`open(p, "w")`), and a word anywhere inside the call of a decorator, annotation or
-attribute (`@Controller("orders")`, `@router.get(route_for("status"))`). Every other literal is blanked, its quotes kept, so a token, a JWT, a PIN
-or a passphrase in code is not sent whatever it is assigned to. Every comment, in code or any other file,
-is sent as its markers only, found by its format's own syntax: a `#` at a line's start or after a space
-and outside quotes in a shell script, a CI step or a requirements file, `//` and `/* */` outside strings in
-a Jenkinsfile or Gradle script, so a `#` in a URL or a string stays. A manifest's packages are sent as they are: a key under its dependencies
-names a package, never a secret, and a lockfile or version catalog is blanked only for the credentials in
-its URLs. A Groovy
-build script (`build.gradle`) is read as text, so a secret in its command-call form (`password 'x'`, with
-no `=` or `:`) is not blanked. A `.env` file, or any `.env.*` but `.env.example`, is never read. Vendored
-directories and `dist/` are left out, and so is a
-path with a backslash or over 4,096 characters, which the service would refuse. A test path (in a test,
-fixture or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name)
-sends its path and nothing else, and so does a `setup.py` at any depth (its path marks a Python
-project), and an example folder's lockfiles are not sent. A manifest, configuration or other YAML file
-over 8 MB, and a code file or step file over 1 MB, is not read, and a file whose statements or lines
-cannot be read, or with a line too long to send, does not send them; each is listed as left out rather
-than failing the request. A repository of 10,000 to 17,000 files measured 0.6 to 0.8 MB compressed
-without lines. The request as sent must fit both of the service's limits, 4.3 MB compressed and 64 MiB
-of JSON; when it does not, lines are dropped one file at a time, then configuration files, then
-statements, then package manifests, each from the end of path order. The request lists every path left
-out, so the service can tell a cut interface from a whole one, and the log names how many and which. The
-answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
+placeholder (`https://x/${id}?api_key=y` sends `api_key=`): a URL (its query values blanked), a path or route,
+a host or file name whose last label is letters, `host:port`, a version with a dot, a range, package
+coordinates or an image tag, an HTTP method, a route parameter, a boolean or null; and as it is where it
+names what the code reads: a key (`{"id": x}`, `x["key"]`), a module it imports, the environment variable
+or setting it reads (`getenv("API_URL")`), a file's mode in a call named like `open` (`open(p, "w")`), and
+a word anywhere inside the call of a decorator, annotation or attribute (`@Controller("orders")`,
+`@router.get(route_for("status"))`). Every other
+literal is blanked, its quotes kept, so a token, a JWT, a PIN or a passphrase in code is not sent whatever
+it is assigned to. Every comment, in code or any other file, is sent as its markers only, found by
+its format's own syntax: a `#` at a line's start or after a space and outside quotes in a shell script, a
+CI step or a requirements file, `//` and `/* */` outside strings in a Jenkinsfile or Gradle script, so a
+`#` in a URL or a string stays. A manifest's
+packages are sent as they are: a key under its dependencies names a package, never a secret, and a lockfile or version catalog is
+blanked only for the credentials in its URLs. A Groovy build script (`build.gradle`) is read as text, so
+a secret in its command-call form (`password 'x'`, with no `=` or `:`) is not blanked. A JSON Schema is
+sent with every `default`, `examples`, `example`, `const` and `enum` value blanked, whatever it describes,
+since the service reads only its `$id` and property names. A `.env` file, or any `.env.*` but `.env.example`,
+is never read. Vendored directories and `dist/` are left out, and so is a path with a backslash or over
+4,096 characters, which the service would refuse. A test path (in a test, fixture or benchmark folder, a
+.NET `*.Tests` or `*.IntegrationTests` project, or a test's file name) sends its path and nothing else,
+and so does a `setup.py` at any depth (its path marks a Python project), and an example folder's
+lockfiles are not sent. A manifest, configuration or other YAML file over 8 MB, and a code file or step
+file over 1 MB, is not read, and a file whose statements or lines cannot be read, or with a line too long
+to send, does not send them; each is listed as left out rather than failing the request. A repository of
+10,000 to 17,000 files measured 0.6 to 0.8 MB compressed without lines. The request as sent must fit both
+of the service's limits, 4.3 MB compressed and 64 MiB of JSON; when it does not, lines are dropped one
+file at a time, then configuration files, then statements, then package manifests, each from the end of
+path order. The request lists every path left out, so the service can tell a cut interface from a whole
+one, and the log names how many and which.
+The answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
 
 - In a review, the head's goes in the artifact as `closed/interface.json` and the merge base's as
   `closed/interface.base.json`. When the base analysis the review used holds the merge base's interface

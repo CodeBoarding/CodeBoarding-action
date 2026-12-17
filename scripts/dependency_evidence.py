@@ -5,12 +5,13 @@ collected on the runner.
 The service's /v1/interface rules read what a repository publishes and depends on from its manifests,
 lockfiles and install steps, what its code imports from its import-like statements, which modules a
 package ships from the repository's file list, and which routes it serves, which services, hosts and
-repositories it calls and which files it reads and writes from its configuration files and from the lines
-of code and steps that hold an address. So this sends exactly that and nothing else: manifests and
-configuration files whole but for their secrets, every import, package and namespace statement and every
-install line with its file and line, the lines picked by token (below), and every tracked path. Code leaves
-the runner only as those statements and picked lines, a pick at most MAX_RUN_LINES lines, secrets blanked,
-and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz before lines.
+repositories it calls and which files and formats it reads and writes from its configuration files, its
+JSON Schemas and the lines of code and steps that hold an address. So this sends exactly that and nothing
+else: manifests, configuration files and JSON Schemas whole but for their secrets, every import, package and
+namespace statement and every install line with its file and line, the lines picked by token (below), and
+every tracked path. Code leaves the runner only as those statements and picked lines, a pick at most
+MAX_RUN_LINES lines, secrets blanked, and a large repository fits: 10,000 to 17,000 files measured 0.6 to
+0.8 MB of xz before lines.
 
     {"paths": ["every kept tracked path, sorted"],
      "manifests": {"path": "the file's full text"},
@@ -25,9 +26,9 @@ and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz
   path marks a Python project, and running code is the only way to read what it declares.
 - Manifests are found by name (MANIFESTS). A lockfile in an example folder belongs to no product and is not
   sent at all.
-- Configuration files are found by name (CONFIG_FILES), and also are a YAML file with a line that starts
-  with `apiVersion:` and one that starts with `kind:` (Kubernetes, Helm templates) and a `values*.yaml`
-  beside a `Chart.yaml`. They go in `manifests` too. A `.env` or any `.env.*` but `.env.example` holds real
+- Configuration files are found by name (CONFIG_FILES; a JSON Schema, SCHEMAS, is one), and also are a YAML
+  file with a line that starts with `apiVersion:` and one that starts with `kind:` (Kubernetes, Helm
+  templates) and a `values*.yaml` beside a `Chart.yaml`. They go in `manifests` too. A `.env` or any `.env.*` but `.env.example` holds real
   values and is never read.
 - Code (CODE) is parsed by its language's tree-sitter grammar (GRAMMARS), which the CodeBoarding release the
   action installs brings. Code its grammar cannot read (no grammar, or an error that covers a value or a
@@ -45,14 +46,14 @@ and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz
   run up to MAX_RUN_LINES (_extent). An item is whole lines as the file has them but for their secrets,
   `[first line, text]`; picks that touch or overlap are one item. A line over MAX_LINE_CHARS is never
   picked, and its file is listed in `left_out`.
-- Secrets never leave the runner (blank_secrets, _code_edits): every manifest, configuration file, statement
-  and picked line is sent with a secret key's value blanked in whatever syntax its format writes it (each
-  language's every string literal form and the code inside its interpolations, YAML's block and flow
-  collections, JSON, TOML, XML, properties and INI files, a Dockerfile's ENV, ARG and LABEL, in code a number
-  too), every scalar of a collection under a secret key blanked with its structure kept, in code every string
-  literal's text blanked but in a shape the service reads (an address, a host, a version, a name the code
-  reads: _KEPT, _read_literal), judged whole with each interpolation a placeholder, every comment sent as its
-  markers only, the argument after a flag that names a secret key
+- Secrets never leave the runner (blank_secrets, _code_edits): every manifest, configuration file, JSON
+  Schema, statement and picked line is sent with a secret key's value blanked in whatever syntax its format
+  writes it (each language's every string literal form and the code inside its interpolations, YAML's block
+  and flow collections, JSON, TOML, XML, properties and INI files, a Dockerfile's ENV, ARG and LABEL, in code
+  a number too), every scalar of a collection under a secret key blanked with its structure kept, in code
+  every string literal's text blanked but in a shape the service reads (an address, a host, a version, a name
+  the code reads: _KEPT, _read_literal), judged whole with each interpolation a placeholder, every comment
+  sent as its markers only, the argument after a flag that names a secret key
   (`["--password", "x"]`) and the password of the one after `-u` or `--user` blanked in any sequence of
   arguments, all of a secret's value, spaces included, in a string, a sequence item or an env-style text line
   that is nothing but `KEY=value` (`- DB_PASSWORD=correct horse`), a URL's userinfo, an Authorization
@@ -60,7 +61,8 @@ and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz
   `-u "bot:a b"`) blanked in any text, and a Kubernetes `Secret` document is not sent at all, nor the values of a Secret
   inside a `List`. In a manifest, a key under a collection of packages names a package, never a secret, and a
   lockfile or version catalog is blanked only for its credentials, so its packages are sent as they are. A
-  file whose secrets cannot be found sends neither statements nor lines.
+  JSON Schema is sent with all of the data it holds blanked (SCHEMA_DATA) and its structure whole. A file
+  whose secrets cannot be found sends neither statements nor lines.
 - A file whose statements or lines cannot be read is listed in `left_out`, and whichever could be read
   is still sent.
 - A manifest, configuration or other YAML file over MAX_MANIFEST_BYTES, and a code or step file over
@@ -152,8 +154,15 @@ PACKAGE_LISTS = _by_name((*LOCKFILE_NAMES, "gradle/libs.versions.toml"))
 # overrides, resolutions, sources, a TypeScript config's paths): every key under it names a package, an alias or
 # a group of them, never a setting, so none of them is a secret key.
 LISTED = re.compile(r"(?i)dependenc|require|extras|overrides|resolutions|sources|paths")
-# What the service's HTTP, service and repository rules read whole, by file name at any depth. Never `.env`
-# or another `.env.*`: those hold real values.
+# What the service's artifact rules read: a JSON Schema's `$id` and the names of its properties, never the data it
+# holds. So every value of a keyword in SCHEMA_DATA is blanked, whatever the schema describes and wherever a `$ref`
+# or `allOf` brings it from; a keyword of SCHEMA_NAMES holds names, never keywords (_json_edits).
+SCHEMA_NAME = "*.schema.json"
+SCHEMAS = _by_name((SCHEMA_NAME,))
+SCHEMA_DATA = ("default", "const", "enum", "examples", "example")
+SCHEMA_NAMES = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+# What the service's HTTP, service, repository and artifact rules read whole, by file name at any depth. Never
+# `.env` or another `.env.*`: those hold real values.
 CONFIG_NAMES = (
     "docker-compose*.yml",
     "docker-compose*.yaml",
@@ -168,6 +177,7 @@ CONFIG_NAMES = (
     "bootstrap*.yaml",
     ".gitmodules",
     "CNAME",
+    SCHEMA_NAME,
 )
 CONFIG_FILES = _by_name(CONFIG_NAMES)
 # Read whole too, by what they hold or where they are: Kubernetes manifests and Helm templates, and a Helm
@@ -1100,12 +1110,13 @@ def blank_secrets(name: str, text: str) -> str:
     and every line of a multi-line value. In a YAML mapping whose `name` names a secret key, its `value` is
     secret too (a Kubernetes container's env), and a Kubernetes `Secret` document is sent as empty lines, so the
     lines after it keep their numbers. In a manifest, a key under a collection of packages (LISTED) names one
-    and is never secret, and a lockfile or version catalog (PACKAGE_LISTS) is blanked only for its credentials."""
+    and is never secret, and a lockfile or version catalog (PACKAGE_LISTS) is blanked only for its credentials.
+    A JSON Schema is blanked in all of the data it holds (SCHEMA_DATA)."""
     lists = LISTED if MANIFESTS.search(name) else None
     if PACKAGE_LISTS.search(name):
         edits = _credential_edits(text)
     elif name.endswith(".json"):
-        edits = _json_edits(text, lists)
+        edits = _json_edits(text, lists, schema=SCHEMAS.search(name) is not None)
     elif name.endswith(YAML):
         edits = _yaml_edits(text)
     elif name.endswith(".toml"):
@@ -2170,16 +2181,17 @@ def _toml_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, i
     return edits
 
 
-def _json_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, int, str]]:
+def _json_edits(text: str, lists: re.Pattern | None = None, schema: bool = False) -> list[tuple[int, int, str]]:
     """What JSON with comments is blanked by, by its tokens: every value under a secret key `""` (_under), the
     array item after a flag that names a secret key (_secret_flag) and the password of the one after `-u` or
     `--user` and the value of a `KEY=value` item (_item_edits); a comment to its markers, and every other string
-    and value as text."""
+    and value as text. In a JSON Schema (`schema`) only data is blanked, all of it: every value of a keyword in
+    SCHEMA_DATA (_member)."""
     tokens = [(found.start(), found.end()) for found in _JSON_TOKEN.finditer(text)]
     edits: list[tuple[int, int, str]] = []
-    root: tuple[bool, bool] = (False, True)
-    stack: list[tuple[bool, bool]] = []  # the state each open object or array is read in
-    state = root  # the state the next value is read in
+    root: tuple[tuple[bool, bool], str] = ((False, True), "schema" if schema else "data")
+    stack: list[tuple[tuple[bool, bool], str]] = []  # the state and role each open object or array is read in
+    state, role = root  # the state and role the next value is read in
 
     def word(i: int) -> str:
         return text[tokens[i][0] : tokens[i][1]]
@@ -2195,30 +2207,47 @@ def _json_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, i
     for i, (start, end) in enumerate(tokens):
         token = word(i)
         if token in ("{", "["):
-            state, before = (True, True) if _secret_flag(before) else state, ""
-            stack.append(state)
+            if _secret_flag(before):
+                state, role = (True, True), "data"
+            before = ""
+            stack.append((state, role))
             arrays.append(token == "[")
         elif token in ("}", "]", ","):
             if token != "," and stack:
                 stack.pop()
                 arrays.pop()
                 before = ""
-            state = stack[-1] if stack else root  # an array's next item
+            state, role = stack[-1] if stack else root  # an array's next item
         elif token == ":" or token.isspace():
             continue
         elif token.startswith(("//", "/*")):
             edits += _comment_edits(text, start, end)
         elif token.startswith('"') and key(i):
-            state = _under(stack[-1] if stack else root, token[1:-1], lists)
+            state, role = _member(*(stack[-1] if stack else root), token[1:-1], lists)
         else:
-            secret = state[0] or _secret_flag(before)
+            secret = role == "data" and (state[0] or _secret_flag(before))
             edits += (
                 [(start, end, '""')]
                 if secret
                 else _text_edits(text, start, end) + _item_edits(text, before, start, end)
             )
-            before = token[1:-1] if arrays and arrays[-1] and token.startswith('"') else ""
+            data = role == "data" and arrays and arrays[-1] and token.startswith('"')
+            before = token[1:-1] if data else ""  # only data holds arguments
     return edits
+
+
+def _member(state: tuple[bool, bool], role: str, key: str, lists: re.Pattern | None) -> tuple[tuple[bool, bool], str]:
+    """The state and role of the value under `key` in a JSON object read in `state` and `role`. `data` is a
+    value, judged by its keys (_under). In a `schema`, a keyword of SCHEMA_DATA holds data, all of it blanked, a
+    keyword of SCHEMA_NAMES holds `names` of properties or definitions, and any other holds schemas or the
+    schema's own words."""
+    if role == "data":
+        return _under(state, key, lists), role
+    if role == "names":
+        return state, "schema"
+    if key in SCHEMA_DATA:
+        return (True, True), "data"
+    return state, "names" if key in SCHEMA_NAMES else "schema"
 
 
 def _xml_edits(text: str) -> list[tuple[int, int, str]]:

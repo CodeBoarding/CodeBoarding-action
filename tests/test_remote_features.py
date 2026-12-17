@@ -1163,6 +1163,7 @@ class InterfaceCommandTests(unittest.TestCase):
         self.assertEqual(limits["test_paths"], remote_features.dependency_evidence.TESTS.pattern)
         self.assertRegex("src/tests/test_app.py", limits["test_paths"])
         self.assertIn("appsettings*.json", limits["config_files"])
+        self.assertIn("*.schema.json", limits["config_files"])
         self.assertNotIn(".env", limits["config_files"])
         self.assertIn("values*.yaml", limits["config_files"])
         self.assertIn("Configuration[", limits["env_reads"])

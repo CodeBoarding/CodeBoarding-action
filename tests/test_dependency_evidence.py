@@ -1193,6 +1193,23 @@ class ConfigFileTests(unittest.TestCase):
         left_out = ["appsettings.json", "big.yaml", "compose.yaml"]
         self.assertEqual((evidence["manifests"], evidence["left_out"]), ({}, left_out))
 
+    def test_json_schemas_are_sent_at_any_depth_but_not_from_tests(self):
+        schema = '{\n  "$id": "https://acme.dev/health_report.schema.json",\n  "properties": {"token": {"type": "string"}}\n}\n'
+        files = {"schemas/health_report.schema.json": schema, "order.schema.json": '{"$id": "order"}'}
+        files |= {"tests/fixtures/x.schema.json": "{}", "src/x_test/a.schema.json": "{}", "schema.json": "{}"}
+        files |= {"health_report.json": "{}", "a.schema.yaml": "$id: a\n"}
+        evidence = dependency_evidence.collect(_checkout(files, self.root))
+        self.assertEqual(
+            evidence["manifests"],
+            {
+                "schemas/health_report.schema.json": schema,
+                "order.schema.json": '{"$id": "order"}',
+                "src/x_test/a.schema.json": "{}",
+            },
+            "a schema with no data is sent as it is, a property named like a secret too",
+        )
+        self.assertEqual(evidence["paths"], sorted(files))
+
     def test_a_manifest_sends_its_packages_as_they_are_and_blanks_its_secrets(self):
         # A package, version or alias named like a secret (jsonwebtoken, a credentials provider, a secrets manager)
         # names a package and stays; a setting's secret, a URL's userinfo and nothing else is blanked.
@@ -1477,6 +1494,33 @@ class BlankSecretsTests(unittest.TestCase):
             "mysql --password  -u root\n"
         )
         self.assertEqual(dependency_evidence.blank_secrets("CNAME", text), expected)
+
+    def test_a_json_schema_is_blanked_in_all_the_data_it_holds_and_only_there(self):
+        text = (
+            '{"$id": "https://acme.dev/settings.schema.json", "required": ["password"],\n'
+            ' "properties": {\n'
+            '  "password": {"type": "string", "default": "hunter2", "examples": ["a", "b"], "minLength": 8},\n'
+            '  "token": {"anyOf": [{"const": "x"}, {"enum": ["y", 1]}], "description": "The API token"},\n'
+            '  "db": {"default": {"host": "h", "port": 5432}, "properties": {"url": {"default": "postgres://u:p@db"}}},\n'
+            '  "secret": {"$ref": "#/$defs/value"}, "api_token": {"allOf": [{"$ref": "#/definitions/s"}]},\n'
+            '  "default": {"type": "boolean"}, "status": {"enum": ["ok", "down"]}\n'
+            " },\n"
+            ' "$defs": {"value": {"type": "string", "default": "hunter2"}},\n'
+            ' "definitions": {"s": {"examples": ["hunter2"], "example": true}}}\n'
+        )
+        expected = (
+            '{"$id": "https://acme.dev/settings.schema.json", "required": ["password"],\n'
+            ' "properties": {\n'
+            '  "password": {"type": "string", "default": "", "examples": ["", ""], "minLength": 8},\n'
+            '  "token": {"anyOf": [{"const": ""}, {"enum": ["", ""]}], "description": "The API token"},\n'
+            '  "db": {"default": {"host": "", "port": ""}, "properties": {"url": {"default": ""}}},\n'
+            '  "secret": {"$ref": "#/$defs/value"}, "api_token": {"allOf": [{"$ref": "#/definitions/s"}]},\n'
+            '  "default": {"type": "boolean"}, "status": {"enum": ["", ""]}\n'
+            " },\n"
+            ' "$defs": {"value": {"type": "string", "default": ""}},\n'
+            ' "definitions": {"s": {"examples": [""], "example": ""}}}\n'
+        )
+        self.assertBlanked("schemas/settings.schema.json", text, expected)
 
     def test_toml_tables_dotted_keys_inline_tables_arrays_and_every_string_form(self):
         text = (
