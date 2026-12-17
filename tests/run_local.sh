@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Runs fixture or repository review previews and writes diagram.md plus preview.html.
 set -euo pipefail
-# Three modes:
+# Two modes:
 #   1) FAST review preview (no repo analysis):
 #      tests/run_local.sh --base-json BASE.json --head-json HEAD.json
-#   2) REVIEW LOCAL (full local pipeline):
-#      tests/run_local.sh --repo /path/to/repo --base <base-ref> --head <head-ref>
-#   3) REVIEW LOCAL against committed baseline only (if available):
-#      tests/run_local.sh --repo /path/to/repo --base <base-ref> --head <head-ref> --depth-cap 2
+#   2) REVIEW LOCAL (the action's analysis calls, run locally):
+#      tests/run_local.sh --repo /path/to/repo --base <base-ref> --head <head-ref> [--depth-cap N]
+#      The base continues from the analysis committed on it, if any, and the head from
+#      the base, as in the action; Core works out what to redo, at depth N.
 #
 # Output:
 #   diagram.md   Mermaid payload posted by the action
@@ -45,29 +45,13 @@ done
 
 mkdir -p "$OUT"
 
-parse_value() {
-  local key="$1"
-  local text="$2"
-  printf '%s\n' "$text" | awk -F= -v key="$key" '$1 == key {print $2; exit}'
-}
-
-run_inc() {
-  local checkout="$1"
-  local out_dir="$2"
-
+# Analyzes checkout $1 into state $2, continuing from what $2 holds, and prints the analysis path.
+analyze() {
   python3 "$ACTION_DIR/scripts/analyze_repository.py" incremental \
-    --checkout "$checkout" \
-    --output-dir "$out_dir"
-}
-
-run_full() {
-  local checkout="$1"
-  local out_dir="$2"
-
-  python3 "$ACTION_DIR/scripts/analyze_repository.py" full \
-    --checkout "$checkout" \
-    --output-dir "$out_dir" \
-    --depth-cap "$DEPTH"
+    --checkout "$1" \
+    --output-dir "$2" \
+    --depth-cap "$DEPTH" |
+    awk -F= '$1 == "analysis_path" {print substr($0, length($1) + 2)}'
 }
 
 if [ -n "$BASE_JSON" ] && [ -n "$HEAD_JSON" ]; then
@@ -79,8 +63,8 @@ else
     exit 2
   fi
 
-  if [[ ! "$DEPTH" =~ ^[0-9]+$ ]]; then
-    echo "depth must be an integer." >&2
+  if [[ ! "$DEPTH" =~ ^[1-9][0-9]*$ ]]; then
+    echo "depth must be a positive integer." >&2
     exit 2
   fi
 
@@ -109,65 +93,16 @@ else
   }
   trap cleanup EXIT
 
-  BASELINE_DEPTH=""
   if [ -f "$BASE_DIR/.codeboarding/analysis.json" ]; then
-    BASELINE_DEPTH="$(python3 -c 'import json, sys; data = json.load(open(sys.argv[1])); print(data.get("metadata", {}).get("depth_cap", ""))' "$BASE_DIR/.codeboarding/analysis.json" 2>/dev/null || true)"
-  fi
-
-  if [ "$BASELINE_DEPTH" = "$DEPTH" ]; then
     cp -a "$BASE_DIR/.codeboarding/." "$BASE_STATE/"
-    BASE_OUTPUT="$(run_inc "$BASE_DIR" "$BASE_STATE")"
-    BASE_MODE="$(parse_value analysis_mode "$BASE_OUTPUT")"
-    BASE_NEED_FULL="$(parse_value requires_full_analysis "$BASE_OUTPUT")"
-    BASE_PATH="$(parse_value analysis_path "$BASE_OUTPUT")"
-    if [ "$BASE_MODE" != incremental ] || { [ "$BASE_NEED_FULL" != true ] && [ -z "$BASE_PATH" ]; }; then
-      echo "::error::Could not parse base incremental output contract." >&2
-      exit 1
-    fi
-  else
-    BASE_NEED_FULL=true
   fi
-  if [ "$BASE_NEED_FULL" = true ]; then
-    BASE_OUTPUT="$(run_full "$BASE_DIR" "$BASE_STATE")"
-    BASE_MODE="$(parse_value analysis_mode "$BASE_OUTPUT")"
-    BASE_PATH="$(parse_value analysis_path "$BASE_OUTPUT")"
-    if [ "$BASE_MODE" != full ] || [ -z "$BASE_PATH" ]; then
-      echo "::error::Base full analysis did not produce analysis_path." >&2
-      exit 1
-    fi
-  fi
+  BASE_PATH="$(analyze "$BASE_DIR" "$BASE_STATE")"
   [ -f "$BASE_PATH" ] || { echo "::error::Missing generated base analysis.json." >&2; exit 1; }
-  BASE_FOR_DIFF="$BASE_PATH"
   cp -a "$BASE_STATE/." "$HEAD_STATE/"
+  HEAD_PATH="$(analyze "$HEAD_DIR" "$HEAD_STATE")"
+  [ -f "$HEAD_PATH" ] || { echo "::error::Missing generated head analysis.json." >&2; exit 1; }
 
-  HEAD_OUTPUT="$(run_inc "$HEAD_DIR" "$HEAD_STATE")"
-  HEAD_MODE="$(parse_value analysis_mode "$HEAD_OUTPUT")"
-  NEED_FULL="$(parse_value requires_full_analysis "$HEAD_OUTPUT")"
-  HEAD_PATH="$(parse_value analysis_path "$HEAD_OUTPUT")"
-
-  if [ "$HEAD_MODE" != incremental ] || { [ "$NEED_FULL" != true ] && [ -z "$HEAD_PATH" ]; }; then
-    echo "::error::Could not parse head incremental output contract." >&2
-    echo "$HEAD_OUTPUT"
-    exit 1
-  fi
-
-  if [ "$NEED_FULL" = "true" ]; then
-    HEAD_FULL_OUTPUT="$(run_full "$HEAD_DIR" "$HEAD_STATE")"
-    HEAD_MODE="$(parse_value analysis_mode "$HEAD_FULL_OUTPUT")"
-    HEAD_PATH="$(parse_value analysis_path "$HEAD_FULL_OUTPUT")"
-    if [ "$HEAD_MODE" != "full" ] || [ -z "$HEAD_PATH" ]; then
-      echo "::error::Could not parse head full output contract." >&2
-      echo "$HEAD_FULL_OUTPUT"
-      exit 1
-    fi
-  fi
-
-  if [ ! -f "$HEAD_PATH" ]; then
-    echo "::error::Missing generated head analysis.json." >&2
-    exit 1
-  fi
-
-  BASE_ANALYSIS="$BASE_FOR_DIFF"
+  BASE_ANALYSIS="$BASE_PATH"
   HEAD_ANALYSIS="$HEAD_PATH"
 fi
 

@@ -12,9 +12,9 @@ This repo is a GitHub Action with two modes, selected by the `mode` input:
   against a current baseline.
 
 The action is a thin orchestration wrapper, not the analysis engine: the engine
-(`CodeBoarding/CodeBoarding`) is a separate repo checked out at runtime and
-pinned to a release in `action.yml`. `scripts/engine_adapter.py` is the CLI
-adapter into it (no analysis logic lives there). Engine changes reach users only
+(`CodeBoarding/CodeBoarding`) is a separate repo, installed from PyPI at the
+release `action.yml` pins. `scripts/analyze_repository.py` runs its CLI and
+checks the JSON it returns (no analysis logic lives there). Engine changes reach users only
 when that pin is bumped *and* a new action release ships.
 
 ## Bumping the engine pin
@@ -57,10 +57,8 @@ Protected tests:
   while running on another vendor's model and CodeBoarding's money, silently.
   Any change that reintroduces a credential fallback breaks this test.
 - `tests/test_depth_check.py::OneDepthContractTests` — every CodeBoarding step
-  in a repository runs at one `depth_cap`. A review reuses what sync saved only at
-  the same depth; a review at 4 next to a sync at the default 2 rebuilt its base
-  on every pull request while every run went green. Whenever two steps can run at
-  different depths, both must fail and name the steps.
+  in a repository runs at one `depth_cap`; when two steps can differ, both fail and
+  name the steps.
 
 ## Releases
 

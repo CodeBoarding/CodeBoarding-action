@@ -109,8 +109,7 @@ import dependency_evidence  # noqa: E402
 # The service's limits on a request, which move with it. A Function URL takes 6 MB, measured after
 # base64, and a compressed body goes through base64 on the way in: 4.5 MB of it arrives, and 5 MB is
 # refused with a 413. Decompressed, the service refuses a feature request over 256 MiB and a problem
-# history request over 32 MiB: MAX_BUNDLE_BYTES and MAX_BRIEFING_BYTES in licensing-aws
-# closed_functions/handler.py. The compressed limit is the one the dependency evidence is defined against
+# history request over 32 MiB. The compressed limit is the one the dependency evidence is defined against
 # too, so it is kept with the evidence.
 MAX_COMPRESSED_BYTES = dependency_evidence.MAX_COMPRESSED_BYTES
 MAX_FEATURE_JSON_BYTES = 256 * 1024 * 1024
@@ -119,7 +118,7 @@ MAX_BRIEFING_JSON_BYTES = 32 * 1024 * 1024
 MAX_FILES = 300
 # A file larger than this is sent neither as a changed file's contents nor as source.
 MAX_FILE_BYTES = 300_000
-# Fixed hosts matching closed_functions/llm.py; never supplied by a remote service.
+# Fixed hosts matching licensing-aws remote_analysis/llm.py; never supplied by a remote service.
 PROVIDER_HOSTS = {
     "ollama": "ollama.com",
     "openrouter": "openrouter.ai",
@@ -141,8 +140,7 @@ SOURCE_EXCLUDE = re.compile(r"(^|/)(node_modules|dist|build|vendor|__fixtures__|
 MAX_SOURCE_BYTES = 16_000_000
 # The review guide's request as sent, kept in the review artifact's closed/ directory (see keep_bundle).
 BUNDLE_NAME = "bundle.json.xz"
-# The service refuses a merge-risk request over 64 MiB of JSON: MAX_MERGE_RISK_BYTES in licensing-aws
-# remote_analysis/handler.py.
+# The service refuses a merge-risk request over 64 MiB of JSON.
 MAX_MERGE_RISK_JSON_BYTES = 64 * 1024 * 1024
 MERGE_RISK_NAME = "merge_risk.json"
 MERGE_RISK_FIELDS = ("filename", "additions", "deletions", "patch")
