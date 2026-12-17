@@ -8,6 +8,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 from pathlib import Path
 
@@ -610,6 +611,20 @@ POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "0" * 64 +
 
 
 class LfsTests(StoreTestCase):
+    # The stub, configured on the checkout, is the only LFS filter: a machine's own
+    # git-lfs, which GitHub's runners configure for every repository, would filter the
+    # fixture's commits too and refuse to push a pointer with no object behind it.
+    NO_MACHINE_CONFIG = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+
+    def setUp(self) -> None:
+        patch = unittest.mock.patch.dict(os.environ, self.NO_MACHINE_CONFIG)
+        patch.start()
+        self.addCleanup(patch.stop)
+        super().setUp()
+
+    def env(self, **extra: str) -> dict[str, str]:
+        return {**super().env(**extra), **self.NO_MACHINE_CONFIG}
+
     def test_a_merge_base_with_lfs_files_is_checked_out_without_downloading_them(self) -> None:
         base = self.commit(
             {
