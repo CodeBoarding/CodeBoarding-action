@@ -200,9 +200,10 @@ request does not fail the review.
 
 The `codeboarding-warmstart-pr<N>` pointer keeps two things for the next push, each on its own:
 the latest valid guide and the latest usable Flow review. A nonempty `partial` review supplies
-verified findings for reassessment. An empty `partial`, an `unchecked` review or a failed request
-preserves the earlier review. Only an `ok` review with no findings clears it. The current review
-artifact always reflects this run alone.
+verified findings for reassessment. Its pointer also carries up to six omitted findings from earlier
+reviews, newest first, until a complete review replaces the history. Only the pointer has `carried`;
+the published `warnings.json` never lists old findings as current. An empty `partial`, an `unchecked`
+review or a failed request preserves the earlier review. Only an `ok` review with no findings clears it.
 
 The next run sends `previous` and `previousWarnings` with the diff since each was generated,
 only for this repository and pull request. A fresh analysis ignores both inputs but keeps them

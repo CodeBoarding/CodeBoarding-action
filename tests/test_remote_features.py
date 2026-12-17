@@ -819,6 +819,30 @@ class PushChainTests(unittest.TestCase):
         files = {p.name: json.loads(p.read_text()) for p in artifact.glob("*.json")}
         return body, files, {k: json.loads(v) for k, v in self.pointer.items()}
 
+    def test_partial_reviews_keep_omitted_ids_only_in_history_until_a_complete_review(self):
+        a, b, c, d = ({"id": key} for key in "abcd")
+        partial = {"status": "partial", "issues": ["incomplete_diff"]}
+        self.push(0, {"status": "ok", "issues": [], "findings": [a, b, c]})
+        latest = {**a, "title": "Updated"}
+        _, files, _ = self.push(1, {**partial, "findings": [latest, d]})
+        self.assertEqual(files["warnings.json"]["findings"], [latest, d])
+        self.assertNotIn("carried", files["warnings.json"])
+        body, _, pointer = self.push(2, {**partial, "findings": [b]})
+        previous = body["previousWarnings"]
+        self.assertEqual(previous["from"], self.shas[1])
+        self.assertEqual(previous["warnings"]["findings"], [latest, d])
+        self.assertEqual(previous["warnings"]["carried"], [b, c])
+        self.assertEqual(pointer["warnings.json"]["carried"], [latest, d, c])
+        _, files, pointer = self.push(3, {"status": "ok", "issues": [], "findings": [a]})
+        self.assertEqual(pointer["warnings.json"], files["warnings.json"])
+
+    def test_delta_keeps_non_ascii_paths_readable(self):
+        (self.checkout / "café.py").write_text("pass\n")
+        self.git("add", "café.py")
+        self.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "unicode")
+        delta = remote_features._delta({"CHECKOUT_DIR": str(self.checkout)}, self.shas[-1], "HEAD")
+        self.assertIn("diff --git a/café.py b/café.py", delta)
+
     def test_partial_findings_survive_an_empty_partial_review(self):
         partial = {**FLOW_REVIEW, "status": "partial", "issues": ["incomplete_diff"]}
         _, files, pointer = self.push(0, partial)

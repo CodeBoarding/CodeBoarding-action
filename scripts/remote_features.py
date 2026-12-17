@@ -109,6 +109,7 @@ BUNDLE_NAME = "bundle.json.xz"
 # The review artifact's guide, without its Flow review, and that review on its own.
 GUIDE_NAME = "review_guide.json"
 WARNINGS_NAME = "warnings.json"
+MAX_CARRIED_FINDINGS = 6
 # The most of the push since the previous guide that is sent; the service reads no more.
 MAX_DELTA_CHARS = 18_000
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -612,11 +613,20 @@ def _encode(body: dict, max_json_bytes: int, what: str = "bundle") -> bytes:
     return data
 
 
+def _is_ancestor(env: dict, old: str, head: str) -> bool:
+    result = subprocess.run(
+        ["git", "-C", env["CHECKOUT_DIR"], "merge-base", "--is-ancestor", old, head],
+        check=False,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+
 def _delta(env: dict, old: str, head: str) -> str:
     """The diff pushed from commit `old` to this head, cut to what the service reads."""
     delta = subprocess.check_output(
-        ["git", "-C", env["CHECKOUT_DIR"], "diff", "--no-ext-diff", "--no-textconv", "--no-renames"]
-        + ["--stat", "-p", "-U2", old, head, "--"],
+        ["git", "-C", env["CHECKOUT_DIR"], "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv"]
+        + ["--no-renames", "--stat", "-p", "-U2", old, head, "--"],
         stderr=subprocess.DEVNULL,
     )
     # One extra character lets the service distinguish an exact fit from a clipped push.
@@ -640,10 +650,16 @@ def _usable(path: Path, ctx: dict) -> dict | None:
         findings, issues = data.get("findings"), data.get("issues")
         if not isinstance(findings, list) or not isinstance(issues, list):
             return None
+        carried = data.get("carried", [])
+        if not isinstance(carried, list) or len(carried) > MAX_CARRIED_FINDINGS:
+            return None
+        ids = {f["id"] for f in findings + carried if isinstance(f, dict) and isinstance(f.get("id"), str)}
+        if len(ids) != len(findings) + len(carried):
+            return None
         if data.get("status") == "partial":
             if not issues or not findings:
                 return None
-        elif data.get("status") != "ok" or issues:
+        elif data.get("status") != "ok" or issues or carried:
             return None
     if not isinstance(source, dict) or type(source.get("pr")) is not int:
         return None
@@ -664,6 +680,14 @@ def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
         current = _usable(artifact / name, ctx)
         if not current or current["headSha"] != ctx["head"]:
             current = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+        elif name == WARNINGS_NAME and current["status"] == "partial" and env.get("FRESH_ANALYSIS") != "true":
+            saved = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+            if saved and _is_ancestor(env, saved["headSha"], ctx["head"]):
+                # Keep one review's worth of omitted IDs, newest first, outside the published findings.
+                seen = {f["id"] for f in current["findings"]}
+                omitted = [f for f in saved["findings"] + saved.get("carried", []) if f["id"] not in seen]
+                if omitted:
+                    current["carried"] = omitted[:MAX_CARRIED_FINDINGS]
         if current:
             (pointer / name).write_text(json.dumps(current))
         else:
@@ -691,15 +715,11 @@ def guide_request(ctx: dict, inputs: dict[str, str], env: dict) -> bytes:
             continue
         if old not in deltas:
             try:
-                subprocess.run(
-                    ["git", "-C", env["CHECKOUT_DIR"], "merge-base", "--is-ancestor", old, head],
-                    check=True,
-                    stderr=subprocess.DEVNULL,
-                )
-                deltas[old] = _delta(env, old, head)
+                deltas[old] = _delta(env, old, head) if _is_ancestor(env, old, head) else None
             except (OSError, subprocess.CalledProcessError):
-                print(f"::notice::Cannot confirm history from {old[:7]} or read its diff; reviewing afresh")
                 deltas[old] = None
+            if deltas[old] is None:
+                print(f"::notice::Cannot confirm history from {old[:7]} or read its diff; reviewing afresh")
         if deltas[old] is not None:
             print(f"Journey analysis: continuing from the {what} of {old[:7]}.")
             extra[key] = {"from": old, "to": head, what: saved, "delta": deltas[old]}
