@@ -595,6 +595,58 @@ class ReviewTests(StoreTestCase):
         self.assertIn("depth_cap must be a positive integer", result.stdout + result.stderr)
 
 
+# git-lfs as a GitHub-hosted runner has it, filtering every checkout, for a private
+# repository: the token goes only to fetch, so a download is refused.
+LFS_STUB = """#!/bin/sh
+echo "$1 skip=${GIT_LFS_SKIP_SMUDGE:-}" >> "$CB_LFS_LOG"
+if [ "$1" = smudge ] && [ "${GIT_LFS_SKIP_SMUDGE:-}" != 1 ]; then
+  echo "Error downloading object: Smudge error: missing protocol credentials" >&2
+  exit 2
+fi
+exec cat
+"""
+
+POINTER = "version https://git-lfs.github.com/spec/v1\noid sha256:" + "0" * 64 + "\nsize 12\n"
+
+
+class LfsTests(StoreTestCase):
+    def test_a_merge_base_with_lfs_files_is_checked_out_without_downloading_them(self) -> None:
+        base = self.commit(
+            {
+                ".gitattributes": "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+                "model.bin": POINTER,
+                "app.py": "pass\n",
+            }
+        )
+        head = self.commit({"feature.py": "pass\n"})
+        self.check_out(head)
+        (self.bin_dir / "git-lfs").write_text(LFS_STUB, encoding="utf-8")
+        (self.bin_dir / "git-lfs").chmod(0o755)
+        for key, value in (("smudge", "git-lfs smudge -- %f"), ("clean", "git-lfs clean -- %f"), ("required", "true")):
+            self._git(self.checkout, "config", f"filter.lfs.{key}", value)
+        lfs_log = self.root / "lfs.log"
+        names = self.names(MERGE_BASE_SHA=base, PR_NUMBER="42", IS_FORK="false")
+
+        self.analyze(
+            REVIEW_BASE_SHA=base,
+            PR_NUMBER="42",
+            BASE_REF="main",
+            BASE_NAME=names["base_name"],
+            CLAIM_NAME=names["claim_name"],
+            HEAD_NAME=names["head_name"],
+            WARMSTART_NAME=names["warmstart_name"],
+            CB_LFS_LOG=str(lfs_log),
+        )
+
+        smudges = [line for line in lfs_log.read_text(encoding="utf-8").splitlines() if line.startswith("smudge")]
+        self.assertTrue(smudges, "the merge base's checkout ran the LFS filter")
+        self.assertEqual(set(smudges), {"smudge skip=1"})
+        checkout = Path(self.calls()[0]["checkout"])
+        self.assertEqual(
+            (checkout / "model.bin").read_text(encoding="utf-8"), POINTER, "the pointer, as the head has it"
+        )
+
+
 class NearestTests(StoreTestCase):
     """A review base without a stored analysis of its own starts from the base branch's
     stored analysis fewest files away from it, older or newer."""

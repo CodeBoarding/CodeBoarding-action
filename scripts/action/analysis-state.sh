@@ -6,6 +6,13 @@
 # commit it describes and that commit's normalised tree (normalized_tree). Core decides
 # how much of one it can reuse; the action only picks which one to hand it.
 
+# Commits this action checks out itself (a review's merge base, a preview's tree) keep
+# Git LFS files as pointers, as actions/checkout leaves the analysis target. GitHub's
+# runners run the LFS filter on every checkout, and the token goes only to fetch, so
+# in a private repository a download would fail the run; nothing here reads the
+# files' contents.
+export GIT_LFS_SKIP_SMUDGE=1
+
 DEPTH_CAP="${DEPTH_CAP:-2}"
 if [[ ! "$DEPTH_CAP" =~ ^[1-9][0-9]*$ ]]; then
   echo "::error::depth_cap must be a positive integer."
