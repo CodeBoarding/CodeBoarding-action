@@ -883,7 +883,6 @@ runs:
         HISTORY: ${{ runner.temp }}/codeboarding-review-history.json
         ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
         N_CHANGED: ${{ steps.review_render.outputs.n_changed }}
-        ARTIFACT_URL: ${{ steps.upload_review_artifact_dotcom.outputs.artifact-url }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         BEHIND_BY: ${{ steps.guard.outputs.behind_by }}
         BASE_REF: ${{ steps.guard.outputs.base_ref }}

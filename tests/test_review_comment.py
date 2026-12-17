@@ -111,6 +111,15 @@ class WebPlatformContractTests(unittest.TestCase):
         self.assertIn("```mermaid", body)
         self.assertIn("no risks found", body)
 
+    def test_the_status_line_is_the_verdict_alone_and_the_footer_names_the_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=[], ARTIFACT_URL="https://example.com/artifact")
+        status = next(line for line in body.splitlines() if line.startswith("**Status:**"))
+        self.assertEqual(status, "**Status:** 3 changed components · no risks found · 1 flow")
+        self.assertIn(f"<sub>Reviewed [`bbbbbbb`]", body)
+        self.assertNotIn("actions/runs", body)
+        self.assertNotIn("artifact", body.lower().replace("codeboarding", ""))
+
     def test_no_analysed_file_changed_is_said_and_explained(self):
         with tempfile.TemporaryDirectory() as tmp:
             body = build(Path(tmp), findings=[], ANALYSED_FILES_CHANGED="0")
@@ -175,7 +184,7 @@ class HistoryTests(unittest.TestCase):
                     {**JOURNEYS[0], "id": "J2", "title": "Refund settlement"},
                 ],
             )
-        self.assertIn("push 2", second)
+        self.assertIn(f"Reviewed [`bbbbbbb`](https://github.com/owner/repo/pull/605/commits/{'b' * 40})", second)
         self.assertIn("🆕 [**Title of double-refund**]", second)
         self.assertIn("<details><summary>✓ Resolved (1)</summary>", second)
         self.assertIn(

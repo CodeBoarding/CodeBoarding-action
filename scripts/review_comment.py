@@ -439,13 +439,11 @@ def build(env: dict) -> str:
         verdict.append("no risks found")
     if journeys:
         verdict.append(plural(len(journeys), "flow"))
-    short = head[:7]
-    tag = f"<sub>`{short}` · push {push}</sub>" if short else f"<sub>push {push}</sub>"
 
     lines = [
         f"### {LOGO} CodeBoarding review",
         "",
-        " · ".join(verdict) + f" &nbsp; {tag}",
+        " · ".join(verdict),
         "",
     ]
     if analysed == "0" and n_changed:
@@ -483,14 +481,12 @@ def build(env: dict) -> str:
             caption += " · ⚠ marks where a risk starts"
         lines += [f"<sub>{caption}</sub>", "", diagram, ""]
 
-    run_url = f"{env.get('GITHUB_SERVER_URL', 'https://github.com')}/{env['GITHUB_REPOSITORY']}/actions/runs/{env.get('GITHUB_RUN_ID', '')}"
-    footer = []
+    # The commit this describes, then what changed since the last one. The run and its artifacts are
+    # one click away on the check, so the comment leaves them out.
+    footer = [f"Reviewed {commit_ref(env, head)}"] if head else []
     if push > 1:
         footer.append(since_line(env, history))
     footer.append(f"[Open the full review]({platform_link(env, 'footer')})")
-    if env.get("ARTIFACT_URL"):
-        footer.append(f"[artifacts]({env['ARTIFACT_URL']})")
-    footer.append(f"run [{env.get('GITHUB_RUN_ID', '')}]({run_url})")
     footer.append("React 👍 or 👎 to tell us if this helped")
     lines += [f"<sub>{' · '.join(footer)}</sub>", ""]
     lines += resolved_section(env, history)
