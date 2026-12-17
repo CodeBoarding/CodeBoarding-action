@@ -101,4 +101,4 @@ jobs:
       - name: Run actionlint
         run: actionlint
       - name: Run shellcheck
-        run: shellcheck -x scripts/run_local.sh scripts/action/*.sh
+        run: shellcheck -x tests/run_local.sh scripts/action/*.sh
