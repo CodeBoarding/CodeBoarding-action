@@ -129,11 +129,13 @@ class FindingsTests(unittest.TestCase):
     def test_a_risk_is_an_alert_with_its_line_and_its_place_on_the_map(self):
         with tempfile.TemporaryDirectory() as tmp:
             body = build(Path(tmp), findings=[finding("double-refund", kind="risk")])
-        self.assertIn("> [!CAUTION]\n> **Title of double-refund**", body)
+        self.assertIn(
+            "> [!CAUTION]\n> [**Title of double-refund**](https://app.codeboarding.org/owner/repo/pull/605?finding=double-refund&c=1.2&f=src%2Fledger%2Fretry.ts&l=52&",
+            body,
+        )
         self.assertIn("**1 risk to resolve**", body)
         digest = "files#diff-" + __import__("hashlib").sha256(b"src/ledger/retry.ts").hexdigest() + "R52"
         self.assertIn(digest, body)
-        self.assertIn("?c=1.2&f=src%2Fledger%2Fretry.ts&l=52&utm_source=github", body)
 
     def test_the_diagram_marks_the_drawn_component_a_risk_starts_in(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,7 +154,10 @@ class FindingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             body = build(Path(tmp), findings=[finding("double-refund", kind="risk")])
         self.assertIn("[**Refund retries**](https://app.codeboarding.org/owner/repo/pull/605?flow=J1&c=2&", body)
-        self.assertIn("Payments → Ledger → Retry Scheduler · 4 steps · ⚠ 1 risk", body)
+        self.assertIn(
+            "Payments → Ledger → Retry Scheduler · 4 steps · [⚠ 1 risk](https://app.codeboarding.org/owner/repo/pull/605?finding=double-refund&",
+            body,
+        )
         self.assertIn("Failed refunds are retried.\n", body)
 
 
@@ -171,14 +176,18 @@ class HistoryTests(unittest.TestCase):
                 ],
             )
         self.assertIn("push 2", second)
-        self.assertIn("🆕 **Title of double-refund**", second)
+        self.assertIn("🆕 [**Title of double-refund**]", second)
         self.assertIn("<details><summary>✓ Resolved (1)</summary>", second)
-        self.assertIn("~~Title of rounding~~ · warning · fixed in push 2", second)
+        self.assertIn(
+            f"~~Title of rounding~~ · warning · fixed in [`bbbbbbb`](https://github.com/owner/repo/pull/605/commits/{'b' * 40})",
+            second,
+        )
         self.assertIn("🆕 [**Refund settlement**]", second)
         # Matched by id: a reworded flow is neither new nor gone.
         self.assertIn("- [**Refund retries, reworded**]", second)
-        self.assertNotIn("No longer touched", second)
-        self.assertIn("Since push 1: 1 new risk · 1 resolved · 1 new flow · [see only these changes]", second)
+        self.assertNotIn("no longer changed", second)
+        self.assertIn("Since [`aaaaaaa`](", second)
+        self.assertIn("): 1 new risk · 1 resolved · 1 new flow · [see only these changes]", second)
         self.assertIn(f"range={'a' * 40}..{'b' * 40}", second)
 
     def test_a_flow_whose_id_is_retired_is_no_longer_touched_for_one_push(self):
@@ -197,8 +206,22 @@ class HistoryTests(unittest.TestCase):
                 head="c" * 40,
                 journeys=[{**JOURNEYS[0], "id": "J2", "title": "Other"}],
             )
-        self.assertIn("No longer touched: Refund retries", second)
-        self.assertNotIn("No longer touched", third)
+        self.assertIn("1 flow no longer changed", second)
+        self.assertNotIn("no longer changed", third)
+
+    def test_three_flows_in_full_the_riskiest_first_and_the_rest_folded(self):
+        journeys = [
+            {**JOURNEYS[0], "id": f"J{n}", "title": f"Flow {n}", "kind": "tests" if n == 1 else "flow"}
+            for n in range(1, 6)
+        ]
+        risk = finding("double-refund", kind="risk", journey="J4")
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=[risk], journeys=journeys)
+        shown, folded = body.split("<details><summary>2 more flows</summary>")
+        self.assertLess(shown.index("Flow 4"), shown.index("Flow 2"))
+        self.assertIn("Flow 3", shown)
+        self.assertIn("Flow 1", folded.split("</details>")[0])
+        self.assertIn("Flow 5", folded.split("</details>")[0])
 
     def test_an_incomplete_review_resolves_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,7 +231,7 @@ class HistoryTests(unittest.TestCase):
             second = build(Path(tmp), findings=[finding("rounding")], status="partial", history=history_of(first))
         self.assertNotIn("Resolved", second)
         self.assertIn("**Not rechecked on this push**", second)
-        self.assertIn("risk · Title of double-refund · from push 1", second)
+        self.assertIn("risk · Title of double-refund · first seen in [`aaaaaaa`]", second)
         self.assertIn("partly reviewed", second)
 
     def test_a_rerun_of_the_same_head_keeps_its_push_and_its_tags(self):
@@ -217,8 +240,8 @@ class HistoryTests(unittest.TestCase):
             second = build(Path(tmp), findings=[finding("double-refund", kind="risk")], history=history_of(first))
             again = build(Path(tmp), findings=[finding("double-refund", kind="risk")], history=history_of(second))
         self.assertEqual(history_of(again)["push"], 2)
-        self.assertIn("🆕 **Title of double-refund**", again)
-        self.assertIn("fixed in push 2", again)
+        self.assertIn("🆕 [**Title of double-refund**]", again)
+        self.assertIn("fixed in [`bbbbbbb`]", again)
         self.assertIn(f"range={'a' * 40}..{'b' * 40}", again)
 
     def test_the_history_line_survives_titles_that_would_end_an_html_comment(self):

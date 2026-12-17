@@ -14,7 +14,8 @@ resolved on earlier pushes. Everything above the footer describes the pull reque
 
 History. GitHub keeps no record of a comment's earlier bodies that a workflow can read, so the comment
 carries its own, in one hidden line: the push count, the head it was written for, each finding seen
-(kind, title, first push, the push that resolved it) and each flow (title, first push). The next run
+(kind, title, the push and commit it first appeared in, the push and commit that resolved it) and each
+flow (id, title, first push). The next run
 reads it to tag what is new, list what was resolved and say what changed since the last push. A run
 of the same head again (a re-run) keeps the push number and its tags. Only a complete Flow review
 (status ``ok``) resolves a finding: what an incomplete one does not report stays open, shown as not
@@ -46,7 +47,7 @@ UTM = {"utm_source": "github", "utm_medium": "pr_comment", "utm_campaign": "gh_a
 HISTORY = re.compile(r"^<!-- codeboarding-history: (\{.*\}) -->$", re.M)
 HISTORY_FILE = "codeboarding-review-history.json"
 MAX_RESOLVED = 30
-MAX_FLOWS = 6
+SHOWN_FLOWS = 3
 
 
 # --------------------------------------------------------------------------- #
@@ -113,17 +114,18 @@ def advance(history: dict, head: str, review: dict | None, journeys: list) -> di
     for finding in current:
         old = seen.get(finding["id"])
         reopened = old is not None and old.get("resolved") and old["resolved"] != push
-        first = push if old is None or reopened else old["first"]
+        fresh = old is None or reopened
         seen[finding["id"]] = {
             "id": finding["id"],
             "kind": finding.get("kind"),
             "title": finding.get("title"),
-            "first": first,
+            "first": push if fresh else old["first"],
+            "first_head": head if fresh else old.get("first_head", ""),
         }
     current_ids = {f["id"] for f in current}
     for fid, finding in seen.items():
         if fid not in current_ids and not finding.get("resolved") and complete:
-            finding["resolved"] = push
+            finding["resolved"], finding["resolved_head"] = push, head
     open_ = [f for f in seen.values() if not f.get("resolved")]
     resolved = sorted((f for f in seen.values() if f.get("resolved")), key=lambda f: -f["resolved"])[:MAX_RESOLVED]
 
@@ -204,15 +206,31 @@ def first_sentence(text: str, cap: int = 160) -> str:
     return text if len(text) <= cap else text[: cap - 1].rstrip() + "…"
 
 
-def where(env: dict, finding: dict, content: str) -> str:
+def finding_link(env: dict, finding: dict, content: str) -> str:
+    """The finding on the platform: its id, and the component, file and line it starts at."""
+    anchor = lead_anchor(finding) or {}
+    return platform_link(
+        env,
+        content,
+        finding=finding["id"],
+        c=anchor.get("component") or "",
+        f=anchor.get("file") or "",
+        l=str(anchor.get("line") or "") if anchor.get("file") else "",
+    )
+
+
+def line_ref(env: dict, finding: dict) -> str:
     anchor = lead_anchor(finding)
     if not anchor:
-        return f"[on the map]({platform_link(env, content)})"
+        return ""
     name = f"{Path(anchor['file']).name}:{anchor['line']}" if anchor.get("line") else Path(anchor["file"]).name
-    on_map = platform_link(
-        env, content, c=anchor.get("component") or "", f=anchor["file"], l=str(anchor.get("line") or "")
-    )
-    return f"[`{name}`]({line_link(env, anchor)}) · [on the map]({on_map})"
+    return f" · [`{name}`]({line_link(env, anchor)})"
+
+
+def commit_ref(env: dict, sha: str) -> str:
+    server = env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    url = f"{server}/{env['GITHUB_REPOSITORY']}/pull/{env['PR_NUMBER']}/commits/{sha}"
+    return f"[`{sha[:7]}`]({url})" if sha else "an earlier push"
 
 
 def new_tag(entry: dict | None, push: int) -> str:
@@ -224,10 +242,11 @@ def risk_section(env: dict, risks: list, seen: dict, push: int) -> list:
     for finding in risks:
         lines += [
             "> [!CAUTION]",
-            f"> {new_tag(seen.get(finding['id']), push)}**{one_line(finding.get('title'))}**",
+            f"> {new_tag(seen.get(finding['id']), push)}[**{one_line(finding.get('title'))}**]"
+            f"({finding_link(env, finding, 'risk')})",
             f"> {one_line(finding.get('description'))}",
             ">",
-            f"> **Ask:** {one_line(finding.get('check'))} · {where(env, finding, 'risk')}",
+            f"> **Ask:** {one_line(finding.get('check'))}{line_ref(env, finding)}",
             "",
         ]
     return lines
@@ -239,18 +258,20 @@ def warning_section(env: dict, warnings: list, seen: dict, push: int) -> list:
     lines = ["**Confirm before merge**", ""]
     for finding in warnings:
         lines.append(
-            f"- {new_tag(seen.get(finding['id']), push)}**{one_line(finding.get('title'))}**  \n"
-            f"  {one_line(finding.get('check'))} · {where(env, finding, 'warning')}"
+            f"- {new_tag(seen.get(finding['id']), push)}[**{one_line(finding.get('title'))}**]"
+            f"({finding_link(env, finding, 'warning')})  \n"
+            f"  {one_line(finding.get('check'))}{line_ref(env, finding)}"
         )
     return lines + [""]
 
 
-def stale_section(stale: list) -> list:
+def stale_section(env: dict, stale: list) -> list:
     if not stale:
         return []
     lines = ["**Not rechecked on this push**", ""]
     lines += [
-        f"- {f.get('kind') or 'finding'} · {one_line(f.get('title'))} · from push {f.get('first')}" for f in stale
+        f"- {f.get('kind') or 'finding'} · {one_line(f.get('title'))} · first seen in {commit_ref(env, f.get('first_head', ''))}"
+        for f in stale
     ]
     return lines + [""]
 
@@ -267,40 +288,61 @@ def flow_path(journey: dict, names: dict) -> str:
     return " → ".join(path)
 
 
+def touching(findings: list, jid: str) -> list:
+    return [
+        f
+        for f in findings
+        if any(s.get("journey") == jid for a in f.get("anchors") or [] for s in a.get("steps") or [])
+    ]
+
+
+def flow_line(env: dict, journey: dict, findings: list, firsts: dict, push: int, names: dict, full: bool) -> str:
+    jid = journey.get("id") or ""
+    hits = touching(findings, jid)
+    risks = [f for f in hits if f.get("kind") == "risk"]
+    warnings = [f for f in hits if f.get("kind") != "risk"]
+    marks = []
+    # Each count opens the platform on the first finding it counts.
+    if risks:
+        marks.append(f"[⚠ {plural(len(risks), 'risk')}]({finding_link(env, risks[0], 'flow_risk')})")
+    if warnings:
+        marks.append(f"[{plural(len(warnings), 'warning')}]({finding_link(env, warnings[0], 'flow_warning')})")
+    steps = len(journey.get("steps") or [])
+    parts = [flow_path(journey, names), plural(steps, "step") if steps else ""] if full else []
+    detail = " · ".join(x for x in parts + marks if x)
+    first_component = next((s.get("component") for s in journey.get("steps") or [] if s.get("component")), "")
+    link = platform_link(env, "flow", flow=jid, c=first_component or "")
+    kind = journey.get("kind")
+    label = f" <sub>{kind}</sub>" if kind and kind != "flow" else ""
+    line = f"- {new_tag(firsts.get(jid), push)}[**{one_line(journey.get('title'))}**]({link}){label}"
+    line += f" · {detail}" if detail else ""
+    if full and journey.get("description"):
+        line += f"  \n  {first_sentence(journey.get('description'))}"
+    return line
+
+
 def flow_section(env: dict, journeys: list, findings: list, history: dict, names: dict) -> list:
+    """The flows with the most to look at first: risks, then warnings, then flows before tests,
+    configuration and the like. The first few in full; the rest folded, one line each."""
     if not journeys:
         return []
     push = history["push"]
     firsts = {f["id"]: f for f in history["flows"]}
+
+    def weight(item):
+        index, journey = item
+        hits = touching(findings, journey.get("id") or "")
+        risks = sum(1 for f in hits if f.get("kind") == "risk")
+        return (-risks, -(len(hits) - risks), journey.get("kind") != "flow", index)
+
+    ranked = [j for _, j in sorted(enumerate(journeys), key=weight)]
     lines = ["**Flows this PR changes**", ""]
-    for journey in journeys[:MAX_FLOWS]:
-        jid = journey.get("id") or ""
-        touching = [
-            f
-            for f in findings
-            if any(s.get("journey") == jid for a in f.get("anchors") or [] for s in a.get("steps") or [])
-        ]
-        risks = sum(1 for f in touching if f.get("kind") == "risk")
-        marks = []
-        if risks:
-            marks.append(f"⚠ {plural(risks, 'risk')}")
-        if len(touching) > risks:
-            marks.append(plural(len(touching) - risks, "warning"))
-        steps = len(journey.get("steps") or [])
-        detail = " · ".join(x for x in [flow_path(journey, names), plural(steps, "step") if steps else ""] + marks if x)
-        first_component = next((s.get("component") for s in journey.get("steps") or [] if s.get("component")), "")
-        link = platform_link(env, "flow", flow=jid, c=first_component or "")
-        kind = journey.get("kind")
-        label = f" <sub>{kind}</sub>" if kind and kind != "flow" else ""
-        lines.append(
-            f"- {new_tag(firsts.get(jid), push)}[**{one_line(journey.get('title'))}**]({link}){label}"
-            + (f" · {detail}" if detail else "")
-            + (f"  \n  {first_sentence(journey.get('description'))}" if journey.get("description") else "")
-        )
-    if len(journeys) > MAX_FLOWS:
-        lines.append(f"- [{plural(len(journeys) - MAX_FLOWS, 'more flow')}]({platform_link(env, 'flow')})")
-    if history["gone"] and push > 1:
-        lines += ["", f"<sub>No longer touched: {', '.join(one_line(t) for t in history['gone'])}</sub>"]
+    lines += [flow_line(env, j, findings, firsts, push, names, True) for j in ranked[:SHOWN_FLOWS]]
+    rest = ranked[SHOWN_FLOWS:]
+    if rest:
+        lines += ["", f"<details><summary>{plural(len(rest), 'more flow')}</summary>", ""]
+        lines += [flow_line(env, j, findings, firsts, push, names, False) for j in rest]
+        lines += ["", "</details>"]
     return lines + [""]
 
 
@@ -318,18 +360,24 @@ def since_line(env: dict, history: dict) -> str:
     new_flows = sum(1 for f in history["flows"] if f["first"] == push)
     if new_flows:
         parts.append(plural(new_flows, "new flow"))
+    if history["gone"]:
+        # A flow the last review listed that this pull request no longer changes.
+        parts.append(plural(len(history["gone"]), "flow") + " no longer changed")
     head, prev = history["head"], history["prev_head"]
     if prev and head and prev != head:
         parts.append(f"[see only these changes]({platform_link(env, 'since', range=f'{prev}..{head}')})")
-    return f"Since push {push - 1}: " + (" · ".join(parts) if parts else "nothing new found")
+    return f"Since {commit_ref(env, prev)}: " + (" · ".join(parts) if parts else "nothing new found")
 
 
-def resolved_section(history: dict) -> list:
+def resolved_section(env: dict, history: dict) -> list:
     resolved = [f for f in history["findings"] if f.get("resolved")]
     if not resolved:
         return []
     lines = [f"<details><summary>✓ Resolved ({len(resolved)})</summary>", ""]
-    lines += [f"- ~~{one_line(f.get('title'))}~~ · {f.get('kind')} · fixed in push {f['resolved']}" for f in resolved]
+    lines += [
+        f"- ~~{one_line(f.get('title'))}~~ · {f.get('kind')} · fixed in {commit_ref(env, f.get('resolved_head', ''))}"
+        for f in resolved
+    ]
     return lines + ["", "</details>", ""]
 
 
@@ -411,7 +459,7 @@ def build(env: dict) -> str:
         lines += [f"<sub>The review did not finish ({issues}). Nothing is marked resolved until one does.</sub>", ""]
     lines += risk_section(env, risks, seen, push)
     lines += warning_section(env, warnings, seen, push)
-    lines += stale_section(stale)
+    lines += stale_section(env, stale)
     names = component_names(diff.get("components") or [])
     lines += flow_section(env, journeys, findings, history, names)
 
@@ -445,7 +493,7 @@ def build(env: dict) -> str:
     footer.append(f"run [{env.get('GITHUB_RUN_ID', '')}]({run_url})")
     footer.append("React 👍 or 👎 to tell us if this helped")
     lines += [f"<sub>{' · '.join(footer)}</sub>", ""]
-    lines += resolved_section(history)
+    lines += resolved_section(env, history)
 
     flow_status = review["status"] if review else "missing"
     lines.append(history_line(history))
