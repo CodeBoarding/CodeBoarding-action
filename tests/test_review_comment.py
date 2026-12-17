@@ -119,6 +119,17 @@ class WebPlatformContractTests(unittest.TestCase):
         self.assertIn(f"<sub>Reviewed [`bbbbbbb`](https://github.com/owner/repo/pull/605/commits/{'b' * 40}) · ", body)
         self.assertNotIn("actions/runs", body)
         self.assertNotIn("artifact", body.lower().replace("codeboarding", ""))
+        # The way into the platform comes right after the verdict, in bold, and only there.
+        lines = body.splitlines()
+        link = lines[lines.index(status) + 2]
+        self.assertTrue(
+            link.startswith(
+                "**[Review this pull request in CodeBoarding →](https://app.codeboarding.org/owner/repo/pull/605?"
+            ),
+            link,
+        )
+        self.assertIn("utm_content=header", link)
+        self.assertNotIn("Open the full review", body)
 
     def test_no_analysed_file_changed_is_said_and_explained(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,6 +180,24 @@ class FindingsTests(unittest.TestCase):
             body,
         )
         self.assertIn("Failed refunds are retried.\n", body)
+
+    def test_a_flow_that_is_not_a_call_path_says_its_kind_in_words(self):
+        config = {
+            "id": "J2",
+            "kind": "config",
+            "title": "Point the workflow at a branch",
+            "steps": [],
+            "description": "Pins it.",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=[], journeys=[JOURNEYS[0], config])
+        self.assertIn(
+            "[**Point the workflow at a branch**](https://app.codeboarding.org/owner/repo/pull/605?flow=J2&", body
+        )
+        self.assertRegex(body, r"\[\*\*Point the workflow at a branch\*\*\]\([^)]*\) · configuration  \n  Pins it\.")
+        self.assertNotIn("<sub>config", body)
+        # A flow, the default, says nothing.
+        self.assertNotRegex(body, r"\[\*\*Refund retries\*\*\]\([^)]*\) · flow")
 
 
 class HistoryTests(unittest.TestCase):

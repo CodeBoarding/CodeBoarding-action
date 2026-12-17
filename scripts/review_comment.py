@@ -286,6 +286,16 @@ def touching(findings: list, jid: str) -> list:
     ]
 
 
+# A journey's kind as a reader says it; a flow is the default and goes unsaid.
+KIND_WORDS = {
+    "restructure": "restructuring",
+    "docs": "docs",
+    "tests": "tests",
+    "config": "configuration",
+    "other": "other",
+}
+
+
 def flow_line(env: dict, journey: dict, findings: list, firsts: dict, push: int, names: dict, full: bool) -> str:
     jid = journey.get("id") or ""
     hits = touching(findings, jid)
@@ -297,14 +307,14 @@ def flow_line(env: dict, journey: dict, findings: list, firsts: dict, push: int,
         marks.append(f"[⚠ {plural(len(risks), 'risk')}]({finding_link(env, risks[0], 'flow_risk')})")
     if warnings:
         marks.append(f"[{plural(len(warnings), 'warning')}]({finding_link(env, warnings[0], 'flow_warning')})")
+    kind = journey.get("kind")
+    kind_word = KIND_WORDS.get(kind, kind or "") if kind != "flow" else ""
     steps = len(journey.get("steps") or [])
     parts = [flow_path(journey, names), plural(steps, "step") if steps else ""] if full else []
-    detail = " · ".join(x for x in parts + marks if x)
+    detail = " · ".join(x for x in [kind_word, *parts, *marks] if x)
     first_component = next((s.get("component") for s in journey.get("steps") or [] if s.get("component")), "")
     link = platform_link(env, "flow", flow=jid, c=first_component or "")
-    kind = journey.get("kind")
-    label = f" <sub>{kind}</sub>" if kind and kind != "flow" else ""
-    line = f"- {new_tag(firsts.get(jid), push)}[**{one_line(journey.get('title'))}**]({link}){label}"
+    line = f"- {new_tag(firsts.get(jid), push)}[**{one_line(journey.get('title'))}**]({link})"
     line += f" · {detail}" if detail else ""
     if full and journey.get("description"):
         line += f"  \n  {first_sentence(journey.get('description'))}"
@@ -435,6 +445,8 @@ def build(env: dict) -> str:
         "",
         " · ".join(verdict),
         "",
+        f"**[Review this pull request in CodeBoarding →]({platform_link(env, 'header')})**",
+        "",
     ]
     if analysed == "0" and n_changed:
         lines += [
@@ -476,7 +488,6 @@ def build(env: dict) -> str:
     footer = [f"Reviewed {commit_ref(env, head)}"] if head else []
     if push > 1:
         footer.append(since_line(env, history))
-    footer.append(f"[Open the full review]({platform_link(env, 'footer')})")
     footer.append("React 👍 or 👎 to tell us if this helped")
     lines += [f"<sub>{' · '.join(footer)}</sub>", ""]
     lines += resolved_section(env, history)
