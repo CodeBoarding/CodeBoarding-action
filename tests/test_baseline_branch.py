@@ -63,9 +63,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         for name in ("analysis.json", "fingerprint.json", "static_analysis.pkl"):
             (self.analysis / name).write_text(f"{content} {name}\n", encoding="utf-8")
 
-    def _deliver(
-        self, expect_ok: bool = True, **extra: str
-    ) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
+    def _deliver(self, expect_ok: bool = True, **extra: str) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
         output = self.root / "github-output"
         output.write_text("", encoding="utf-8")
         result = subprocess.run(
@@ -152,7 +150,10 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         path.write_text(json.dumps({"schema": 1, "repo": "owner/repo", "run": name}), encoding="utf-8")
         held = subprocess.run(
             ["git", "rev-parse", "-q", "--verify", f"{BRANCH}:.codeboarding/problems.json"],
-            cwd=self.remote, capture_output=True, text=True, check=False,
+            cwd=self.remote,
+            capture_output=True,
+            text=True,
+            check=False,
         ).stdout.strip()
         return {"PROBLEMS_FILE": str(path), "PROBLEMS_BASE": held}
 
@@ -210,7 +211,9 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
     def test_a_replayed_sync_adds_no_commit_and_no_duplicate(self) -> None:
         self._deliver(**self._ledger("first"))
         replay = self._ledger("first")
-        self.assertEqual(replay["PROBLEMS_BASE"], git(self.remote, "rev-parse", f"{BRANCH}:.codeboarding/problems.json"))
+        self.assertEqual(
+            replay["PROBLEMS_BASE"], git(self.remote, "rev-parse", f"{BRANCH}:.codeboarding/problems.json")
+        )
 
         _result, values = self._deliver(**replay)
 

@@ -1004,7 +1004,10 @@ class WiringTests(unittest.TestCase):
         ):
             self.assertIn(wired, self.step())
         # The ledger is committed by Deliver baseline, so it is made first and handed over.
-        order = [self.ACTION.index(f"- name: {n}\n") for n in ("Store the analysis", "Update problem history", "Deliver baseline")]
+        order = [
+            self.ACTION.index(f"- name: {n}\n")
+            for n in ("Store the analysis", "Update problem history", "Deliver baseline")
+        ]
         self.assertEqual(order, sorted(order))
         deliver = self.ACTION[order[2] : self.ACTION.index("\n\n", order[2])]
         self.assertIn("PROBLEMS_FILE: ${{ steps.problem_history.outputs.problems_file }}", deliver)
