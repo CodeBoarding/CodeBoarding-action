@@ -10,10 +10,8 @@ emits a GitHub-renderable ```mermaid block where:
 GitHub renders ```mermaid fenced blocks natively inside PR/issue comments, so the
 output goes straight into the sticky comment — no image, no Playwright.
 
-The diff set-arithmetic is a port of the action's ``compute_diff.py``, with two
-differences for this use case: both sides are read from plain file paths (not
-``git show``), and a relation whose ``(src, dst)`` is unchanged but whose label
-text changed is reported as ``modified`` (the original only did added/deleted).
+Both sides are read from plain file paths, and a relation whose ``(src, dst)`` is
+unchanged but whose label text changed is reported as ``modified``.
 
 It also counts the analysed files that differ between the two sides, from the whole-file
 content hash the engine records for every file a component owns. Zero means no byte of
@@ -516,28 +514,6 @@ def _filter_changed(components: list, relations: list) -> tuple:
     return kept, rels
 
 
-def _init_directive(font_size, node_padding, node_spacing, rank_spacing) -> str | None:
-    """Build a Mermaid ``%%{init}%%`` directive to enlarge nodes / spacing.
-
-    Nodes auto-size to their label, so the effective levers are font size and
-    interior padding (bigger nodes) plus node/rank spacing (less cramped). These
-    config keys are honored by GitHub's strict renderer.
-    """
-    flowchart: dict = {}
-    if node_padding is not None:
-        flowchart["padding"] = node_padding
-    if node_spacing is not None:
-        flowchart["nodeSpacing"] = node_spacing
-    if rank_spacing is not None:
-        flowchart["rankSpacing"] = rank_spacing
-    cfg: dict = {}
-    if flowchart:
-        cfg["flowchart"] = flowchart
-    if font_size is not None:
-        cfg["themeVariables"] = {"fontSize": f"{font_size}px"}
-    return "%%{init: " + json.dumps(cfg) + "}%%" if cfg else None
-
-
 def _count_changed_components(components: list) -> int:
     """Recursively count components whose diff_status is added/modified/deleted."""
     n = 0
@@ -559,12 +535,7 @@ def render_mermaid(
     diff: dict,
     direction: str = "LR",
     changed_only: bool = False,
-    edge_labels: bool = True,
     render_depth: int = 1,
-    font_size: int | None = None,
-    node_padding: int | None = None,
-    node_spacing: int | None = None,
-    rank_spacing: int | None = None,
 ) -> tuple:
     """Return (mermaid_text, meta). ``mermaid_text`` is None when there's nothing to draw.
 
@@ -582,7 +553,6 @@ def render_mermaid(
     empty = not all_components
     n_changed = _count_changed_components(all_components)
     changed = n_changed > 0 or _has_changed_relations(all_components, all_relations)
-    directive = _init_directive(font_size, node_padding, node_spacing, rank_spacing)
 
     def build(only_changed: bool):
         components, relations = (
@@ -603,7 +573,7 @@ def render_mermaid(
                 dst = scope.resolve(rel.get("dst_id", ""), rel.get("dst_name", ""), present)
                 if src is None or dst is None:
                     continue  # endpoint not drawn — skip, don't consume an edge index
-                label = _esc(_truncate(rel.get("relation", ""))) if edge_labels else ""
+                label = _esc(_truncate(rel.get("relation", "")))
                 body.append(f'{pad}{src} -- "{label}" --> {dst}' if label else f"{pad}{src} --> {dst}")
                 if status in edge_styles:
                     edge_styles[status].append(counters["edges"])
@@ -656,7 +626,7 @@ def render_mermaid(
                 s += ",stroke-dasharray:5 3"
             style.append(f'    linkStyle {",".join(str(i) for i in idxs)} {s};')
 
-        head = ["```mermaid"] + ([directive] if directive else []) + [f"graph {direction}"]
+        head = ["```mermaid", f"graph {direction}"]
         return "\n".join(head + body + style + ["```"]), counters["nodes"], counters["edges"]
 
     text, n_nodes, n_edges = build(changed_only)
@@ -694,22 +664,12 @@ def main() -> int:
     p.add_argument("--head", required=True, type=Path, help="Path to the head (after) analysis.json")
     p.add_argument("--out", required=True, type=Path, help="Where to write the ```mermaid block")
     p.add_argument("--direction", default="LR", choices=["LR", "TD", "TB", "RL", "BT"])
-    p.add_argument("--changed-only", action="store_true", help="Render only changed components + incident edges")
-    p.add_argument(
-        "--no-edge-labels", dest="edge_labels", action="store_false", help="Draw arrows without relation labels"
-    )
     p.add_argument(
         "--render-depth",
         type=int,
         default=1,
         help="Component levels to draw: 1=top-level flat, 2=+one nesting level, ...",
     )
-    p.add_argument(
-        "--font-size", type=int, default=None, help="Node label font size in px (bigger label ⇒ bigger node)"
-    )
-    p.add_argument("--node-padding", type=int, default=None, help="Interior padding around each node label")
-    p.add_argument("--node-spacing", type=int, default=None, help="Space between nodes in the same rank")
-    p.add_argument("--rank-spacing", type=int, default=None, help="Space between ranks")
     args = p.parse_args()
 
     base, head = load_analysis(args.base), load_analysis(args.head)
@@ -717,13 +677,7 @@ def main() -> int:
     mermaid, meta = render_mermaid(
         diff,
         direction=args.direction,
-        changed_only=args.changed_only,
-        edge_labels=args.edge_labels,
         render_depth=args.render_depth,
-        font_size=args.font_size,
-        node_padding=args.node_padding,
-        node_spacing=args.node_spacing,
-        rank_spacing=args.rank_spacing,
     )
 
     args.out.write_text(mermaid if mermaid is not None else "", encoding="utf-8")

@@ -525,10 +525,6 @@ class TestRender(unittest.TestCase):
         self.assertTrue(meta["empty"])
         self.assertFalse(meta["truncated"])
 
-    def test_no_edge_labels(self):
-        text, _ = dm.render_mermaid(self._diff(), render_depth=1, edge_labels=False)
-        self.assertNotIn(' -- "', text)
-
 
 def _core_installed() -> bool:
     try:
