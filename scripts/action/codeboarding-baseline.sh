@@ -88,24 +88,11 @@ from_codeboarding_baseline() {
 # whose REMOTE, BASE_SHA and emit_result it uses; always exits.
 save_to_codeboarding_baseline() {
   local branch="$BASELINE_BRANCH" tree="$RUNNER_TEMP/codeboarding-baseline-tree"
-  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files interface new_tree tip tip_source parent commit push_output now
+  local index="$RUNNER_TEMP/codeboarding-baseline-index" git_dir files new_tree tip tip_source parent commit push_output now
   git_dir="$(git rev-parse --absolute-git-dir)"
   rm -rf "$tree" "$index"
   mkdir -p "$tree"
-  CHECKOUT_DIR="$tree" "$ACTION_PATH/scripts/action/install-sync.sh" > /dev/null
-  # The analysed commit's interface, or the error document stored when the service gave none:
-  # remote_features.py sync writes it beside the analysis directory, not in it, so it is never one a seed
-  # carried over from another commit. A step that tried and stopped before writing either (INTERFACE=failed,
-  # a crash) gets an error document here, so the branch never keeps an older commit's interface. A run that
-  # did not ask (off) commits none.
-  interface="$(dirname "$ANALYSIS_DIR")/interface.json"
-  if [ -f "$interface" ]; then
-    cp "$interface" "$tree/.codeboarding/interface.json"
-  elif [ "${INTERFACE:-}" = failed ]; then
-    # shellcheck disable=SC2153 # REPOSITORY comes from the step's env.
-    python3 "$ACTION_PATH/scripts/remote_features.py" interface-error "$tree/.codeboarding/interface.json" \
-      "$REPOSITORY" "$BASE_SHA" "the interface step stopped before storing a result"
-  fi
+  CHECKOUT_DIR="$tree" ANALYZED_SHA="$BASE_SHA" "$ACTION_PATH/scripts/action/install-sync.sh" > /dev/null
   # Engine output is never edited; which commit it describes lives here and in the
   # commit's trailers only.
   python3 -c 'import datetime,json,os,sys

@@ -30,7 +30,7 @@ def git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-class BaselineBranchDeliveryTests(unittest.TestCase):
+class DeliveryHarness(unittest.TestCase):
     """deliver-sync.sh against a real local remote."""
 
     def setUp(self) -> None:
@@ -82,6 +82,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
                 "REPOSITORY": "owner/repo",
                 "SYNCED_BRANCH": "main",
                 "BASELINE_BRANCH": BRANCH,
+                "INTERFACE": "off",
                 **extra,
             },
             capture_output=True,
@@ -95,6 +96,10 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
 
     def _branch_log(self) -> list[str]:
         return git(self.remote, "log", "--format=%H %P", BRANCH).splitlines()
+
+
+class BaselineBranchDeliveryTests(DeliveryHarness):
+    """Sync saving to codeboarding/baseline."""
 
     def test_the_first_sync_creates_an_orphan_branch_with_its_provenance(self) -> None:
         main_before = git(self.remote, "rev-parse", "main")
@@ -152,100 +157,14 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(values["committed"], "false")
         self.assertEqual(len(self._branch_log()), 1)
 
-    def test_the_interface_this_run_read_is_in_its_baseline_commit_and_a_rerun_adds_nothing(self) -> None:
-        # remote_features.py sync writes it beside the analysis directory, never in it.
-        interface = '{"schema": 1, "extractor": "2026.12.2", "sha": "s",  "entries": []}'
-        (self.analysis.parent / "interface.json").write_text(interface, encoding="utf-8")
+    def test_a_rerun_with_the_same_error_document_adds_nothing(self) -> None:
+        # Its error document names the code commit, which a rerun analyses again.
+        self._deliver(INTERFACE="failed")
 
-        self._deliver()
-        _result, values = self._deliver()
+        _result, values = self._deliver(INTERFACE="failed")
 
-        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"), interface)
         self.assertEqual(values["committed"], "false")
         self.assertEqual(len(self._branch_log()), 1)
-
-    def test_a_changed_interface_on_the_same_commit_is_committed_whatever_names_it_lists(self) -> None:
-        # One line: a line filter on "timestamp" would hide any change to it.
-        interface = self.analysis.parent / "interface.json"
-        interface.write_text('{"extractor": "1", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
-        self._deliver()
-        interface.write_text('{"extractor": "2", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
-
-        _result, values = self._deliver()
-
-        self.assertEqual(values["committed"], "true")
-        self.assertIn('"extractor": "2"', git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"))
-
-    def test_a_run_without_an_interface_commits_none(self) -> None:
-        self._deliver()
-
-        files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
-        self.assertNotIn(".codeboarding/interface.json", files)
-
-    def test_the_error_document_a_failed_read_saved_replaces_the_last_interface(self) -> None:
-        # remote_features.py sync saves it in place of the interface: never an older commit's interface.
-        interface = self.analysis.parent / "interface.json"
-        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
-        self._deliver()
-        sha = self._push_code("feature")
-        self._analysis("second")
-        failed = {"repo": "owner/repo", "sha": sha, "error": "over_budget", "detail": "the service answered 422"}
-        interface.write_text(json.dumps(failed), encoding="utf-8")
-
-        _result, values = self._deliver(INTERFACE="failed")
-
-        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"), "the engine wrote three")
-        self.assertEqual(json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json")), failed)
-
-    def test_a_step_that_stopped_before_saving_anything_commits_an_error_document(self) -> None:
-        # INTERFACE=failed with no file: the step crashed. The branch says so rather than keep the last one.
-        interface = self.analysis.parent / "interface.json"
-        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
-        self._deliver()
-        interface.unlink()
-        sha = self._push_code("feature")
-        self._analysis("second")
-
-        result, values = self._deliver(INTERFACE="failed")
-
-        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"), "the engine wrote three")
-        self.assertIn("second", git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"))
-        detail = "the interface step stopped before storing a result"
-        self.assertEqual(
-            git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"),
-            json.dumps({"repo": "owner/repo", "sha": sha, "error": "request_failed", "detail": detail}),
-            "remote_features.py's error document, byte for byte",
-        )
-        line = f"::notice::Interface of {sha[:7]} failed, storing its error document: request_failed: {detail}"
-        self.assertIn(line, result.stdout)
-        _result, values = self._deliver(INTERFACE="failed")
-        self.assertEqual(values["committed"], "false", "a rerun with the same error document adds nothing")
-
-    def test_a_later_run_that_did_not_ask_for_the_interface_drops_it(self) -> None:
-        # Turning the interface off (source off, no service URL, the step skipped) is no outage: nothing stale
-        # stays behind.
-        interface = self.analysis.parent / "interface.json"
-        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
-        self._deliver(INTERFACE="read")
-        interface.unlink()
-        self._push_code("feature")
-        self._analysis("second")
-
-        _result, values = self._deliver(INTERFACE="off")
-
-        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"))
-        files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
-        self.assertNotIn(".codeboarding/interface.json", files)
-
-    def test_in_place_never_commits_the_interface_to_the_code_branch(self) -> None:
-        # Its sha would change on every push, and in_place would commit to the code branch every time.
-        (self.analysis.parent / "interface.json").write_text("{}", encoding="utf-8")
-
-        self._deliver(BASELINE_BRANCH="")
-
-        files = git(self.remote, "ls-tree", "-r", "--name-only", "main").splitlines()
-        self.assertIn(".codeboarding/analysis.json", files)
-        self.assertNotIn(".codeboarding/interface.json", files)
 
     def test_a_push_refused_by_a_branch_rule_says_how_to_fix_it(self) -> None:
         hook = self.remote / "hooks" / "pre-receive"
@@ -380,6 +299,119 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(values["committed"], "false")
         self.assertIn("already holds the analysis of a newer commit", result.stdout)
         self.assertEqual(git(self.remote, "rev-parse", BRANCH), before)
+
+
+class InterfaceDeliveryCases:
+    """interface.json lands beside analysis.json, in the same commit, wherever sync commits the analysis: on
+    the baseline branch, or with in_place on the code branch itself."""
+
+    location: str  # BASELINE_BRANCH: the baseline branch, or empty for in_place
+    ref: str  # the branch that commit lands on
+
+    def _sync(self, **extra: str) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
+        return self._deliver(BASELINE_BRANCH=self.location, **extra)
+
+    def _committed_interface(self) -> str:
+        return git(self.remote, "show", f"{self.ref}:.codeboarding/interface.json")
+
+    def _files(self) -> list[str]:
+        return git(self.remote, "ls-tree", "-r", "--name-only", self.ref).splitlines()
+
+    def test_the_interface_this_run_read_is_in_the_commit_of_its_analysis_and_a_rerun_adds_nothing(self) -> None:
+        # remote_features.py sync writes it beside the analysis directory, never in it.
+        interface = '{"schema": 1, "extractor": "2026.12.2", "sha": "s",  "entries": []}'
+        (self.analysis.parent / "interface.json").write_text(interface, encoding="utf-8")
+
+        self._sync(INTERFACE="read")
+        tip = git(self.remote, "rev-parse", self.ref)
+        _result, values = self._sync(INTERFACE="read")
+
+        self.assertEqual(self._committed_interface(), interface)
+        changed = git(self.remote, "show", "--name-only", "--format=", tip).splitlines()
+        self.assertIn(".codeboarding/analysis.json", changed)
+        self.assertIn(".codeboarding/interface.json", changed, "one commit carries both")
+        self.assertEqual(values["committed"], "false")
+        self.assertEqual(git(self.remote, "rev-parse", self.ref), tip)
+
+    def test_a_changed_interface_on_the_same_commit_is_committed_whatever_names_it_lists(self) -> None:
+        # One line: a line filter on "timestamp" would hide any change to it.
+        interface = self.analysis.parent / "interface.json"
+        interface.write_text('{"extractor": "1", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
+        self._sync(INTERFACE="read")
+        interface.write_text('{"extractor": "2", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
+
+        _result, values = self._sync(INTERFACE="read")
+
+        self.assertEqual(values["committed"], "true")
+        self.assertIn('"extractor": "2"', self._committed_interface())
+
+    def test_a_run_without_an_interface_commits_none(self) -> None:
+        self._sync()
+
+        self.assertIn(".codeboarding/analysis.json", self._files())
+        self.assertNotIn(".codeboarding/interface.json", self._files())
+
+    def test_the_error_document_a_failed_read_saved_replaces_the_last_interface(self) -> None:
+        # remote_features.py sync saves it in place of the interface: never an older commit's interface.
+        interface = self.analysis.parent / "interface.json"
+        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
+        self._sync(INTERFACE="read")
+        sha = self._push_code("feature")
+        self._analysis("second")
+        failed = {"repo": "owner/repo", "sha": sha, "error": "over_budget", "detail": "the service answered 422"}
+        interface.write_text(json.dumps(failed), encoding="utf-8")
+
+        _result, values = self._sync(INTERFACE="failed")
+
+        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"), "the engine wrote three")
+        self.assertEqual(json.loads(self._committed_interface()), failed)
+
+    def test_a_step_that_stopped_before_saving_anything_commits_an_error_document(self) -> None:
+        # INTERFACE=failed with no file: the step crashed. The commit says so rather than keep the last one.
+        interface = self.analysis.parent / "interface.json"
+        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
+        self._sync(INTERFACE="read")
+        interface.unlink()
+        sha = self._push_code("feature")
+        self._analysis("second")
+
+        result, values = self._sync(INTERFACE="failed")
+
+        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"), "the engine wrote three")
+        self.assertIn("second", git(self.remote, "show", f"{self.ref}:.codeboarding/analysis.json"))
+        detail = "the interface step stopped before storing a result"
+        self.assertEqual(
+            self._committed_interface(),
+            json.dumps({"repo": "owner/repo", "sha": sha, "error": "request_failed", "detail": detail}),
+            "remote_features.py's error document, byte for byte",
+        )
+        # The install's stdout is the list of paths delivery stages, so the notice goes to stderr.
+        line = f"::notice::Interface of {sha[:7]} failed, storing its error document: request_failed: {detail}"
+        self.assertIn(line, result.stderr)
+
+    def test_a_later_run_that_did_not_ask_for_the_interface_drops_it(self) -> None:
+        # Turning the interface off (source off, no service URL, the step skipped) is no outage: nothing stale
+        # stays behind.
+        interface = self.analysis.parent / "interface.json"
+        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
+        self._sync(INTERFACE="read")
+        interface.unlink()
+        self._push_code("feature")
+        self._analysis("second")
+
+        _result, values = self._sync(INTERFACE="off")
+
+        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"))
+        self.assertNotIn(".codeboarding/interface.json", self._files())
+
+
+class BaselineBranchInterfaceTests(InterfaceDeliveryCases, DeliveryHarness):
+    location = ref = BRANCH
+
+
+class InPlaceInterfaceTests(InterfaceDeliveryCases, DeliveryHarness):
+    # The commit in_place writes on top of the analysed one.
+    location, ref = "", "main"
 
 
 class BaselineBranchReadTests(unittest.TestCase):

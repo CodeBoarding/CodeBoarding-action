@@ -52,7 +52,7 @@ if [ -n "${BASELINE_BRANCH:-}" ]; then
   save_to_codeboarding_baseline
 fi
 
-"$ACTION_PATH/scripts/action/install-sync.sh" > "$GENERATED_PATHS"
+ANALYZED_SHA="$BASE_SHA" "$ACTION_PATH/scripts/action/install-sync.sh" > "$GENERATED_PATHS"
 stage_paths=()
 while IFS= read -r path; do
   if [ -e "$path" ] || git ls-files --error-unmatch "$path" >/dev/null 2>&1; then
@@ -65,7 +65,7 @@ git add -f -A -- "${stage_paths[@]}"
 
 files_written="$(find "$CHECKOUT_DIR/.codeboarding" -maxdepth 1 -type f \
   \( -name analysis.json -o -name fingerprint.json -o -name static_analysis.pkl -o -name static_analysis.sha \
-  -o -name codeboarding_version.json \) | wc -l)"
+  -o -name codeboarding_version.json \) | wc -l | tr -d ' ')"
 
 git fetch "$REMOTE" "$SYNCED_BRANCH"
 remote_sha="$(git rev-parse FETCH_HEAD)"
@@ -77,8 +77,10 @@ fi
 
 # The -I filters keep a run that changed nothing from committing: analysis.json
 # carries generated_at and health_report.json carries timestamp, both rewritten
-# every run. Dropping either filter turns every sync into a commit.
-if git diff --cached --quiet || git diff --cached --quiet -I '"generated_at"' -I '"timestamp"'; then
+# every run. Dropping either filter turns every sync into a commit. interface.json
+# is one line, and a name it lists may be "timestamp": compared whole.
+if git diff --cached --quiet -I '"generated_at"' -I '"timestamp"' -- . ':!.codeboarding/interface.json' &&
+  git diff --cached --quiet -- .codeboarding/interface.json; then
   git reset -q
   emit_result "$files_written" false
   echo "::notice::The CodeBoarding baseline is unchanged."

@@ -1085,9 +1085,9 @@ def main(env: dict | None = None) -> int:
 
 def sync(env: dict | None = None) -> int:
     """Sync's entry: the interface of the analysed commit, written beside the analysis directory for the
-    baseline commit to carry, and into the staged base analysis that reviews forking there fetch. Never in
-    the analysis directory itself: a state directory seeds later runs, which describe other commits. Only
-    an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. The step output
+    commit delivery makes, in place or on the baseline branch, to carry beside analysis.json, and into the
+    staged base analysis that reviews forking there fetch. Never in the analysis directory itself: a state
+    directory seeds later runs, which describe other commits. Only an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. The step output
     `interface` says what happened: `read`, `off` when the workflow turned it off, or `failed` when it tried
     and got none (a refusal, a missing route, a request too large and an outage alike), in which case the
     error document (failed_interface) is saved in its place. Delivery stores one too on `failed` with no file,
