@@ -15,7 +15,7 @@ id_file="${RUNNER_TEMP:?}/codeboarding-progress-comment-${PROGRESS_HEADER}"
 id="$(cat "$id_file" 2>/dev/null || true)"
 if [ -z "$id" ]; then
   id="$(gh api --paginate "repos/$REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" \
-    --jq ".[] | select((.body // \"\") | startswith(\"### CodeBoarding review\") and contains(\"$marker\")) | .id" |
+    --jq ".[] | select((.body // \"\") | contains(\"$marker\")) | .id" |
     tail -n 1)"
   [ -n "$id" ] || exit 0
   echo "$id" > "$id_file"
@@ -44,7 +44,7 @@ $marker"
 platform="https://app.codeboarding.org/$REPOSITORY/pull/$PR_NUMBER?utm_source=github&utm_medium=pr_comment&utm_campaign=gh_action"
 run_url="${GITHUB_SERVER_URL:-https://github.com}/$REPOSITORY/actions/runs/${GITHUB_RUN_ID:-}"
 body="$(printf '%s\n\n%s\n   %s\n%s\n\n%s\n\n%s\n%s' \
-  '### CodeBoarding review · analyzing…' \
+  '### <img src="https://app.codeboarding.org/icon.svg" width="20" height="20" align="top" alt=""> CodeBoarding review · analyzing…' \
   "$first" "$why" "$second" \
   "Open it in [CodeBoarding]($platform) meanwhile: the files, comments and review are there already, and the diff appears when the run finishes." \
   "<sub>run [${GITHUB_RUN_ID:-}]($run_url) · attempt ${GITHUB_RUN_ATTEMPT:-1}</sub>" \

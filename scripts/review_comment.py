@@ -21,7 +21,7 @@ of the same head again (a re-run) keeps the push number and its tags. Only a com
 rechecked, because a review that stopped early says nothing about what it did not reach.
 
 The comment keeps two contracts with the web platform (src/lib/pr-signals.ts): the line
-``### CodeBoarding review`` and ``**Status:** N changed components``, and the diagram's ``linkStyle``
+``### <logo> CodeBoarding review`` and ``**Status:** N changed components``, and the diagram's ``linkStyle``
 stroke colours. The last line is the machine-readable summary, one line of ``key=value`` pairs.
 """
 
@@ -40,7 +40,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from diff_to_mermaid import render_mermaid  # noqa: E402
 
 PLATFORM = "https://app.codeboarding.org"
-LOGO = f"{PLATFORM}/icon.svg"
+# Every heading the Action writes leads with the logo; the web platform's patterns allow it.
+LOGO = f'<img src="{PLATFORM}/icon.svg" width="20" height="20" align="top" alt="">'
 UTM = {"utm_source": "github", "utm_medium": "pr_comment", "utm_campaign": "gh_action"}
 HISTORY = re.compile(r"^<!-- codeboarding-history: (\{.*\}) -->$", re.M)
 HISTORY_FILE = "codeboarding-review-history.json"
@@ -388,9 +389,9 @@ def build(env: dict) -> str:
     tag = f"<sub>`{short}` · push {push}</sub>" if short else f"<sub>push {push}</sub>"
 
     lines = [
-        "### CodeBoarding review",
+        f"### {LOGO} CodeBoarding review",
         "",
-        f'<img src="{LOGO}" width="16" height="16" align="top"> ' + " · ".join(verdict) + f" &nbsp; {tag}",
+        " · ".join(verdict) + f" &nbsp; {tag}",
         "",
     ]
     if analysed == "0" and n_changed:

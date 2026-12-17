@@ -99,7 +99,8 @@ class WebPlatformContractTests(unittest.TestCase):
     def test_heading_status_and_summary_line_as_the_web_platform_reads_them(self):
         with tempfile.TemporaryDirectory() as tmp:
             body = build(Path(tmp), findings=[])
-        self.assertRegex(body, re.compile(r"^###\s+CodeBoarding review\s*$", re.M))
+        # The web platform's pattern, with the logo it allows ahead of the title.
+        self.assertRegex(body, re.compile(r"^###\s+(?:<img[^>]*>\s*)?CodeBoarding review\s*$", re.M))
         match = re.search(r"\*\*Status:\*\*\s*(\d+)\s+changed\s+components?", body)
         self.assertEqual(match.group(1) if match else None, "3")
         self.assertEqual(
