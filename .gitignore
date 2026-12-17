@@ -1,8 +1,4 @@
-# Test files
-test_response.json
-test_codeboarding/
-
-# Local test harness output (scripts/run_local.sh)
+# Local test harness output (tests/run_local.sh)
 .cb-local/
 
 # Dependencies
@@ -15,7 +11,6 @@ __pycache__/
 # CodeBoarding generated artifacts are managed by sync mode.
 # Keep them ignored for humans; the action force-adds the files it owns.
 .codeboarding/
-docs/development/architecture.md
 
 # Environment files
 .env

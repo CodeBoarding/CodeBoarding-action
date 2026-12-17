@@ -33,12 +33,8 @@ error="$(field error)"
 message="$(field message)"
 details="$(field details)"
 
-backend_id=""
-[ ! -s "$AUTH_DIR/backend-id" ] || backend_id="$(cksum < "$AUTH_DIR/backend-id" | cut -d' ' -f1)"
-
 {
   echo "tier=$tier"
-  echo "backend_id=$backend_id"
   echo "provider=$provider"
   echo "error=$error"
   echo "message<<CB_EOF"
