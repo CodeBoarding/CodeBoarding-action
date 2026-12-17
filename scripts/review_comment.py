@@ -127,10 +127,16 @@ def advance(history: dict, head: str, review: dict | None, journeys: list) -> di
     open_ = [f for f in seen.values() if not f.get("resolved")]
     resolved = sorted((f for f in seen.values() if f.get("resolved")), key=lambda f: -f["resolved"])[:MAX_RESOLVED]
 
-    flows_before = {f["title"]: f["first"] for f in history.get("flows", []) if isinstance(f, dict) and f.get("title")}
-    titles = [j.get("title") for j in journeys if j.get("title")]
-    flows = [{"title": t, "first": flows_before.get(t, push)} for t in titles]
-    gone = [t for t in flows_before if t not in titles]
+    # Flows by id: the guide sent back as `previous` keeps a flow's id when it rewords its title, and
+    # retires the id when the pull request stops touching the flow.
+    before = {f["id"]: f for f in history.get("flows", []) if isinstance(f, dict) and f.get("id")}
+    flows = [
+        {"id": j["id"], "title": j.get("title"), "first": before.get(j["id"], {}).get("first", push)}
+        for j in journeys
+        if j.get("id")
+    ]
+    now = {f["id"] for f in flows}
+    gone = [f.get("title") for fid, f in before.items() if fid not in now and f.get("title")]
     if same:
         gone = list(dict.fromkeys(history.get("gone", []) + gone))
     return {
@@ -139,7 +145,7 @@ def advance(history: dict, head: str, review: dict | None, journeys: list) -> di
         "prev_head": history.get("prev_head", "") if same else history.get("head", ""),
         "findings": open_ + resolved,
         "flows": flows,
-        "gone": [t for t in gone if t not in titles],
+        "gone": gone,
     }
 
 
@@ -265,7 +271,7 @@ def flow_section(env: dict, journeys: list, findings: list, history: dict, names
     if not journeys:
         return []
     push = history["push"]
-    firsts = {f["title"]: f for f in history["flows"]}
+    firsts = {f["id"]: f for f in history["flows"]}
     lines = ["**Flows this PR changes**", ""]
     for journey in journeys[:MAX_FLOWS]:
         jid = journey.get("id") or ""
@@ -287,7 +293,7 @@ def flow_section(env: dict, journeys: list, findings: list, history: dict, names
         kind = journey.get("kind")
         label = f" <sub>{kind}</sub>" if kind and kind != "flow" else ""
         lines.append(
-            f"- {new_tag(firsts.get(journey.get('title')), push)}[**{one_line(journey.get('title'))}**]({link}){label}"
+            f"- {new_tag(firsts.get(jid), push)}[**{one_line(journey.get('title'))}**]({link}){label}"
             + (f" · {detail}" if detail else "")
             + (f"  \n  {first_sentence(journey.get('description'))}" if journey.get("description") else "")
         )

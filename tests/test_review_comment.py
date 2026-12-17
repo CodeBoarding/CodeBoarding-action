@@ -165,16 +165,40 @@ class HistoryTests(unittest.TestCase):
                 findings=[finding("double-refund", kind="risk")],
                 history=history_of(first),
                 head="b" * 40,
-                journeys=[{**JOURNEYS[0], "title": "Refund settlement"}],
+                journeys=[
+                    {**JOURNEYS[0], "title": "Refund retries, reworded"},
+                    {**JOURNEYS[0], "id": "J2", "title": "Refund settlement"},
+                ],
             )
         self.assertIn("push 2", second)
         self.assertIn("🆕 **Title of double-refund**", second)
         self.assertIn("<details><summary>✓ Resolved (1)</summary>", second)
         self.assertIn("~~Title of rounding~~ · warning · fixed in push 2", second)
         self.assertIn("🆕 [**Refund settlement**]", second)
-        self.assertIn("No longer touched: Refund retries", second)
+        # Matched by id: a reworded flow is neither new nor gone.
+        self.assertIn("- [**Refund retries, reworded**]", second)
+        self.assertNotIn("No longer touched", second)
         self.assertIn("Since push 1: 1 new risk · 1 resolved · 1 new flow · [see only these changes]", second)
         self.assertIn(f"range={'a' * 40}..{'b' * 40}", second)
+
+    def test_a_flow_whose_id_is_retired_is_no_longer_touched_for_one_push(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = build(Path(tmp), findings=[], head="a" * 40)
+            second = build(
+                Path(tmp),
+                findings=[],
+                history=history_of(first),
+                journeys=[{**JOURNEYS[0], "id": "J2", "title": "Other"}],
+            )
+            third = build(
+                Path(tmp),
+                findings=[],
+                history=history_of(second),
+                head="c" * 40,
+                journeys=[{**JOURNEYS[0], "id": "J2", "title": "Other"}],
+            )
+        self.assertIn("No longer touched: Refund retries", second)
+        self.assertNotIn("No longer touched", third)
 
     def test_an_incomplete_review_resolves_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
