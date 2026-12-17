@@ -538,6 +538,18 @@ class ReviewTests(StoreTestCase):
         self.assertEqual(self.calls()[1]["seed"], "stored head")
         self.assertEqual(values["seed_source"], "pr-chain")
 
+    def test_the_pointer_and_its_guide_arrive_even_when_this_head_is_stored(self) -> None:
+        self.fetched_base()
+        self.store(self.names_["head_name"], self.head_analysis(digest(self.stored_base.encode())))
+        guide = json.dumps({"version": 3, "headSha": "e" * 40})
+        self.store(self.names_["warmstart_name"], {"metadata.json": "{}", "review_guide.json": guide})
+
+        values = self.review(CB_REUSE="unchanged")
+
+        self.assertEqual(values["seed_source"], "pr-chain")
+        pointer = self.runner_temp / "codeboarding-review" / "head-pointer" / "review_guide.json"
+        self.assertEqual(pointer.read_text(encoding="utf-8"), guide)
+
     def test_a_stored_head_says_which_base_graph_it_grew_from(self) -> None:
         self.fetched_base()
 
@@ -555,13 +567,15 @@ class ReviewTests(StoreTestCase):
         self.fetched_base()
         self.store(self.names_["head_name"], self.head_analysis(digest(self.stored_base.encode())))
         self.store(f"{self.names_['base_name']}-partial", {"static_analysis.pkl": "kept static"})
+        self.store(self.names_["warmstart_name"], {"metadata.json": "{}", "warnings.json": "saved review"})
 
         self.review(FRESH_ANALYSIS="true")
 
         base, head = self.calls()
         self.assertEqual((base["mode"], base["force"], base["seed"], base["static"]), ("full", True, None, None))
         self.assertEqual((head["mode"], head["force"], head["seed"]), ("incremental", False, "base analysis"))
-        self.assertNotIn("actions/artifacts", self.gh_log.read_text(encoding="utf-8"))
+        pointer = self.runner_temp / "codeboarding-review" / "head-pointer"
+        self.assertEqual((pointer / "warnings.json").read_text(), "saved review")
         self.assertTrue((self.stage_dir / "base" / "analysis.json").is_file(), "a fresh analysis is stored as usual")
 
     def test_every_core_call_gets_the_depth_and_is_tagged_with_its_run(self) -> None:

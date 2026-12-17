@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
-"""Ask the CodeBoarding service for a pull request's review guide, architecture checks and merge risk.
+"""Ask the CodeBoarding service for a pull request's review guide, with its Flow review.
 
-Runs after the review analysis. The three requests go out in parallel and independently: any one
-failing leaves the others alone, and nothing here fails the run. The guide is stored as
-review_guide.json and the architecture envelope as closed/architecture.json in the review artifact,
-including partial, skipped and failed results. The guide's request, exactly as sent, is stored as
-closed/bundle.json.xz, so a guide can be generated again from the same inputs. Merge risk is stored as
-closed/merge_risk.json when the service answered, and nothing is written when it did not. It sends
-only the pull request's title, description and changed files with their patches, never the
-analysis, and neither patches nor description when the workflow turns source off, in which case the
-service answers with size and tests alone and says its checklist did not run.
+Runs after the review analysis, and nothing here fails the run. POST /v1/review-guide answers with
+the guide, whose `flowReview` holds the review's status and findings. The review artifact gets two files
+from it: review_guide.json, the guide without `flowReview`, and warnings.json, that review with the
+repository, pull request and head it describes (see save_guide). The request, exactly as sent, is stored
+as closed/bundle.json.xz, so a guide can be generated again from the same inputs.
+
+This pull request's warmstart pointer (GUIDE_STATE) keeps two things from earlier pushes, each on its
+own: the latest guide and the latest complete review or nonempty partial review.
+The request sends them independently, each with the diff
+from the commit it was made for: the guide as `previous`, so the service can repair the journeys, and
+the review as `previousWarnings`, so findings keep their IDs. Each is sent only when it answers for this
+repository and this pull request, and was made for an earlier commit than this head.
 
 What a request sends
 --------------------
-One JSON object of named files, compressed with xz. Both requests send the same files, and the same
-bytes unless architecture's carries source:
+One JSON object of named files, compressed with xz:
 
 - head.json and base.json: one side document per commit (see side_document). It holds what the
   service reads from that commit's analysis.json and call graph (static_analysis.pkl), each fact once:
@@ -25,9 +27,6 @@ bytes unless architecture's carries source:
 - pr.json: the pull request's title, body, head commit and commit subjects.
 - pr-files.json: the files changed between the two analysed commits, as GitHub's compare API lists them.
 - files.json: those files' contents at both commits, keyed `<sha>:<path>`.
-
-Architecture also sends source.json, the repository's tracked source, unless the workflow turns it off
-or it does not fit.
 
 Why it is packed this way
 -------------------------
@@ -44,27 +43,22 @@ Size limits
   for the problem history), then the xz once against MAX_COMPRESSED_BYTES. The JSON limit is 62 times
   the compressed one, so the cheap check already turns away whatever could only fit at better than 62:1.
   These bundles compress about 10:1, but no tighter cut-off holds for every request.
-- xz at this preset takes about 700 MB and seconds per 10 MB, so a run compresses one body at a time and
-  each at most once: the body without source, which both features send, and architecture's with source
-  when there is source. When that one does not fit, architecture sends the shared one. Merge risk's
-  request compresses beside them at MERGE_RISK_PRESET, which needs a few MB of memory.
-- MAX_FILES: how many changed files have their contents sent; past it a feature reads diffs only.
-- MAX_FILE_BYTES: a larger file is sent neither in files.json nor in source.json.
-- MAX_SOURCE_BYTES: the most source.json holds; past it source is not sent.
+- xz at this preset takes about 700 MB and seconds per 10 MB, so the request is compressed once.
+- MAX_FILES: how many changed files have their contents sent; past it the guide reads diffs only.
+- MAX_FILE_BYTES: a larger file's contents are not sent.
 
 Credentials
 -----------
-Credentials follow the analysis. A run that chose its own provider uses its own key and model for every
-feature, and a hosted or licensed run uses CodeBoarding's hosted model. A run whose provider the service
-cannot call (a self-hosted endpoint) makes no model call at all: its results report what they can
-without one, and it never falls back to the hosted model. Either way the service needs to know the
-caller is this repository's run: a fresh GitHub Actions OIDC token (plus the license, the same bearer the
-hosted proxy gets), or the run's GITHUB_TOKEN when the workflow cannot mint one.
+Credentials follow the analysis. A run that chose its own provider uses its own key and model, and a
+hosted or licensed run uses CodeBoarding's hosted model. A run whose provider the service cannot call
+(a self-hosted endpoint) sends no request: the service would refuse it, and it never falls back to the
+hosted model. Either way the service needs to know the caller is this repository's run: a fresh GitHub
+Actions OIDC token (plus the license, the same bearer the hosted proxy gets), or the run's GITHUB_TOKEN
+when the workflow cannot mint one.
 
 Environment: CLOSED_FUNCTIONS_URL, REPOSITORY, PR_NUMBER, ARTIFACT_DIR, HEAD_ANALYSIS_PATH,
-BASE_ANALYSIS_PATH, CHECKOUT_DIR, GITHUB_TOKEN, GITHUB_API_URL, GITHUB_OUTPUT, and optionally LICENSE_KEY,
-CLOSED_FEATURES_SOURCE, LLM, MODEL, AGENT_MODEL, <PROVIDER>_API_KEY, <PROVIDER>_BASE_URL,
-ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN.
+BASE_ANALYSIS_PATH, CHECKOUT_DIR, GITHUB_TOKEN, GITHUB_API_URL, and optionally GUIDE_STATE, LICENSE_KEY,
+LLM, MODEL, AGENT_MODEL, <PROVIDER>_API_KEY, <PROVIDER>_BASE_URL, ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN.
 """
 
 from __future__ import annotations
@@ -75,9 +69,9 @@ import lzma
 import os
 import pickle
 import re
+import shutil
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
@@ -86,22 +80,20 @@ from urllib.request import Request, urlopen
 
 # The service's limits on a request, which move with it. A Function URL takes 6 MB, measured after
 # base64, and a compressed body goes through base64 on the way in: 4.5 MB of it arrives, and 5 MB is
-# refused with a 413. Decompressed, the service refuses a feature request over 256 MiB and a problem
-# history request over 32 MiB.
+# refused with a 413. Decompressed, the service refuses a guide request over 256 MiB and a problem
+# history request over 32 MiB: MAX_BUNDLE_BYTES and MAX_BRIEFING_BYTES in licensing-aws
+# remote_analysis/handler.py.
 MAX_COMPRESSED_BYTES = 4_300_000
 MAX_FEATURE_JSON_BYTES = 256 * 1024 * 1024
 MAX_BRIEFING_JSON_BYTES = 32 * 1024 * 1024
-# Changed files whose contents are sent at both commits; past this a feature reads diffs only.
+# Changed files whose contents are sent at both commits; past this the guide reads diffs only.
 MAX_FILES = 300
-# A file larger than this is sent neither as a changed file's contents nor as source.
+# A changed file larger than this is not sent.
 MAX_FILE_BYTES = 300_000
 # Fixed hosts matching licensing-aws remote_analysis/llm.py; never supplied by a remote service.
 PROVIDER_HOSTS = {
-    "ollama": "ollama.com",
     "openrouter": "openrouter.ai",
     "openai": "api.openai.com",
-    "anthropic": "api.anthropic.com",
-    "aws_bedrock": "bedrock-runtime.{region}.amazonaws.com",
     "google": "generativelanguage.googleapis.com",
     "cerebras": "api.cerebras.ai",
     "deepseek": "api.deepseek.com",
@@ -112,29 +104,15 @@ PROVIDER_HOSTS = {
     "requesty": "router.requesty.ai",
     "opper": "api.opper.ai",
 }
-SOURCE_EXTENSIONS = (".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".cs", ".csproj")
-SOURCE_EXCLUDE = re.compile(r"(^|/)(node_modules|dist|build|vendor|__fixtures__|docs|public)/|\.min\.js$|\.d\.ts$")
-MAX_SOURCE_BYTES = 16_000_000
 # The review guide's request as sent, kept in the review artifact's closed/ directory (see keep_bundle).
 BUNDLE_NAME = "bundle.json.xz"
-# The service refuses a merge-risk request over 64 MiB of JSON.
-MAX_MERGE_RISK_JSON_BYTES = 64 * 1024 * 1024
-MERGE_RISK_NAME = "merge_risk.json"
-MERGE_RISK_FIELDS = ("filename", "additions", "deletions", "patch")
-# Merge risk keeps no request, so it compresses at xz's fast preset (about 60 MB/s, where 9e is 3 MB/s).
-# A file list over this many times the compressed limit needs a better ratio than patches get at that
-# preset, so its patches go before compressing rather than after.
-MERGE_RISK_PRESET = 1
-MERGE_RISK_PATCH_RATIO = 10
-# Why the checklist did not run, worded for the log; a code the service adds later reads as itself.
-MERGE_RISK_UNCHECKED = {
-    "no_patches": "the diff was too large to send",
-    "no_model": "no model was available to answer it",
-    "quota": "the model's quota ran out",
-    "timeout": "the model took too long to answer",
-}
-# The most the hidden line may take of the review comment, whose body GitHub caps at 65,536 characters.
-MAX_MARKER_CHARS = 8_000
+# The review artifact's guide, without its Flow review, and that review on its own.
+GUIDE_NAME = "review_guide.json"
+WARNINGS_NAME = "warnings.json"
+MAX_CARRIED_FINDINGS = 6
+# The most of the push since the previous guide that is sent; the service reads no more.
+MAX_DELTA_CHARS = 18_000
+SHA = re.compile(r"[0-9a-f]{40}")
 
 
 class Skip(Exception):
@@ -535,36 +513,6 @@ def _checkout_file(checkout: Path, name: str) -> Path:
     return path
 
 
-def source_allowed(env: dict) -> bool:
-    """Whether the workflow lets the service read this repository's source (`closed_features_source`)."""
-    return env.get("CLOSED_FEATURES_SOURCE", "true").strip().lower() != "false"
-
-
-def collect_source(env: dict) -> tuple[str | None, str | None]:
-    """Tracked architecture source, within fixed size and extension limits, or an omission reason."""
-    if not source_allowed(env):
-        return None, "turned off by the workflow"
-    checkout = Path(env["CHECKOUT_DIR"])
-    listed = subprocess.run(["git", "-C", str(checkout), "ls-files", "-z"], capture_output=True, check=True).stdout
-    total = 0
-    files: dict[str, str] = {}
-    for name in listed.decode("utf-8", "replace").split("\0"):
-        if not name or not name.endswith(SOURCE_EXTENSIONS) or SOURCE_EXCLUDE.search(name):
-            continue
-        try:
-            path = _checkout_file(checkout, name)
-            size = path.stat().st_size
-            if size > MAX_FILE_BYTES or not path.is_file():
-                continue
-            files[name] = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        total += size
-        if total > MAX_SOURCE_BYTES:
-            return None, f"its source is over the {MAX_SOURCE_BYTES / 1e6:.0f} MB limit"
-    return json.dumps(files), None
-
-
 # --- Credentials ----------------------------------------------------------------------------------
 
 
@@ -601,13 +549,9 @@ def model_headers(env: dict) -> dict[str, str]:
     key = _api_key(env, llm)
     base_url = env.get(f"{llm.upper()}_BASE_URL", "").strip()
     host = PROVIDER_HOSTS.get(llm)
-    if host and llm == "aws_bedrock":
-        host = host.format(region=env.get("AWS_BEDROCK_REGION", "").strip())
     if not key or not host or (base_url and urlparse(base_url).hostname != host):
         return {"x-llm-provider": llm}
     headers = {"x-llm-api-key": key, "x-llm-provider": llm}
-    if env.get(f"{llm.upper()}_REGION", "").strip():
-        headers["x-llm-region"] = env[f"{llm.upper()}_REGION"].strip()
     # The analysis's own order, so a run's remote features use its analysis model.
     model = env.get("AGENT_MODEL", "").strip() or env.get("MODEL", "").strip()
     if model:
@@ -656,53 +600,135 @@ def _post(url: str, body: bytes, headers: dict[str, str], timeout: int = 600) ->
         raise RuntimeError(reason) from error
 
 
-def _encode(body: dict, max_json_bytes: int, what: str = "bundle", preset: int = 9 | lzma.PRESET_EXTREME) -> bytes:
+def _encode(body: dict, max_json_bytes: int, what: str = "bundle") -> bytes:
     """The request as sent, xz-compressed JSON, or TooLarge when it is over either of the service's
     limits. The JSON is measured before compressing it, which is the slow part, and it is compressed once."""
     text = json.dumps(body).encode()
     if len(text) > max_json_bytes:
         raise TooLarge(f"its {what} is {len(text) / 1e6:.0f} MB of JSON, over the service's limit")
-    data = lzma.compress(text, preset=preset)
+    data = lzma.compress(text, preset=9 | lzma.PRESET_EXTREME)
     if len(data) > MAX_COMPRESSED_BYTES:
         message = f"its {what} is {len(data) / 1e6:.1f} MB compressed, over the service's limit"
         raise TooLarge(message, fits=len(text) * MAX_COMPRESSED_BYTES // len(data))
     return data
 
 
-def _requests(ctx: dict, inputs: dict[str, str], env: dict) -> tuple[bytes, bytes]:
-    """The review guide's request and architecture's, compressed one after the other. Both can send the
-    body without source, so it is compressed once; it says why source is missing, which only architecture
-    reads. Architecture's body with source is compressed only when there is source, and the shared one
-    stands in when it does not fit. TooLarge when not even the shared one fits."""
+def _is_ancestor(env: dict, old: str, head: str) -> bool:
+    result = subprocess.run(
+        ["git", "-C", env["CHECKOUT_DIR"], "merge-base", "--is-ancestor", old, head],
+        check=False,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode == 0
+
+
+def _delta(env: dict, old: str, head: str) -> str:
+    """The diff pushed from commit `old` to this head, cut to what the service reads."""
+    delta = subprocess.check_output(
+        ["git", "-C", env["CHECKOUT_DIR"], "-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv"]
+        + ["--no-renames", "--stat", "-p", "-U2", old, head, "--"],
+        stderr=subprocess.DEVNULL,
+    )
+    # One extra character lets the service distinguish an exact fit from a clipped push.
+    return delta.decode(errors="replace")[: MAX_DELTA_CHARS + 1]
+
+
+def _usable(path: Path, ctx: dict) -> dict | None:
+    """Only store history we would send back for this repository and pull request."""
     try:
-        source, why = collect_source(env)
-    except Exception as error:
-        source, why = None, f"reading it failed: {type(error).__name__}"
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("headSha"), str) or not SHA.fullmatch(data["headSha"]):
+        return None
+    source = data
+    if path.name == GUIDE_NAME:
+        if data.get("version") != 3 or not isinstance(data.get("journeys"), list):
+            return None
+        source = data.get("provenance")
+    else:
+        findings, issues = data.get("findings"), data.get("issues")
+        if not isinstance(findings, list) or not isinstance(issues, list):
+            return None
+        carried = data.get("carried", [])
+        if not isinstance(carried, list) or len(carried) > MAX_CARRIED_FINDINGS:
+            return None
+        ids = {f["id"] for f in findings + carried if isinstance(f, dict) and isinstance(f.get("id"), str)}
+        if len(ids) != len(findings) + len(carried):
+            return None
+        if data.get("status") == "partial":
+            if not issues or not findings:
+                return None
+        elif data.get("status") != "ok" or issues or carried:
+            return None
+    if not isinstance(source, dict) or type(source.get("pr")) is not int:
+        return None
+    return data if (source.get("repo"), source["pr"]) == (ctx["repo"], ctx["pr"]) else None
+
+
+def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
+    stage = Path(env["STAGE_DIR"])
+    metadata = stage / "head/metadata.json"
+    if not metadata.is_file() and env.get("CURRENT") == "true":
+        metadata = Path(env["HEAD_FOUND"]) / "metadata.json"
+    if not metadata.is_file():
+        return
+    pointer = stage / "pointer"
+    pointer.mkdir(exist_ok=True)
+    shutil.copyfile(metadata, pointer / "metadata.json")
+    for name in (GUIDE_NAME, WARNINGS_NAME):
+        current = _usable(artifact / name, ctx)
+        if not current or current["headSha"] != ctx["head"]:
+            current = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+        elif name == WARNINGS_NAME and current["status"] == "partial" and env.get("FRESH_ANALYSIS") != "true":
+            saved = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+            if saved and _is_ancestor(env, saved["headSha"], ctx["head"]):
+                # Keep one review's worth of omitted IDs, newest first, outside the published findings.
+                seen = {f["id"] for f in current["findings"]}
+                omitted = [f for f in saved["findings"] + saved.get("carried", []) if f["id"] not in seen]
+                if omitted:
+                    current["carried"] = omitted[:MAX_CARRIED_FINDINGS]
+        if current:
+            (pointer / name).write_text(json.dumps(current))
+        else:
+            (pointer / name).unlink(missing_ok=True)
+    with open(env["GITHUB_OUTPUT"], "a") as output:
+        print("pointer=true", file=output)
+
+
+def guide_request(ctx: dict, inputs: dict[str, str], env: dict) -> bytes:
+    """The review guide's request, compressed once, with the previous guide and the previous
+    warnings when each is usable, independently. Without both when they do not fit; TooLarge when even the
+    request without them does not fit."""
     body = {"version": 1, "repo": ctx["repo"], "pr": ctx["pr"], "files": inputs}
-    missing = (why or "the source was not collected") if source is None else "the repository is too large to send"
-    shared = _encode({**body, "omitted": {"source.json": missing}}, MAX_FEATURE_JSON_BYTES)
-    if source is None:
-        return shared, shared
-    try:
-        return shared, _encode({**body, "files": {**inputs, "source.json": source}}, MAX_FEATURE_JSON_BYTES)
-    except TooLarge:
-        return shared, shared
-
-
-def _no_architecture(ctx: dict, status: str, reason: str) -> dict:
-    """Preserve the architecture envelope even when the request cannot complete."""
-    return {
-        "feature": "architecture",
-        "schema": 2,
-        "status": status,
-        "repo": ctx["repo"],
-        "pr": ctx["pr"],
-        "headSha": ctx["head"],
-        "generator": None,
-        "coverage": None,
-        "data": None,
-        "reason": reason,
-    }
+    extra = {}
+    if env.get("FRESH_ANALYSIS") == "true" or not env.get("GUIDE_STATE") or not SHA.fullmatch(ctx["head"] or ""):
+        return _encode(body, MAX_FEATURE_JSON_BYTES)
+    deltas = {}
+    for key, name, what in (("previous", GUIDE_NAME, "guide"), ("previousWarnings", WARNINGS_NAME, "warnings")):
+        saved = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+        if not saved:
+            continue
+        old, head = saved["headSha"], ctx["head"]
+        if old == head:
+            print(f"Journey analysis: regenerating {what} for the same head.")
+            continue
+        if old not in deltas:
+            try:
+                deltas[old] = _delta(env, old, head) if _is_ancestor(env, old, head) else None
+            except (OSError, subprocess.CalledProcessError):
+                deltas[old] = None
+            if deltas[old] is None:
+                print(f"::notice::Cannot confirm history from {old[:7]} or read its diff; reviewing afresh")
+        if deltas[old] is not None:
+            print(f"Journey analysis: continuing from the {what} of {old[:7]}.")
+            extra[key] = {"from": old, "to": head, what: saved, "delta": deltas[old]}
+    if extra:
+        try:
+            return _encode({**body, **extra}, MAX_FEATURE_JSON_BYTES)
+        except TooLarge as error:
+            print(f"::notice::Previous guide and warnings left out: {error}")
+    return _encode(body, MAX_FEATURE_JSON_BYTES)
 
 
 def keep_bundle(artifact: Path, data: bytes | None) -> None:
@@ -721,10 +747,43 @@ def keep_bundle(artifact: Path, data: bytes | None) -> None:
         print(f"::notice::review-guide bundle not saved: {error}")
 
 
+def save_guide(artifact: Path, guide: dict) -> None:
+    """The service's guide as two files in the review artifact: review_guide.json, the guide without its
+    Flow review, and warnings.json, that review with the repository, pull request and head it describes:
+    `{repo, pr, headSha, status, issues, findings}`. A guide without a Flow review writes no
+    warnings.json: the change was not reviewed."""
+    review = guide.get("flowReview")
+    guide = {key: value for key, value in guide.items() if key != "flowReview"}
+    (artifact / GUIDE_NAME).write_text(json.dumps(guide, ensure_ascii=False, indent=1))
+    journeys = guide.get("journeys")
+    count = f" ({len(journeys)} journeys)" if isinstance(journeys, list) else ""
+    print(f"Journey analysis: saved {GUIDE_NAME}{count}.")
+    if not isinstance(review, dict):
+        print("::notice::Flow review missing: this change was not checked")
+        return
+    source = guide.get("provenance") or {}
+    warnings = {
+        "repo": source.get("repo"),
+        "pr": source.get("pr"),
+        "headSha": guide.get("headSha"),
+        "status": review.get("status"),
+        "issues": review.get("issues"),
+        "findings": review.get("findings"),
+    }
+    (artifact / WARNINGS_NAME).write_text(json.dumps(warnings, ensure_ascii=False, indent=1))
+    findings = warnings["findings"] if isinstance(warnings["findings"], list) else []
+    if warnings["status"] == "ok":
+        print(f"Flow review: {len(findings)} findings.")
+    elif warnings["status"] == "partial":
+        issues = ", ".join(map(str, warnings["issues"] or []))
+        print(f"::notice::Flow review partial ({issues}): {len(findings)} findings")
+    else:
+        # Unchecked: no finding is not the same as no problem.
+        print(f"::notice::Flow review {warnings['status'] or 'missing'}: this change was not checked")
+
+
 def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Path) -> None:
     try:
-        if "x-llm-provider" in headers and "x-llm-api-key" not in headers:
-            raise Skip("the service cannot call this run's provider")
         keep_bundle(artifact, data)
         # Allow the 20-minute journey Lambda to finish and return its response.
         print("Journey analysis: sending /v1/review-guide request; waiting for the service response.")
@@ -732,173 +791,14 @@ def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Pat
         guide = answer.get("guide")
         if not isinstance(guide, dict):
             raise ValueError("the service returned no guide")
-        (artifact / "review_guide.json").write_text(json.dumps(guide, ensure_ascii=False, indent=1))
-        journeys = guide.get("journeys")
-        count = f" ({len(journeys)} journeys)" if isinstance(journeys, list) else ""
-        print(f"Journey analysis: saved review_guide.json{count}.")
+        save_guide(artifact, guide)
     except Exception as error:
         print(f"::notice::review-guide {'skipped' if isinstance(error, Skip) else 'failed'}: {error}")
 
 
-def run_architecture(service_url: str, ctx: dict, data: bytes, headers: dict) -> dict:
-    try:
-        answer = _post(f"{service_url.rstrip('/')}/v1/architecture", data, headers)
-        envelope = answer.get("envelope")
-        if not isinstance(envelope, dict) or envelope.get("status") not in ("ok", "partial", "skipped", "failed"):
-            raise ValueError("the service returned no architecture result")
-        return envelope
-    except Exception as error:
-        return _no_architecture(ctx, "skipped" if isinstance(error, Skip) else "failed", str(error))
-
-
-def merge_risk_pull(ctx: dict) -> tuple[str, str, list[dict]]:
-    """The pull request's title, description and changed files as GitHub lists them (at most 3,000, a very large
-    file without its patch), or Skip when the head moved on, since a newer run answers for that head."""
-    files: list[dict] = []
-    for page in range(1, 31):
-        listed = _github_json(f"/repos/{ctx['repo']}/pulls/{ctx['pr']}/files?per_page=100&page={page}")
-        files += [{field: changed.get(field) for field in MERGE_RISK_FIELDS} for changed in listed]
-        if len(listed) < 100:
-            break
-    pull = _github_json(f"/repos/{ctx['repo']}/pulls/{ctx['pr']}")
-    if pull["head"]["sha"] != ctx["head"]:
-        raise Skip("the pull request moved on to a newer head")
-    return pull.get("title") or "", pull.get("body") or "", files
-
-
-def merge_risk_line(result: dict) -> str | None:
-    """The review comment's hidden merge-risk line, for the web platform's dashboard. Compact JSON with
-    `<`, `>` and `=` escaped, so nothing in it can end the comment (no `>`, so no `-->`) or match the
-    status line's `key=value` reader; a JSON parser reads the escapes back. It carries what the level
-    needs (the checklist's sensitive yeses, size, the reasons' codes) and leaves the explanations to
-    the artifact. None when it would be over MAX_MARKER_CHARS, since a comment has room for 65,536
-    characters in all."""
-    compact = {
-        "v": 2,
-        "head": result["headSha"],
-        "checked": result["checklist"] is not None,
-        "sensitive": result["sensitive"],
-        "srcLines": result["facts"]["srcLines"],
-        "sourceFiles": result["facts"]["sourceFiles"],
-        "reasons": [
-            {"level": reason["level"], "code": reason["code"], "params": reason.get("params") or {}}
-            for reason in result["reasons"]
-        ],
-    }
-    text = json.dumps(compact, separators=(",", ":"))
-    for char in "<>=":
-        text = text.replace(char, f"\\u{ord(char):04x}")
-    line = f"<!-- codeboarding:merge_risk {text} -->"
-    return line if len(line) <= MAX_MARKER_CHARS else None
-
-
-def merge_risk_request(ctx: dict, title: str, description: str, files: list[dict], with_patches: bool) -> bytes:
-    """The merge-risk request, compressed at MERGE_RISK_PRESET. Its patches go when the workflow turns
-    source off, or when the file list is over either limit with them: before compressing when the JSON
-    alone is over MERGE_RISK_PATCH_RATIO times the compressed limit. Sizes and paths count without them."""
-    body = {
-        "version": 2,
-        "repo": ctx["repo"],
-        "pr": ctx["pr"],
-        "title": title,
-        "description": description,
-        "files": files,
-    }
-    if with_patches:
-        clearly_over = MERGE_RISK_PATCH_RATIO * MAX_COMPRESSED_BYTES
-        try:
-            return _encode(body, min(MAX_MERGE_RISK_JSON_BYTES, clearly_over), "file list", MERGE_RISK_PRESET)
-        except TooLarge:
-            pass
-    without_patches = [{**file, "patch": None} for file in files]
-    return _encode({**body, "files": without_patches}, MAX_MERGE_RISK_JSON_BYTES, "file list", MERGE_RISK_PRESET)
-
-
-def run_merge_risk(service_url: str, ctx: dict, headers: dict, env: dict, artifact: Path) -> None:
-    """Merge risk at this head, written to closed/merge_risk.json and handed to the review comment as
-    the step's `merge_risk_line` output. It needs neither the analysis nor the guide, so it runs whatever
-    happens to them, and a failure is one line in the log."""
-    try:
-        title, description, files = merge_risk_pull(ctx)
-        source = source_allowed(env)
-        # With source off the description stays on the runner too: it can quote code.
-        data = merge_risk_request(ctx, title, description if source else "", files, source)
-        answer = _post(f"{service_url.rstrip('/')}/v1/merge-risk", data, headers, timeout=120)
-        if not isinstance(answer, dict) or not isinstance(answer.get("facts"), dict):
-            raise ValueError("the service returned no merge-risk facts")
-        for fact in ("srcLines", "sourceFiles", "patches"):
-            if fact not in answer["facts"]:
-                raise ValueError(f"the service returned merge-risk facts without {fact}")
-        if answer.get("status") not in ("ok", "partial"):
-            raise ValueError(f"the service returned merge-risk status {answer.get('status')!r}")
-        for field in ("reasons", "sensitive"):
-            if not isinstance(answer.get(field), list):
-                raise ValueError(f"the service returned no merge-risk {field} list")
-        for reason in answer["reasons"]:
-            if not isinstance(reason, dict) or "level" not in reason or "code" not in reason:
-                raise ValueError("the service returned a merge-risk reason without a level and a code")
-        if not all(isinstance(question, str) for question in answer["sensitive"]):
-            raise ValueError("the service returned a merge-risk sensitive question that is not a string")
-        checklist = answer.get("checklist")
-        if checklist is not None and not isinstance(checklist, dict):
-            raise ValueError("the service returned a merge-risk checklist that is not an object")
-        result = {
-            "feature": "merge-risk",
-            "schema": 2,
-            "repo": ctx["repo"],
-            "pr": ctx["pr"],
-            "headSha": ctx["head"],
-            "status": answer["status"],
-            "facts": answer["facts"],
-            "checklist": checklist,
-            # Verbatim, so keys the line does not read (an engine id, relatedTo) reach the artifact.
-            "reasons": answer["reasons"],
-            "sensitive": answer["sensitive"],
-        }
-        for step in ("unchecked", "unhinted", "undecided", "unreviewed"):
-            if isinstance(answer.get(step), str):
-                result[step] = answer[step]
-        if "unchecked" in result:
-            code = result["unchecked"]
-            why = MERGE_RISK_UNCHECKED.get(code, code) if source else "source is off for this workflow"
-            print(f"::notice::merge-risk checklist did not run ({why}): the level reads as not assessed")
-        elif result["facts"]["patches"] != "all":
-            print("::notice::merge-risk read some of the patches: GitHub left some out")
-        # Both are built before either is written, so the artifact and the comment never disagree.
-        line, stored = merge_risk_line(result), json.dumps(result, ensure_ascii=False, indent=1)
-        path = artifact / "closed" / MERGE_RISK_NAME
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(stored)
-        if line is None:
-            print(f"::notice::merge-risk line left out of the comment: over {MAX_MARKER_CHARS} characters")
-        elif env.get("GITHUB_OUTPUT"):
-            with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-                output.write(f"merge_risk_line={line}\n")
-    except Exception as error:
-        print(f"::notice::merge-risk {'skipped' if isinstance(error, Skip) else 'failed'}: {error}")
-
-
-def _guide_and_architecture(pool, service_url: str, ctx: dict, headers: dict, env: dict, artifact: Path) -> dict:
-    """Collect the analysis once, ask for the guide and architecture side by side, and return
-    architecture's envelope, which records why when neither request went out."""
-    try:
-        print("Journey analysis: preparing the analysis bundle.")
-        guide_request, architecture_request = _requests(ctx, collect(env), env)
-    except TooLarge as error:
-        print(f"::notice::review-guide skipped: {error}")
-        return _no_architecture(ctx, "skipped", str(error))
-    except Exception as error:
-        reason = f"collecting inputs failed: {type(error).__name__}: {error}"
-        print(f"::notice::review-guide failed: {reason}")
-        return _no_architecture(ctx, "failed", reason)
-    guide = pool.submit(run_review_guide, service_url, guide_request, headers, artifact)
-    architecture = pool.submit(run_architecture, service_url, ctx, architecture_request, headers)
-    guide.result()
-    return architecture.result()
-
-
 def main(env: dict | None = None) -> int:
     env = dict(os.environ if env is None else env)
+    ctx = None
     try:
         artifact = Path(env["ARTIFACT_DIR"])
         metadata = json.loads((artifact / "metadata.json").read_text())
@@ -907,26 +807,33 @@ def main(env: dict | None = None) -> int:
         if not service_url.strip():
             return 0
         try:
-            # The run's own provider for every feature: its model decides, and its code reaches no
-            # other model. Headers that cannot be built fail them all rather than fall back to ours.
+            # The run's own provider: its model decides, and its code reaches no other model. Headers
+            # that cannot be built fail the guide rather than fall back to ours.
             headers = {**_bearer(env), **model_headers(env)}
-        except Exception as error:  # every request needs them, so each feature says it did not run
-            reason = f"getting credentials failed: {type(error).__name__}: {error}"
-            print(f"::notice::merge-risk failed: {reason}")
-            print(f"::notice::review-guide failed: {reason}")
-            architecture = _no_architecture(ctx, "failed", reason)
-        else:
-            with ThreadPoolExecutor(max_workers=3) as pool:
-                # Before collecting the analysis, which merge risk does not need.
-                pool.submit(run_merge_risk, service_url, ctx, headers, env, artifact)
-                architecture = _guide_and_architecture(pool, service_url, ctx, headers, env, artifact)
-        path = artifact / "closed" / "architecture.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(architecture, ensure_ascii=False, indent=1))
-        if architecture["status"] not in ("ok", "partial"):
-            print(f"::notice::architecture {architecture['status']}: {architecture.get('reason')}")
-    except Exception as error:  # never fail the review over a remote feature
-        print(f"::warning::Running the remote features failed: {type(error).__name__}: {error}")
+        except Exception as error:
+            print(f"::notice::review-guide failed: getting credentials failed: {type(error).__name__}: {error}")
+            return 0
+        if "x-llm-provider" in headers and "x-llm-api-key" not in headers:
+            print("::notice::review-guide skipped: the service cannot call this run's provider")
+            return 0
+        try:
+            print("Journey analysis: preparing the analysis bundle.")
+            data = guide_request(ctx, collect(env), env)
+        except TooLarge as error:
+            print(f"::notice::review-guide skipped: {error}")
+            return 0
+        except Exception as error:
+            print(f"::notice::review-guide failed: collecting inputs failed: {type(error).__name__}: {error}")
+            return 0
+        run_review_guide(service_url, data, headers, artifact)
+    except Exception as error:  # never fail the review over the guide
+        print(f"::warning::Requesting the review guide failed: {type(error).__name__}: {error}")
+    finally:
+        if env.get("STAGE_DIR") and ctx:
+            try:
+                _stage_pointer(ctx, env, artifact)
+            except (OSError, ValueError, KeyError) as error:
+                print(f"::notice::Could not stage review history ({type(error).__name__})")
     return 0
 
 
