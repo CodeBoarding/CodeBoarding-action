@@ -29,12 +29,14 @@ and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz
   with `apiVersion:` and one that starts with `kind:` (Kubernetes, Helm templates) and a `values*.yaml`
   beside a `Chart.yaml`. They go in `manifests` too. A `.env` or any `.env.*` but `.env.example` holds real
   values and is never read.
-- Statements are read from code (CODE): Python's with its own parser, and the others with a scanner that
-  knows each language's comments and strings, so nothing inside either is ever a statement. Step files
+- Code (CODE) is parsed by its language's tree-sitter grammar (GRAMMARS), which the CodeBoarding release the
+  action installs brings. Code its grammar cannot read (no grammar, or an error that covers a value or a
+  quote) sends nothing and is listed in `left_out`. Statements are read from code: Python's with its own
+  parser, the others from the grammar's tokens, so nothing inside a comment or a string is ever one. Step files
   (STEP_FILES) send their install lines. A statement's line is that of its first character and its text
   runs to its last, as in the file but for its secrets. A line ends at `\r\n`, `\n` or a lone `\r`, as
   Python's parser counts them.
-- Lines are picked from code (Python's with its own tokenizer, the others with the same scanner) and from
+- Lines are picked from code (Python's with its own tokenizer, the others from the grammar's tokens) and from
   step files: an address literal, a string inside a decorator's, annotation's or attribute's arguments
   with the whole run of decorators it is in and the declaration they decorate, an environment or
   configuration read (ENV_READS), a route handler's export (ROUTE_EXPORTS), and a step file's line with an
@@ -43,12 +45,20 @@ and a large repository fits: 10,000 to 17,000 files measured 0.6 to 0.8 MB of xz
   run up to MAX_RUN_LINES (_extent). An item is whole lines as the file has them but for their secrets,
   `[first line, text]`; picks that touch or overlap are one item. A line over MAX_LINE_CHARS is never
   picked, and its file is listed in `left_out`.
-- Secrets never leave the runner (blank_secrets, _code_edits): every manifest, configuration file,
-  statement and picked line is sent with a secret key's value blanked in whatever syntax its format writes
-  it (each language's every string literal form, YAML's block and flow collections, JSON, TOML, XML,
-  properties and INI files, a Dockerfile's ENV, ARG and LABEL), a URL's userinfo and an Authorization
-  credential (`Bearer x`, `Authorization: Basic x`) blanked in any text, and a Kubernetes `Secret` document is
-  not sent at all. In a manifest, a key under a collection of packages names a package, never a secret, and a
+- Secrets never leave the runner (blank_secrets, _code_edits): every manifest, configuration file, statement
+  and picked line is sent with a secret key's value blanked in whatever syntax its format writes it (each
+  language's every string literal form and the code inside its interpolations, YAML's block and flow
+  collections, JSON, TOML, XML, properties and INI files, a Dockerfile's ENV, ARG and LABEL, in code a number
+  too), every scalar of a collection under a secret key blanked with its structure kept, in code every string
+  literal's text blanked but in a shape the service reads (an address, a host, a version, a name the code
+  reads: _KEPT, _read_literal), judged whole with each interpolation a placeholder, every comment sent as its
+  markers only, the argument after a flag that names a secret key
+  (`["--password", "x"]`) and the password of the one after `-u` or `--user` blanked in any sequence of
+  arguments, all of a secret's value, spaces included, in a string, a sequence item or an env-style text line
+  that is nothing but `KEY=value` (`- DB_PASSWORD=correct horse`), a URL's userinfo, an Authorization
+  credential (`Bearer x`, `Authorization: Basic x`) and the password of a `-u` or `--user` (`curl -u bot:pw`,
+  `-u "bot:a b"`) blanked in any text, and a Kubernetes `Secret` document is not sent at all, nor the values of a Secret
+  inside a `List`. In a manifest, a key under a collection of packages names a package, never a secret, and a
   lockfile or version catalog is blanked only for its credentials, so its packages are sent as they are. A
   file whose secrets cannot be found sends neither statements nor lines.
 - A file whose statements or lines cannot be read is listed in `left_out`, and whichever could be read
@@ -67,15 +77,19 @@ from __future__ import annotations
 
 import ast
 import codecs
+import functools
+import importlib
 import json
 import lzma
+import os
 import re
 import subprocess
 import sys
 import tokenize
 import warnings
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
+from itertools import accumulate
 from pathlib import Path
 
 # The service's limits on the request that carries the evidence, measured on it as sent: its JSON, and that
@@ -383,7 +397,8 @@ def _program(name: str, text: str) -> tuple[list[list] | None, list[list] | None
     """The file's statements, each as [line, text], and its picked lines, each as [first line, text], in source
     order, their secrets blanked (_code_edits), and whether a pick was left out for a line over MAX_LINE_CHARS.
     Statements or lines are None when they cannot be read (a RecursionError on a deeply nested file, Python
-    that does not tokenize), and the other is still read; both are None when the secrets cannot be found."""
+    that does not tokenize), and the other is still read; both are None when the secrets cannot be found, as
+    in code its grammar cannot read (_code)."""
     text = text.removeprefix("\ufeff")  # a byte order mark is no character of the first line
     lines = _lines(text)
     starts = [start for start, _ in lines]
@@ -396,31 +411,30 @@ def _program(name: str, text: str) -> tuple[list[list] | None, list[list] | None
 
     if STEP_FILES.search(name):
         found, picked = read(lambda: _steps(text, lines)), read(lambda: _step_picks(text, lines))
-        scanner = _yaml_edits if name.endswith(YAML) else _dockerfile_edits if DOCKERFILES.search(name) else _text_edits
-        edits = read(lambda: scanner(text))
+        if name.endswith(YAML):  # a step's command a shell's
+            edits = read(lambda: _yaml_edits(text, commands=True))
+        elif DOCKERFILES.search(name):
+            edits = read(lambda: _dockerfile_edits(text))
+        else:
+            edits = read(lambda: _text_edits(text) + _text_comment_edits(name, text))
+    elif (code := read(lambda: _code(text, GRAMMARS[name[name.rfind(".") :]], starts))) is None:
+        found = picked = edits = None  # code its grammar cannot read is not sent
     elif name.endswith(".py"):
         tokens = read(lambda: _python_tokens(text, lines))
         found = read(lambda: _python(text, lines))
-        if tokens is None:  # Python that does not tokenize tells no code from text: all of it is blanked as text
-            picked, edits = None, read(lambda: _text_edits(text))
-        else:
-            picked = read(lambda: _python_picks(tokens))
-            edits = read(lambda: _code_edits(text, *_python_stream(text, lines, tokens)))
+        picked = None if tokens is None else read(lambda: _python_picks(tokens))
+        edits = read(lambda: _code_edits(text, *code[:2]))
     else:
         language = {".kt": "kt", ".java": "java", ".cs": "cs"}.get(name[name.rfind(".") :], "js")
-        literals: list[list[int]] = []
-        tokens = read(lambda: _tokens(text, language, literals))
-        if tokens is None:
-            found = picked = edits = None
-        else:
-            statements = {
-                "java": lambda: _jvm(text, tokens, starts, False),
-                "kt": lambda: _jvm(text, tokens, starts, True),
-                "cs": lambda: _csharp(text, tokens),
-                "js": lambda: _javascript(text, tokens),
-            }[language]
-            found, picked = read(statements), read(lambda: _code_picks(text, tokens, starts, language))
-            edits = read(lambda: _code_edits(text, *_code_stream(text, tokens, literals, starts)))
+        tokens = code[2]
+        statements = {
+            "java": lambda: _jvm(text, tokens, starts, False),
+            "kt": lambda: _jvm(text, tokens, starts, True),
+            "cs": lambda: _csharp(text, tokens),
+            "js": lambda: _javascript(text, tokens),
+        }[language]
+        found, picked = read(statements), read(lambda: _code_picks(text, tokens, starts, language))
+        edits = read(lambda: _code_edits(text, *code[:2]))
     if edits is None:  # what cannot be blanked is not sent
         return None, None, False
     edits = _merged(edits)
@@ -480,183 +494,6 @@ def _python(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, int]]:
         if isinstance(node, (ast.Import, ast.ImportFrom))
     )
     return [(offset(line, column), offset(end_line, end_column)) for line, column, end_line, end_column in nodes]
-
-
-# The scanner splits code into identifiers, plain string literals, punctuation and the rest, skipping white
-# space and comments. Each run has one quantifier, so no pattern backtracks more than linearly.
-_TOKEN = re.compile(
-    r"(?P<space>\s+)"
-    r"|(?P<comment>//[^\r\n]*|/\*.*?(?:\*/|\Z))"
-    r"|(?P<str>'[^'\\\r\n]*(?:\\(?:\r\n|.)[^'\\\r\n]*)*'|\"[^\"\\\r\n]*(?:\\(?:\r\n|.)[^\"\\\r\n]*)*\")"
-    r"|(?P<other>['\"][^\\\r\n]*(?:\\(?:\r\n|.)[^\\\r\n]*)*)"  # a quote its line never closes
-    r"|(?P<id>@?(?:[^\W\d]|\$)[\w$]*)"
-    r"|(?P<number>\.?\d[\w.]*)"
-    r"|(?P<punct>.)",
-    re.S,
-)
-# A string's body up to where it ends or an interpolation opens, per kind of string that has them: a
-# JavaScript template, a Kotlin string and raw string, and a C# interpolated and verbatim interpolated one.
-_BODY = {
-    "js`": re.compile(r"[^`\\$]*(?:(?:\\.|\$(?!\{))[^`\\$]*)*", re.S),
-    "kt": re.compile(r"[^\"\\$\r\n]*(?:(?:\\.|\$(?!\{))[^\"\\$\r\n]*)*", re.S),
-    "kt3": re.compile(r"[^\"$]*(?:(?:\"(?!\"\")|\$(?!\{))[^\"$]*)*"),
-    "cs$": re.compile(r"[^\"\\{\r\n]*(?:(?:\\.|\{\{)[^\"\\{\r\n]*)*", re.S),
-    "cs$@": re.compile(r"[^\"{]*(?:(?:\"\"|\{\{)[^\"{]*)*"),
-}
-# Where each kind ends, and what opens an interpolation in it.
-_CLOSE = {"js`": "`", "kt": '"', "kt3": '"""', "cs$": '"', "cs$@": '"'}
-_OPEN = {"js`": "${", "kt": "${", "kt3": "${", "cs$": "{", "cs$@": "{"}
-_JAVA_BLOCK = re.compile(r'"""[^"\\]*(?:(?:\\.|"(?!""))[^"\\]*)*(?:"""|\Z)', re.S)
-_CS_STRING = re.compile(r'(\$*)(@?)(\$*)("""+|")')
-_CS_VERBATIM = re.compile(r'@"[^"]*(?:""[^"]*)*(?:"|\Z)')
-_REGEX = re.compile(r"/(?![*/])[^/\\\[\r\n]*(?:(?:\\.|\[[^\]\\\r\n]*(?:\\.[^\]\\\r\n]*)*\])[^/\\\[\r\n]*)*/[A-Za-z]*")
-# After these words a `/` starts a regular expression; after any other word it divides.
-_BEFORE_EXPRESSION = {
-    "return",
-    "typeof",
-    "instanceof",
-    "in",
-    "of",
-    "new",
-    "delete",
-    "void",
-    "throw",
-    "case",
-    "do",
-    "else",
-    "yield",
-    "await",
-}
-
-
-def _tokens(text: str, language: str, literals: list | None = None) -> list[tuple[str, int, int]]:
-    """The code's tokens as (kind, start, end): `id`, `str` (a plain string literal, quotes included),
-    `text` (the literal text of any other string, or of a part of an interpolated one, without its quotes,
-    prefix or interpolation marks), `number`, `punct` (one character) or `other` (a regular expression, a
-    quote its line never closes). The code inside an interpolation (`${...}`, C#'s `{...}`) is scanned as
-    code, so a string inside one ends where it should and does not end the outer one. Each string literal
-    is also added to `literals`, in the order they open, as [opening, text start, text end, closing end]: an
-    interpolated one whole, its interpolations inside its text."""
-    tokens: list[tuple[str, int, int]] = []
-    literals = [] if literals is None else literals
-    holes: list[list] = []  # per open interpolation: its string's kind, the braces open inside it, its literal
-    i, n = 0, len(text)
-    if language == "js" and text.startswith("#!"):
-        i = n if (eol := _LINE_END.search(text)) is None else eol.start()
-
-    def opened(start: int, body: int) -> list:  # a literal opening at `start`, its text at `body`, until it closes
-        literals.append(literal := [start, body, n, n])
-        return literal
-
-    def string(at: int, kind: str, literal: list) -> int:  # scan a body from `at` to its end or an interpolation
-        body = end = _BODY[kind].match(text, at).end()
-        if text.startswith(_CLOSE[kind], end):
-            end += len(_CLOSE[kind])
-            if kind == "kt3":  # a raw string's closing quotes are its last three
-                end = re.compile('"*').match(text, end).end()
-                body = end - 3
-            literal[2:] = [body, end]
-        elif text.startswith(_OPEN[kind], end):
-            holes.append([kind, 0, literal])
-            end += len(_OPEN[kind])
-        elif eol := _LINE_END.match(text, end):  # a one-line string its line never closes
-            literal[2:] = [body, body]
-            end = eol.end()
-        tokens.append(("text", at, body))
-        return end
-
-    def closed(start: int, end: int, quotes: str, opening: int) -> None:  # closed by `quotes` unless cut off
-        shut = end - len(quotes) >= start and text.startswith(quotes, end - len(quotes))
-        tokens.append(("text", start, end - len(quotes) if shut else end))
-        literals.append([opening, start, tokens[-1][2], end])
-
-    def plain(match: re.Match) -> None:  # a token of _TOKEN: a plain string literal is one, quotes included
-        tokens.append((match.lastgroup, match.start(), match.end()))
-        if match.lastgroup == "str":
-            literals.append([match.start(), match.start() + 1, match.end() - 1, match.end()])
-        elif match.lastgroup == "other":  # a quote its line never closes
-            literals.append([match.start(), match.start() + 1, match.end(), match.end()])
-
-    while i < n:
-        c = text[i]
-        if holes and c in "{}":
-            if c == "{":
-                holes[-1][1] += 1
-            elif holes[-1][1]:
-                holes[-1][1] -= 1
-            else:
-                kind, _, literal = holes.pop()
-                i = string(i + 1, kind, literal)
-                continue
-            tokens.append(("punct", i, i + 1))
-            i += 1
-        elif language == "js" and c == "`":
-            i = string(i + 1, "js`", opened(i, i + 1))
-        elif language == "js" and c == "/" and text[i + 1 : i + 2] not in ("/", "*") and _regex_starts(text, tokens):
-            match = _REGEX.match(text, i)
-            end = match.end() if match else i + 1
-            tokens.append(("other" if match else "punct", i, end))
-            i = end
-        elif language in ("java", "kt") and text.startswith('"""', i):
-            if language == "java":
-                end = _JAVA_BLOCK.match(text, i).end()
-                closed(i + 3, end, '"""', i)
-                i = end
-            else:
-                i = string(i + 3, "kt3", opened(i, i + 3))
-        elif language == "kt" and c == '"':
-            i = string(i + 1, "kt", opened(i, i + 1))
-        elif (
-            language == "kt" and c == "`" and (end := text.find("`", i + 1)) > 0 and not _LINE_END.search(text, i, end)
-        ):
-            tokens.append(("id", i, end + 1))
-            i = end + 1
-        elif language == "kt" and text.startswith("/*", i):  # Kotlin's block comments nest
-            depth, j = 0, i
-            for mark in re.compile(r"/\*|\*/").finditer(text, i):
-                depth += 1 if mark[0] == "/*" else -1
-                j = mark.end()
-                if not depth:
-                    break
-            i = j if not depth else n
-        elif language == "cs" and c in '$@"' and (opener := _CS_STRING.match(text, i)):
-            dollars, verbatim, quotes = opener[1] + opener[3], opener[2], opener[4]
-            if len(quotes) >= 3:  # a raw string ends at as many quotes as it opened with
-                end = text.find(quotes, opener.end())
-                end = n if end < 0 else end + len(quotes)
-                closed(opener.end(), end, quotes, i)
-                i = end
-            elif dollars:
-                i = string(opener.end(), "cs$@" if verbatim else "cs$", opened(i, opener.end()))
-            elif verbatim:
-                end = _CS_VERBATIM.match(text, i).end()
-                closed(i + 2, end, '"', i)
-                i = end
-            else:
-                plain(match := _TOKEN.match(text, i))
-                i = match.end()
-        elif (
-            language == "cs"
-            and c == "#"
-            and not text[max(text.rfind("\n", 0, i), text.rfind("\r", 0, i)) + 1 : i].strip()
-        ):
-            i = n if (eol := _LINE_END.search(text, i)) is None else eol.start()  # a preprocessor line
-        else:
-            match = _TOKEN.match(text, i)
-            if match.lastgroup not in ("space", "comment"):
-                plain(match)
-            i = match.end()
-    return tokens
-
-
-def _regex_starts(text: str, tokens: list) -> bool:
-    """Whether a `/` after these tokens starts a regular expression rather than dividing."""
-    if not tokens:
-        return True
-    kind, start, end = tokens[-1]
-    if kind == "id":
-        return text[start:end] in _BEFORE_EXPRESSION
-    return kind == "punct" and text[start:end] not in ")]}"
 
 
 def _reader(text: str, tokens: list):
@@ -825,7 +662,7 @@ def _csharp(text: str, tokens: list) -> list[tuple[int, int]]:
 # A pick is a token that makes its line evidence: an address literal, a string in a decorator's arguments, an
 # environment read, a route export, and in a step file a line with an address or a step word. Each is a span
 # of line numbers, (first, last). Only `(` and `[` are brackets here: a `{` opens a block as often as an
-# object, and the scanner cannot tell which. A pick inside a bracket opened on an earlier line starts at the
+# object, and the tokens do not tell which. A pick inside a bracket opened on an earlier line starts at the
 # line where the innermost one opened, and it goes on until every bracket opened on its lines has closed, so a
 # call split over lines arrives whole; it holds at most MAX_PICK_LINES, its own first line always. A
 # decorator's string picks instead the whole run of decorators directly above the declaration they decorate,
@@ -966,7 +803,7 @@ _BEFORE_ATTRIBUTE = {"", ";", "{", "}", "]", "(", ","}
 
 
 def _code_picks(text: str, tokens: list, starts: list[int], language: str) -> list[tuple[int, int]]:
-    """The picks of TS/JS, Java, Kotlin or C# code, from the scanner's tokens. A decorator or annotation is
+    """The picks of TS/JS, Java, Kotlin or C# code, from its grammar's tokens (_code). A decorator or annotation is
     `@name(...)` (a dotted name, Kotlin's `@target:name` too), and a C# attribute list `[Name(...), ...]` where
     a declaration or a parameter may start."""
     word, kind = _reader(text, tokens)
@@ -1059,7 +896,8 @@ def _code_picks(text: str, tokens: list, starts: list[int], language: str) -> li
 
 def _exported(word: Callable[[int], str], j: int) -> bool:
     """Whether the name at j is what an `export` names: `export [async] function NAME`, `export const|let|var
-    NAME`, or `NAME` (or `x as NAME`) in an `export { ... }` list."""
+    NAME`, or `NAME` (or `x as NAME`) in an `export { ... }` list or an exported binding's `{ ... }`
+    (`export const { GET, POST } = handlers`)."""
     if word(j - 1) == "function":
         return word(j - 2) == "export" or word(j - 2) == "async" and word(j - 3) == "export"
     if word(j - 1) in ("const", "let", "var"):
@@ -1069,17 +907,19 @@ def _exported(word: Callable[[int], str], j: int) -> bool:
     k = j - 1 - (word(j - 1) == "as") * 2
     while k >= 0 and word(k) not in ("{", "}", ";"):
         k -= 1
-    return word(k) == "{" and word(k - 1) == "export"
+    bound = word(k - 1) in ("const", "let", "var")
+    return word(k) == "{" and word(k - 1 - bound) == "export"
 
 
 # --- Secrets ----------------------------------------------------------------------------------------------
 #
 # Each format is read by its own scanner into edits, (start, end, mark): text[start:end] is written as `mark`
 # followed by the line ends it held, so a blanked file, and whole lines cut from one, keep their line numbers.
-# Code (_code_edits) blanks the text of a string literal that is a secret's value, in every form its language
-# writes one, and keeps its quotes; YAML (_yaml_edits), JSON (_json_edits) and settings files (_settings_edits)
-# write a secret's value as `""`. Whatever is text rather than code or structure (a comment, a string's text,
-# a scalar, a step file's line) is blanked as text (_text_edits). Every pattern here runs in linear time: each
+# Code (_code_edits) sends the text of a string literal only in a shape the interface reads, in every form its
+# grammar parses, and keeps its quotes; YAML (_yaml_edits), JSON (_json_edits) and settings files
+# (_settings_edits) write a secret's value as `""`. Whatever is text rather than code or structure (a string's
+# text, a scalar, a step file's line) is blanked as text (_text_edits), and every comment, in every format, to
+# its markers (_comment_edits). Every pattern here runs in linear time: each
 # run has one possessive quantifier, and nothing is matched lazily up to a lookahead.
 
 _UNSEPARATED = str.maketrans("", "", "_-.")
@@ -1100,6 +940,13 @@ _PAIR = re.compile(
     r"(?<![\w.-])(?:(?P<flag>--?+[\w.-]++)[ \t]++(?=[^\s=:-])"
     r"|(?P<key>[\w.-]++)(?:\\?+[\"'])?+[ \t]*+(?P<sep>[=:])(?P<space>[ \t]*+))"
 )
+# A line, or a quoted string, that is nothing but a key and its value after `=`, as an env file or a list of
+# them writes it (`- DB_PASSWORD=correct horse`, `"API_TOKEN=a b"`): the value runs to its end, spaces included,
+# but for a continuation's `\`. A value that opens with a quote is left to _PAIR, which keeps its quotes.
+_ASSIGNMENT = re.compile(
+    r"[ \t]*+(?:[A-Za-z]{0,2}(?P<quote>[\"'`]))?(?P<key>[A-Za-z_][\w.-]*+)[ \t]*+=[ \t]*+"
+    r"(?P<value>[^\s\"'`=][^\r\n]*?)(?(quote)(?P=quote))(?:[ \t]++\\)?[ \t]*+"
+)
 # A quoted value in text, in every quoting the files sent write: triple quotes (across lines), double, single
 # and back quotes, and double or single quotes escaped inside a string.
 _QUOTED = re.compile(
@@ -1114,6 +961,15 @@ _QUOTED = re.compile(
 )
 # A value in text that is not quoted: up to `;`, `&`, a quote, a backslash or white space.
 _BARE = re.compile(r"[^;&\"'`\\\s=][^;&\"'`\\\s]*+")
+# A `user:password` after a command's `-u` or `--user` (`curl -u bot:pw`, `--user=bot:pw`, `-ubot:pw`); a quoted
+# one's password runs to its closing quote, spaces included (`-u "bot:a b"`), or to the line's end without one.
+_USER = re.compile(
+    r"(?<![\w-])(?:-u[ \t]*+|--user(?:[ \t]++|=))(?:\"[^\s:\"\\]*+:(?P<double>[^\"\r\n]*+)"
+    r"|'[^\s:'\\]*+:(?P<single>[^'\r\n]*+)|[^\s:\"'\\]*+:(?P<password>[^\s\"'\\]++))"
+)
+# A command's flag, as an item of a sequence of arguments, and the flags whose next item is `user:password`.
+_FLAG = re.compile(r"--?+[A-Za-z][\w.-]*+")
+USER_FLAGS = ("-u", "--user")
 # A string literal's text that names a key: a name, a dotted or a `:` configuration path.
 _KEY_TEXT = re.compile(r"[\w.:-]++")
 # A YAML document's start or end, and the line that makes one a Kubernetes Secret.
@@ -1167,6 +1023,7 @@ _XML_ATTRIBUTE = re.compile(r"(?P<key>[^\s=/>]++)\s*+=\s*+(?P<value>\"[^\"]*+\"|
 # words for each escape character, quoted or escaped white space inside a word.
 _DOCKER_DIRECTIVE = re.compile(r"[ \t]*+#[ \t]*+(\w++)[ \t]*+=[ \t]*+(\S*+)[ \t]*+\Z")
 _DOCKER_INSTRUCTION = re.compile(r"[ \t]*+(\w++)")
+_DOCKER_EXEC = re.compile(r"\[[ \t]*+\"")
 _DOCKER_HEREDOC = re.compile(r"<<(-?+)[ \t]*+([\"']?+)(\w++)\2")
 _DOCKER_WORDS = {
     escape: re.compile(rf"(?:[^\s\"'{e}]|{e}.|\"(?:[^\"{e}]|{e}.)*+\"?+|'[^']*+'?+)++", re.S)
@@ -1178,7 +1035,6 @@ _JSON_TOKEN = re.compile(r'//[^\r\n]*|/\*.*?(?:\*/|\Z)|"(?:[^"\\\r\n]|\\.)*"|[{}
 # `?:`; Python's `or` is a name), and the characters an operator is made of.
 _COMPARISONS = ("==", "===", "!=", "!==", "<=", ">=")
 _DEFAULTS = ("??", "||", "?:")
-_OPERATOR = frozenset("=+-*/%&|^!<>?:~")
 
 
 def _secret(key: str) -> bool:
@@ -1190,6 +1046,25 @@ def _secret(key: str) -> bool:
     if name.endswith(SECRET_SUFFIXES) or any(word in name for word in SECRET_WORDS):
         return True
     return any(word in SECRET_NAMES for word in words)
+
+
+def _secret_flag(word: str) -> bool:
+    """Whether the word is a command's flag that names a secret key (`--password`, `-api-key`): in a sequence of
+    arguments, the item after it is the secret."""
+    return _FLAG.fullmatch(word) is not None and _secret(word)
+
+
+def _item_edits(text: str, before: str, start: int, end: int) -> list[tuple[int, int, str]]:
+    """What the item at text[start:end] of a sequence, quoted or not, is blanked by after the item `before`:
+    after a flag of USER_FLAGS (`["curl", "--user", "bot:pw"]`), the part after the first `:`, quotes and user
+    kept, as _USER does within a line; and where it is nothing but a secret key and its value, all of the
+    value (_assignment_edits). After a secret flag the whole item is the secret (_secret_flag)."""
+    edits = _assignment_edits(text, start, end)
+    if before in USER_FLAGS:
+        last = end - 1 if end - start > 1 and text[start] in "\"'" and text[end - 1] == text[start] else end
+        colon = text.find(":", start, last)
+        edits += [(colon + 1, last, "")] if 0 <= colon < last - 1 else []
+    return edits
 
 
 def _merged(edits: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
@@ -1244,7 +1119,7 @@ def blank_secrets(name: str, text: str) -> str:
     elif name.endswith((".xml", "proj", ".props", ".config")):
         edits = _xml_edits(text)
     else:
-        edits = _text_edits(text)
+        edits = _text_edits(text) + _assignment_edits(text) + _text_comment_edits(name, text)
     return _blanked(text, _merged(edits))
 
 
@@ -1261,10 +1136,13 @@ def _credential_edits(text: str, start: int = 0, end: int | None = None) -> list
 
 def _text_edits(text: str, start: int = 0, end: int | None = None) -> list[tuple[int, int, str]]:
     """What text[start:end] is blanked by as text, whatever file it is in: its credentials (_credential_edits),
-    and a secret key's value after `=`, after `:` and white space or before a quoted string after `:`, or after a
-    flag (_PAIR). A quoted value keeps its quotes."""
+    the password of a `-u` or `--user` (_USER), and a secret key's value after `=`, after `:` and white space
+    or before a quoted string after `:`, or after a flag (_PAIR). A quoted value keeps its quotes."""
     end = len(text) if end is None else end
     edits = _credential_edits(text, start, end)
+    for found in _USER.finditer(text, start, end):
+        group = next(group for group in ("double", "single", "password") if found[group] is not None)
+        edits.append((found.start(group), found.end(group), ""))
     at = start
     for pair in _PAIR.finditer(text, start, end):
         if pair.start() < at or not _secret(pair["flag"] or pair["key"]):
@@ -1277,6 +1155,57 @@ def _text_edits(text: str, start: int = 0, end: int | None = None) -> list[tuple
             edits.append((bare.start(), bare.end(), ""))
             at = bare.end()
     return edits
+
+
+def _assignment_edits(text: str, start: int = 0, end: int | None = None) -> list[tuple[int, int, str]]:
+    """What text[start:end] is blanked by where it is an env file's line or an item of a list of them, rather
+    than a command's: in each of its lines that is nothing but a secret key and its value (_ASSIGNMENT), all
+    of the value, spaces included (`- DB_PASSWORD=correct horse`, `"API_TOKEN=a b"`), quotes kept."""
+    end = len(text) if end is None else end
+    edits = []
+    line = start
+    while line <= end:
+        eol = _LINE_END.search(text, line, end)
+        stop = end if eol is None else eol.start()
+        if (whole := _ASSIGNMENT.fullmatch(text, line, stop)) and _secret(whole["key"]):
+            edits.append((whole.start("value"), whole.end("value"), ""))
+        line = end + 1 if eol is None else eol.end()
+    return edits
+
+
+# In a comment, what it says: every word but the marker that opens or closes it.
+_COMMENT_WORD = re.compile(r"(?<!\S)(?!(?://+|/\*+|\*+/|\*+|#+|;+|!|<!--|-->)(?!\S))\S++")
+
+
+# In text, what can open a comment or hide one: a quoted string on its line, and a `#` at a line's start or after
+# white space (a shell's, a requirements file's comment; `https://a/#x` and `${#v}` are none).
+_HASH_TOKEN = re.compile(r"\"(?:[^\"\\\r\n]|\\.)*+\"?+|'[^'\r\n]*+'?+|(?P<comment>(?<!\S)#[^\r\n]*+)|[^\"'#]++|#")
+# In Groovy and Kotlin script (a Jenkinsfile, `build.gradle`, `build.gradle.kts`): a string, one triple-quoted
+# across lines, or a `//` or `/* */` comment.
+_SLASH_TOKEN = re.compile(
+    r'"""(?:[^"\\]|\\.|"(?!""))*+(?:"""|\Z)|\'\'\'(?:[^\'\\]|\\.|\'(?!\'\'))*+(?:\'\'\'|\Z)'
+    r'|"(?:[^"\\\r\n]|\\.)*+"?+|\'(?:[^\'\\\r\n]|\\.)*+\'?+|(?P<comment>//[^\r\n]*+|/\*.*?(?:\*/|\Z))|[^"\'/]++|/',
+    re.S,
+)
+# Groovy and Kotlin script files, whose comments are `//` and `/* */`.
+SLASH_COMMENTED = re.compile(r"(^|/)Jenkinsfile\Z|\.gradle(\.kts)?\Z")
+
+
+def _text_comment_edits(name: str, text: str, start: int = 0, end: int | None = None) -> list[tuple[int, int, str]]:
+    """What the comments of a file read as text are blanked by, to their markers (_comment_edits), each by its
+    format's own syntax: `//` and `/* */` outside strings in Groovy and Kotlin script (SLASH_COMMENTED), and
+    elsewhere (a shell script, a step's command, a requirements file) a `#` at a line's start or after white
+    space and outside quotes."""
+    end = len(text) if end is None else end
+    tokens = _SLASH_TOKEN if SLASH_COMMENTED.search(name) else _HASH_TOKEN
+    found = (token.span("comment") for token in tokens.finditer(text, start, end) if token["comment"])
+    return [edit for comment in found for edit in _comment_edits(text, *comment)]
+
+
+def _comment_edits(text: str, start: int, end: int) -> list[tuple[int, int, str]]:
+    """What a comment at text[start:end] is blanked by, in any file: every word of it, its markers and line ends
+    kept."""
+    return [(found.start(), found.end(), "") for found in _COMMENT_WORD.finditer(text, start, end)]
 
 
 def _under(state: tuple[bool, bool], key: str, lists: re.Pattern | None) -> tuple[bool, bool]:
@@ -1293,11 +1222,12 @@ def _under(state: tuple[bool, bool], key: str, lists: re.Pattern | None) -> tupl
 
 # --- Secrets in code ----------------------------------------------------------------------------------------
 #
-# Code is read as a stream of items, (kind, start, end, line, text): a `name`, an `op` (an operator, adjacent
-# operator characters as one), an `other` (a number, a regular expression) or a `literal`, a string literal
-# whole in any form (prefixed, triple-quoted, raw, verbatim, a template or interpolated one with its
-# interpolations), its start and end those of its text between the quotes. A literal is a secret's value when
-# it follows, past any grouping `(`:
+# Code is parsed by its grammar (_code) into streams of items, (kind, start, end, line, text): a `name`, an `op`,
+# an `other` (a regular expression, JSX's text), a `number` or a `literal`, a string whole in any form, its start
+# and end those of its text between the quotes. The code inside an interpolation (`${...}`, a C# or Python
+# f-string's `{...}`, Kotlin's `$name`) is a stream of its own, read the same way, and so on inside it. Every
+# comment is sent as its markers. Every literal and number is judged by one rule (_judged):
+# A literal or number is a secret's value when it follows, past any grouping `(`:
 # - an assignment, a default argument, a named argument or an initializer (`=`, `+=`, `:=`, C#'s `=>`) whose
 #   target is a secret key: the name or string literal it ends with, or the one before its type annotation's
 #   `:` (`password: str =`, `val apiKey: String =`, `cfg["token"] =`, `string Password { get; set; } =`);
@@ -1306,96 +1236,453 @@ def _under(state: tuple[bool, bool], key: str, lists: re.Pattern | None) -> tupl
 #   or first argument is one (`process.env.API_KEY ?? "x"`, `getenv("API_KEY") ?: "x"`, `token() or "x"`);
 # - a `,` or Kotlin's `to` after a string literal that is a secret key (`Map.of("password", "x")`,
 #   `getenv("API_KEY", "x")`, `"token" to "x"`).
-# With it go the literals joined to it, by nothing (Python's adjacent strings) or by `+`.
+# With it go the values joined to it, by nothing (Python's adjacent strings) or by `+`, and it is blanked whatever
+# it is. Any other number is kept. Every other literal is a value as any other (_value_edits), but for a name the
+# code reads (_read_literal), and a word is kept only in what a decorator, annotation or attribute is called
+# with (_decorating): elsewhere in code a word in quotes is data, not a name the interface reads.
 
 
-def _code_edits(text: str, stream: list[tuple], texts: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
-    """What code is blanked by: the text of every literal that is a secret's value (_secret_values), quotes
-    kept, and `texts`, its comments and the text of its literals, blanked as text."""
-    edits = [(stream[i][1], stream[i][2], "") for i in _secret_values(stream)]
-    for start, end in texts:
-        edits += _text_edits(text, start, end)
+# Code: a string literal's text is sent only in a shape the interface reads; any other is blanked, its quotes
+# kept. The shapes:
+_KEPT = re.compile(
+    r"(?:"
+    r"[A-Za-z][\w+.-]*+(?::[A-Za-z][\w+.-]*+)*+://\S*+"  # a URL, any scheme (`jdbc:postgresql://db/x`)
+    r"|[\w.-]++@[\w.-]++:[\w./~-]++"  # an scp-like git address (`git@github.com:acme/x.git`)
+    r"|[^\s\"'`]*[/\\][^\s\"'`]*+|\.\.?+"  # a path, route, owner/repo@ref or image (`./src`, `/users/{id}`)
+    r"|(?:[\w-]++\.)++[A-Za-z]{2,12}(?::\d++)?+"  # a host or file name, its last label letters
+    r"|[\w-]++:\d{1,5}+|localhost"  # a service's host:port
+    r"|(?:@?[\w.-]++(?:\[[\w,.-]*+\])?+[ \t]*+(?:[<>=!~^@]=?+|===)[ \t]*+)?+"  # a version, a package's with it
+    r"(?:[\^~<>=!]=?+[ \t]*+|v)?+\d++\.[\w.*+-]*+(?:[ \t]*+(?:,|\|\||[ \t])[ \t]*+(?:[\^~<>=!]=?+[ \t]*+)?+\d++\.[\w.*+-]*+)*+"
+    r"|[\w.-]++:(?:v?\d++[.-][\w.-]*+|latest)"  # an image with its tag (`node:20-slim`)
+    r"|[\[(][ \t]*+[\w.+-]*+[ \t]*+(?:,[ \t]*+[\w.+-]*+[ \t]*+)?+[\])]|\d++\.\+"  # a range (`[1.4,2.0)`, `1.+`)
+    r"|\w++(?:\.\w++)++:[\w.-]++(?::[\w.+-]++)*+"  # a package's coordinates (`io.acme:orders-sdk:1.4`)
+    r"|[*]|true|false|null|True|False|None"  # a wildcard, a boolean, a null
+    r"|(?i:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|ANY)(?:[ \t]++/\S*+)?+"  # an HTTP method, with its route
+    r"|[\w.~-]*+(?:\{[^}\s]*+\}|<[^>\s]*+>)[\w.~{}<>-]*+|:[A-Za-z_]\w*+"  # a route's parameter (`{id}`, `:id`)
+    r")"
+)
+# A reference to what is set elsewhere, which a literal is judged without (`${DB_URL}`, `$(Version)`,
+# `{{ .x }}`, `%APPDATA%`, `$HOME`).
+_REFERENCE = re.compile(r"\$?+\{\{[^}]*+\}\}|\$\{[^}]*+\}|\$\([^)]*+\)|%\w++%|\$[A-Za-z_]\w*+")
+# A URL's query value.
+_QUERY_VALUE = re.compile(r"[?&][^=&#\s\"'`]*+=(?P<value>[^&#\s\"'`]*+)")
+# A literal that is a name and what it is set to (`LOG_LEVEL=debug`, `--port=80`): the name is kept.
+_SETTING_VALUE = re.compile(r"[ \t]*+-{0,2}+[A-Za-z_][\w.-]*+[ \t]*+=(?!=)")
+# A word: letters, digits, `-`, `_` and `.`, or a flag (`orders`, `--port`): kept only where a decorator,
+# annotation or attribute is called with it (_decorating).
+_WORD = re.compile(r"-{0,2}+[A-Za-z0-9][\w.-]*+")
+# A file's open mode (`"w"`, `"rb"`, `"a+"`): kept only as what a call named like `open` is called with.
+_OPEN_MODE = re.compile(r"[rwax][bt]?+\+?+[bt]?+")
+# A value without the white space around it.
+_TRIMMED = re.compile(r"\S(?:.*\S)?", re.S)
+
+
+def _value_edits(value: str, words: bool = False) -> list[tuple[int, int, str]]:
+    """What a code value's text is blanked by, each interpolation in it a `\0`: when it has a shape the interface
+    reads (_KEPT, or a word where `words`), its secrets as text's (_text_edits) and a URL's query values; else all
+    of it, white space around it kept. It is judged with each reference and interpolation in it (_REFERENCE) as a
+    word. Of a name and what it is set to (_SETTING_VALUE) the name is kept and the rest judged, blanked whatever
+    it is under a secret name (`DB_PASSWORD=https://x`)."""
+    start = 0
+    if setting := _SETTING_VALUE.match(value):
+        if _secret(setting[0].strip(" \t=-")):
+            return [(setting.end(), len(value), "")]
+        start = setting.end()
+    found = _TRIMMED.search(value, start)
+    if found is None:
+        return []
+    judged = _REFERENCE.sub("X", found[0]).replace("\0", "X")
+    if _KEPT.fullmatch(judged) or words and _WORD.fullmatch(judged):
+        queries = [(query.start("value"), query.end("value"), "") for query in _QUERY_VALUE.finditer(value, start)]
+        return _text_edits(value, start) + queries
+    return [(found.start(), found.end(), "")]
+
+
+def _judged(text: str, stream: list[tuple], i: int, secret: bool) -> list[tuple[int, int, str]]:
+    """The one judge of a code value, the literal or number at i of a code stream: the edits it is sent with.
+    A secret's value (_secret_values) is blanked whatever it is, a number included, and any other number kept.
+    A literal is judged as its text with each interpolation a placeholder, so a shape is read whole
+    (`https://x/${id}?api_key=y` is a URL, its query value blanked): a name the code reads (_read_literal) or a
+    file's mode (_opening) is blanked for its credentials only, a word in what a decorator, annotation or
+    attribute is called with is kept (_decorating), and any other is a value (_value_edits). Quotes are kept, and
+    the interpolations' code is judged in its own stream."""
+    kind, parts = stream[i][0], stream[i][5]
+    if secret:  # all of it, the code of its interpolations too
+        return [(stream[i][1], stream[i][2], "")]
+    if kind == "number":
+        return []
+    value = "\0".join(text[start:end] for start, end in parts)
+    if _read_literal(stream, i) or _opening(stream, i, text):
+        edits = _credential_edits(value)
+    else:
+        edits = _value_edits(value, words=_decorating(stream, i))
+    found, at = [], 0  # each edit of the value, on each of its parts it covers
+    for start, end in parts:
+        for first, last, _ in edits:
+            if max(first, at) < min(last, at + end - start):
+                found.append((start + max(first, at) - at, start + min(last, at + end - start) - at, ""))
+        at += end - start + 1
+    return found
+
+
+def _code_edits(text: str, streams: list[list[tuple]], comments: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
+    """What code is blanked by: in each of its streams (_code) every value as judged (_judged), and every
+    comment to its markers (_comment_edits)."""
+    edits = [edit for start, end in comments for edit in _comment_edits(text, start, end)]
+    for stream in streams:
+        secrets = _secret_values(stream)
+        for i, item in enumerate(stream):
+            if item[0] in _VALUES:
+                edits += _judged(text, stream, i, i in secrets)
     return edits
 
 
-def _code_stream(text: str, tokens: list, literals: list[list[int]], starts: list[int]) -> tuple[list, list]:
-    """The stream of TS/JS, Java, Kotlin or C# code from the scanner's tokens and literals (_tokens), and its
-    texts: every literal's text, and everything between tokens (comments, a preprocessor line)."""
-    outer: list[list[int]] = []  # the literals not inside another's interpolation
-    for literal in literals:
-        if not outer or literal[0] >= outer[-1][3]:
-            outer.append(literal)
-    kinds = {"id": "name", "punct": "op"}
-    stream: list[tuple] = []
-    texts: list[tuple[int, int]] = []
-    at = covered = 0
-    added = -1  # the outer literal last added to the stream
-    for kind, start, end in tokens:
-        if start > covered:
-            texts.append((covered, start))
-        covered = max(covered, end)
-        while at < len(outer) and outer[at][3] <= start:
-            at += 1
-        if at < len(outer) and outer[at][0] <= start:  # a token of a literal, or of code inside its interpolation
-            texts.append((start, end))
-            if added != at:
-                added, (first, last) = at, outer[at][1:3]
-                stream.append(("literal", first, last, bisect_right(starts, first), text[first:last]))
-            continue
-        line = bisect_right(starts, start)
-        if kind == "punct" and text[start] in _OPERATOR:
-            if stream and stream[-1][0] == "op" and stream[-1][2] == start and text[start - 1] in _OPERATOR:
-                stream[-1] = ("op", stream[-1][1], end, stream[-1][3], text[stream[-1][1] : end])
-                continue
-            stream.append(("op", start, end, line, text[start:end]))
+# The calls that load a module by the name they are called with: JS's `require` and `import()`, Python's
+# `importlib.import_module` and `__import__`, and Django's `include` of a URLconf (`include("orders.urls")`).
+_MODULE_LOADS = ("require", "import", "import_module", "__import__", "include")
+# The calls that read an environment variable or a setting by the name they are called with (ENV_READS).
+_NAME_READS = {words[-1] for read in ENV_READS for words in [re.findall(r"\w+", read)]} | {"environ", "env"}
+
+
+def _read_literal(stream: list[tuple], i: int) -> bool:
+    """Whether the literal at i of a code stream is a name the code reads rather than a value: a key (one a `:`
+    or Kotlin's `to` follows, or an index `x["key"]`), a module it imports or loads (`from "m"`,
+    `require("m")`, `include("orders.urls")`, _MODULE_LOADS), or the name of an environment variable or setting it reads (`getenv("API_URL")`,
+    `os.environ.get("API_URL")`, `GetValue<string>("Db:Url")`, _NAME_READS)."""
+
+    def word(j: int) -> str:
+        return stream[j][4] if 0 <= j < len(stream) else ""
+
+    def op(j: int, *words: str) -> bool:
+        return 0 <= j < len(stream) and stream[j][0] == "op" and stream[j][4] in words
+
+    if (
+        op(i + 1, ":")
+        or word(i + 1) == "to"
+        or op(i - 1, "[")
+        and op(i + 1, "]")
+        and i > 1
+        and not op(i - 2, *"=([{,:;")
+    ):
+        return True
+    if word(i - 1) in ("from", "import") or op(i - 1, "(") and word(i - 2) in _MODULE_LOADS:
+        return True
+    if not op(i - 1, "("):
+        return False
+    j = i - 2
+    if stream[j][4].endswith(">") if j >= 0 else False:  # past a call's generic arguments
+        depth = 0
+        while j >= 0:
+            depth += stream[j][4].count(">") - stream[j][4].count("<")
+            j -= 1
+            if depth <= 0:
+                break
+    if word(j) == "get" and op(j - 1, "."):
+        j -= 2
+    return word(j) in _NAME_READS
+
+
+def _opening(stream: list[tuple], i: int, text: str) -> bool:
+    """Whether the literal at i of a code stream is a file's open mode (_OPEN_MODE) that a call named like `open`
+    is called with (`open(p, "w")`, `fopen(p, "rb")`, `fs.openSync(p, "a+")`, `open(p, mode="w")`)."""
+    if not _OPEN_MODE.fullmatch(text, stream[i][1], stream[i][2]):
+        return False
+
+    def op(j: int, *words: str) -> bool:
+        return 0 <= j < len(stream) and stream[j][0] == "op" and stream[j][4] in words
+
+    j, depth = i - 1, 0
+    while j >= 0 and not op(j, ";", "{", "}"):
+        if op(j, ")", "]"):
+            depth += 1
+        elif op(j, "(", "[") and depth:
+            depth -= 1
+        elif op(j, "(", "["):
+            name = stream[j - 1][4].lower() if j and stream[j - 1][0] == "name" else ""
+            return op(j, "(") and name.removesuffix("sync").endswith("open")
+        j -= 1
+    return False
+
+
+def _decorating(stream: list[tuple], i: int) -> bool:
+    """Whether the literal at i of a code stream is what a decorator, annotation or attribute is called with, at
+    any depth inside its call's brackets (`@Get(":id")`, `@Operation(tags = {"orders"})`, `@file:JvmName("A")`,
+    `@router.get(route_for("status"))`, C#'s `[Route("items")]` and `[FromQuery("q")] string q`): there a word is
+    a name the code declares (a controller's, a topic's), as the decorated lines picked (_code_picks) are read
+    for. Looked for out through every bracket it is in, back to a `;`, the twelve lines a run of decorators holds
+    at most, or a thousand items."""
+
+    def op(j: int, *words: str) -> bool:
+        return 0 <= j < len(stream) and stream[j][0] == "op" and stream[j][4] in words
+
+    def name(j: int) -> bool:
+        return 0 <= j < len(stream) and stream[j][0] == "name"
+
+    def attribute(j: int) -> bool:  # whether the `[` at j opens a C# attribute: first on its line, or after a `]`,
+        # `(` or `,` (a parameter's), and its `]` followed by a name (what it is on)
+        if j and stream[j - 1][3] == stream[j][3] and not op(j - 1, "]", "(", ","):
+            return False
+        depth = 0
+        for k in range(j, len(stream)):
+            depth += op(k, "[") - op(k, "]")
+            if not depth:
+                return name(k + 1)
+        return False
+
+    j, depth = i - 1, 0
+    while j >= max(0, i - 1000) and not op(j, ";") and stream[j][3] > stream[i][3] - 12:
+        if op(j, ")", "]", "}"):
+            depth += 1
+        elif op(j, "(", "[", "{") and depth:
+            depth -= 1
+        elif op(j, "(") and name(j - 1):  # a call it is inside: a decorator's, or one inside a decorator's
+            k = j - 1
+            while op(k - 1, ".", ":") and name(k - 2):  # a qualified name, Kotlin's `@file:JvmName`
+                k -= 2
+            if op(k - 1, "@"):
+                return True
+            if op(k - 1, "[") and attribute(k - 1):
+                return True
+        j -= 1
+    return False
+
+
+# The grammar each code file is parsed with, by its extension. Each is loaded as the CodeBoarding release the
+# action installs loads it for its own analysis (static_analyzer's source inspector): from the wheel it pins,
+# and Kotlin by the release's own loader (_parser).
+GRAMMARS = {
+    ".py": "python",
+    ".ts": "typescript",
+    ".mts": "typescript",
+    ".cts": "typescript",
+    ".tsx": "tsx",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".java": "java",
+    ".kt": "kotlin",
+    ".cs": "csharp",
+}
+# The grammars' value nodes, each read whole: a string in any form (prefixed, triple-quoted, raw, verbatim, a
+# template or interpolated one, a character) and a number. A comment is any node its grammar names one.
+_STRINGS = {
+    "string",
+    "template_string",
+    "string_literal",
+    "character_literal",
+    "verbatim_string_literal",
+    "raw_string_literal",
+    "interpolated_string_expression",
+}
+_NUMBERS = {
+    "integer",
+    "float",
+    "number",
+    "decimal_integer_literal",
+    "hex_integer_literal",
+    "octal_integer_literal",
+    "binary_integer_literal",
+    "decimal_floating_point_literal",
+    "hex_floating_point_literal",
+    "integer_literal",
+    "hex_literal",
+    "bin_literal",
+    "real_literal",
+    "long_literal",
+    "unsigned_literal",
+}
+# Inside a string, its text; every other node between its quotes is an interpolation's code.
+_TEXT = {
+    "string_content",
+    "string_fragment",
+    "multiline_string_fragment",
+    "escape_sequence",
+    "escape_interpolation",
+    "character_escape_seq",
+    "string_literal_content",
+    "raw_string_content",
+    "character_literal_content",
+}
+# Read whole as one item and kept: a regular expression, JSX's text.
+_OTHER = {"regex", "jsx_text", "html_character_reference"}
+# What opens a string: its prefix (`f`, `@`, `$`) and its quotes, which close it too.
+_OPENING = re.compile(r"""[A-Za-z@$]*+("{3,}+|'''|["'`])""")
+# What opens an interpolation's code (`${`, `{`, Kotlin's `$`, Java's `\{`); a `}` closes it.
+_FIELD = ("${", "{", "$", "\\{")
+_NAME = re.compile(r"[\w$`]|@\w")
+# What no node holds but is code: a name, or one character of an operator.
+_PIECE = re.compile(r"[\w$`]++|[^\w\s$`]")
+_LONE_CR = re.compile(r"\r(?!\n)")
+_VALUES = ("literal", "number")
+
+
+# The wheel and the function in it each grammar but Kotlin's is loaded from, as the release's analysis does.
+_WHEELS = {
+    "python": ("tree_sitter_python", "language"),
+    "javascript": ("tree_sitter_javascript", "language"),
+    "typescript": ("tree_sitter_typescript", "language_typescript"),
+    "tsx": ("tree_sitter_typescript", "language_tsx"),
+    "java": ("tree_sitter_java", "language"),
+    "csharp": ("tree_sitter_c_sharp", "language"),
+}
+
+
+@functools.cache
+def _parser(grammar: str):
+    """The grammar's parser. Kotlin's comes from the release's own loader, as its analysis gets it: from the
+    release's cache, fetched there on first need, so a run whose analysis read Kotlin fetches nothing more; when
+    it cannot be had the loader raises, and the file is not sent. Imported here, so the rest of the module needs
+    no more than Python's own library."""
+    from tree_sitter import Language, Parser
+
+    if grammar == "kotlin":
+        from infra.tool_registry import kotlin_language
+
+        return Parser(kotlin_language())
+    module, factory = _WHEELS[grammar]
+    return Parser(Language(getattr(importlib.import_module(module), factory)()))
+
+
+def _code(text: str, grammar: str, starts: list[int]) -> tuple[list[list[tuple]], list[tuple[int, int]], list[tuple]]:
+    """The code as its grammar parses it: its streams, its comments' spans and its tokens.
+
+    A stream is the code's items, (kind, start, end, line, text[, parts]): a `name` (an identifier, a keyword), an
+    `op`, an `other` (_OTHER), a `literal` (a string, its start, end and text those between its quotes, and its
+    parts the pieces of that text outside its interpolations) or a `number` (its one part all of it). The code of
+    each interpolation (`${...}`, a C# or Python f-string's `{...}`, Kotlin's `$name`) is a stream of its own, and
+    so on inside it. The tokens are what the statements and picks of TS/JS, Java, Kotlin and C# read, (kind,
+    start, end): `id` (an `@` and the name after it as one), `str` (a string in plain quotes, quotes included),
+    `text` (each piece of any other string's text), `number`, `punct` (one character) or `other`. A C#
+    preprocessor directive has none. ValueError where an ERROR or MISSING node covers a value or a quote: there
+    the grammar could not tell code from text, and the file is not sent."""
+    # A lone \r ends a line, as Python counts them, but not in every grammar: each is parsed as a \n.
+    tree = _parser(grammar).parse(_LONE_CR.sub("\n", text).encode())
+    if text.isascii():
+        at = int
+    else:  # a character's offset from its offset in the UTF-8 the grammar counts in
+        offsets = list(accumulate((len(c.encode()) for c in text), initial=0))
+
+        def at(offset: int) -> int:
+            return bisect_left(offsets, offset)
+
+    streams: list[list[tuple]] = [[]]
+    comments: list[tuple[int, int]] = []
+    tokens: list[tuple] = []
+    covered = 0  # how far the code is read
+
+    def gap(upto: int, index: int) -> None:  # the code before `upto` that no node holds: Kotlin's hidden dots
+        nonlocal covered
+        for piece in _PIECE.finditer(text, covered, upto):
+            add(*piece.span(), index)
+        covered = max(covered, upto)
+
+    def add(start: int, end: int, index: int) -> None:  # a name or an operator
+        nonlocal covered
+        word, covered = text[start:end], max(covered, end)
+        name = _NAME.match(word) is not None
+        streams[index].append(("name" if name else "op", start, end, bisect_right(starts, start), word))
+        if name and tokens and tokens[-1] == ("punct", start - 1, start) and text[start - 1] == "@":
+            tokens[-1] = ("id", start - 1, end)
+        elif name:
+            tokens.append(("id", start, end))
         else:
-            stream.append((kinds.get(kind, "other"), start, end, line, text[start:end]))
-            if kind == "other":
-                texts.append((start, end))
-    if covered < len(text):
-        texts.append((covered, len(text)))
-    return stream, texts
+            tokens.extend(("punct", k, k + 1) for k in range(start, end))
 
-
-def _python_stream(text: str, lines: list[tuple[int, int]], tokens: list[tokenize.TokenInfo]) -> tuple[list, list]:
-    """The stream of Python code from its tokens (_python_tokens), and its texts: its comments and every
-    literal's text."""
-    opening = {getattr(tokenize, kind) for kind in ("FSTRING_START", "TSTRING_START") if hasattr(tokenize, kind)}
-    closing = {getattr(tokenize, kind) for kind in ("FSTRING_END", "TSTRING_END") if hasattr(tokenize, kind)}
-    kinds = {tokenize.NAME: "name", tokenize.OP: "op", tokenize.NUMBER: "other"}
-    stream: list[tuple] = []
-    texts: list[tuple[int, int]] = []
-    depth, first, body, row = 0, 0, 0, 0  # f-strings open, and where the outermost one and its text start
-
-    def offset(position: tuple[int, int]) -> int:
-        return lines[position[0] - 1][0] + position[1]
-
-    for token in tokens:
-        kind = token.type
-        if kind in opening or kind in closing:
-            depth += 1 if kind in opening else -1
-            if kind in opening and depth == 1:
-                first, body, row = offset(token.start), offset(token.end), token.start[0]
-            elif kind in closing and not depth:
-                stream.append(("literal", body, offset(token.start), row, text[body : offset(token.start)]))
-                texts.append((first, offset(token.end)))
-        elif depth:
+    pending: list[tuple] = [(tree.root_node, 0)]  # what is left, next last: a node and its stream, or a mark
+    while pending:
+        node, index = pending.pop()
+        if node is None:  # a piece of a string's text, or where the code of an interpolation starts or a string ends
+            tokens += [index] if index[0] == "text" else []
+            covered = max(covered, index[-1] if index[0] == "text" else index[1])
             continue
-        elif kind == tokenize.STRING:
-            start, end = offset(token.start), offset(token.end)
-            quotes = re.match(r"[A-Za-z]*('''|\"\"\"|'|\")", token.string)
-            body, last = start + quotes.end(), end - len(quotes[1])
-            stream.append(("literal", body, last, token.start[0], text[body:last]))
-            texts.append((start, end))
-        elif kind == tokenize.COMMENT:
-            texts.append((offset(token.start), offset(token.end)))
-        elif kind in kinds:
-            stream.append((kinds[kind], offset(token.start), offset(token.end), token.start[0], token.string))
-    return stream, texts
+        kind, named = node.type, node.is_named
+        if node.is_error or node.is_missing or named and kind in _STRINGS and node.has_error:
+            _readable(node)
+        start, end = at(node.start_byte), at(node.end_byte)
+        if start == end:
+            continue
+        if not node.child_count or named and (kind in _STRINGS or kind in _NUMBERS or kind in _OTHER):
+            gap(start, index)
+        if not node.child_count and (
+            kind == "hash_bang_line" or node.parent and node.parent.type.startswith("preproc")
+        ):
+            covered = max(covered, end)
+        elif named and "comment" in kind:
+            comments.append((start, end))
+            covered = max(covered, end)
+        elif named and (kind in _NUMBERS or kind in _OTHER):
+            kind = "number" if kind in _NUMBERS else "other"
+            streams[index].append((kind, start, end, bisect_right(starts, start), text[start:end], [(start, end)]))
+            tokens.append((kind, start, end))
+            covered = end
+        elif named and kind in _STRINGS:
+            opening = _OPENING.match(text, start, end)
+            first = opening.end() if opening else start
+            last = text.rfind(opening[1], first, end) if opening else -1
+            last = end if last < 0 else last
+            fields = _fields(node, text, at, first, last)
+            edges = [first, *[edge for field in fields for edge in field[:2]], last]
+            parts = list(zip(edges[::2], edges[1::2]))
+            streams[index].append(("literal", first, last, bisect_right(starts, start), text[first:last], parts))
+            if not fields and opening and opening[0] in ('"', "'") and not (grammar == "kotlin" and opening[0] == '"'):
+                tokens.append(("str", start, end))
+                covered = end
+                continue
+            marks: list[tuple] = [(None, ("text", *parts[0]))]
+            for (_, field_end, code), part in zip(fields, parts[1:]):
+                streams.append([])
+                marks += [(None, ("skip", at(code[0].start_byte) if code else field_end))]
+                marks += [(child, len(streams) - 1) for child in code] + [(None, ("text", *part))]
+            pending += reversed([*marks, (None, ("skip", end))])
+        elif node.child_count:
+            pending += [(child, index) for child in reversed(node.children)]
+        else:
+            add(start, end, index)
+    return streams, comments, tokens
+
+
+def _fields(node, text: str, at: Callable[[int], int], first: int, last: int) -> list[list]:
+    """The interpolations of the string at node, whose text runs from `first` to `last`: each as [start, end,
+    the nodes of its code, without what opens and closes it]."""
+    fields: list[list] = []
+    inside = False  # whether a field its own mark opened (Kotlin's `${` and `$`) is still open
+    for child in node.children:
+        start, end = at(child.start_byte), at(child.end_byte)
+        if child.type in _TEXT or start < first or end > last or start == end:
+            inside = False
+            continue
+        word = "" if child.child_count else text[start:end]
+        if word in _FIELD:
+            fields.append([start, end, []])
+            inside = True
+        elif inside:  # the code of the field open, or the `}` that closes it
+            fields[-1][1] = end
+            inside = word != "}"
+            fields[-1][2] += [child] if inside else []
+        else:  # a field that wraps its code: `${...}`, `{...}`, `\{...}`
+            code = child.children or [child]
+            marks = {0} if text[at(code[0].start_byte) : at(code[0].end_byte)] in _FIELD else set()
+            marks |= {len(code) - 1} if text[at(code[-1].start_byte) : at(code[-1].end_byte)] == "}" else set()
+            fields.append([start, end, [c for k, c in enumerate(code) if k not in marks or c.child_count]])
+    return fields
+
+
+def _readable(node) -> None:
+    """ValueError when the ERROR or MISSING node covers a value, a comment or a quote."""
+    found = [node]
+    while found:
+        part = found.pop()
+        kind = part.type
+        if kind in _STRINGS or kind in _NUMBERS or kind in _TEXT or "comment" in kind or "string" in kind:
+            raise ValueError(f"the grammar cannot read a {kind}")
+        if not part.child_count and any(q in (part.text or b"").decode("utf-8", "replace") + kind for q in "\"'`"):
+            raise ValueError("the grammar cannot read a quote")
+        found += part.children
 
 
 def _secret_values(stream: list[tuple]) -> set[int]:
-    """The literals in the code's stream that are a secret's value (see above), by index."""
+    """The values in the code's stream, literals and numbers, that are a secret's value (see above), by index."""
 
     def kind(j: int) -> str:
         return stream[j][0] if 0 <= j < len(stream) else ""
@@ -1406,7 +1693,7 @@ def _secret_values(stream: list[tuple]) -> set[int]:
     def op(j: int, *words: str) -> bool:
         return kind(j) == "op" and word(j) in words
 
-    def key(j: int) -> bool:  # a name, or a literal that names a key, that is secret
+    def key(j: int) -> bool:  # a name, or a string literal that names a key, that is secret
         named = kind(j) == "name" or kind(j) == "literal" and _KEY_TEXT.fullmatch(word(j)) is not None
         return named and _secret(word(j))
 
@@ -1439,44 +1726,48 @@ def _secret_values(stream: list[tuple]) -> set[int]:
             j -= 1
         return last is not None and key(last) or colon is not None and key(colon - 1)
 
-    found: set[int] = set()
-    for i in range(len(stream)):
-        if kind(i) != "literal" or i in found:
-            continue
+    def call(j: int) -> bool:  # whether the `(` at j is a call's, not a grouping one
+        return kind(j - 1) in ("name", "literal") or op(j - 1, ")", "]")
+
+    def follows_secret(i: int) -> bool:  # whether the value at i is that of a secret key
         k = i - 1
-        while op(k, "(") and not (kind(k - 1) in ("name", "literal") or op(k - 1, ")", "]")):
+        while op(k, "(") and not call(k):
             k -= 1  # a grouping parenthesis, not a call's
         separator = word(k) if kind(k) in ("op", "name") else ""
         if kind(k) == "op" and (separator == "=>" or separator.endswith("=") and separator not in _COMPARISONS):
-            secret = target(k)
-        elif op(k, ":"):
+            return target(k)
+        if op(k, ":"):
             j = k - 1 - op(k - 1, "?")
-            secret = key(brackets[j] + 1 if op(j, "]") and j in brackets else j)
-        elif op(k, *_DEFAULTS) or kind(k) == "name" and separator == "or":
+            return key(brackets[j] + 1 if op(j, "]") and j in brackets else j)
+        if op(k, *_DEFAULTS) or kind(k) == "name" and separator == "or":
             j = k - 1  # a default for a secret key, or for a read or call of one: its name or first argument
-            secret = key(j) if j not in brackets else key(brackets[j] - 1) or key(brackets[j] + 1)
-        elif op(k, ",") or kind(k) == "name" and separator == "to":
-            secret = kind(k - 1) == "literal" and key(k - 1)
-        else:
-            secret = False
-        j = i
-        while secret:
-            found.add(j)
-            if kind(j + 1) == "literal":
-                j += 1
-            elif op(j + 1, "+") and kind(j + 2) == "literal":
-                j += 2
-            else:
-                break
+            return key(j) if j not in brackets else key(brackets[j] - 1) or key(brackets[j] + 1)
+        if op(k, ",") or kind(k) == "name" and separator == "to":
+            return kind(k - 1) == "literal" and key(k - 1)
+        return False
+
+    found: set[int] = set()
+    for i in range(len(stream)):
+        if kind(i) in _VALUES and i not in found and follows_secret(i):
+            j = i
+            while True:
+                found.add(j)
+                if kind(j + 1) in _VALUES:
+                    j += 1
+                elif op(j + 1, "+") and kind(j + 2) in _VALUES:
+                    j += 2
+                else:
+                    break
     return found
 
 
 # --- Secrets in configuration files -------------------------------------------------------------------------
 
 
-def _yaml_edits(text: str) -> list[tuple[int, int, str]]:
+def _yaml_edits(text: str, commands: bool = False) -> list[tuple[int, int, str]]:
     """What YAML is blanked by, document by document: a Kubernetes `Secret` document whole, its lines left
-    empty, and in any other, every scalar under a secret key (_yaml_document)."""
+    empty, and in any other, every scalar under a secret key (_yaml_document). In a step file (`commands`) a
+    scalar is a shell's command, whose `#` comments are blanked too (_text_comment_edits)."""
     lines = _lines(text)
     edits: list[tuple[int, int, str]] = []
     marks = [k for k, (start, end) in enumerate(lines) if _DOCUMENT.match(text, start, end)]
@@ -1487,36 +1778,53 @@ def _yaml_edits(text: str) -> list[tuple[int, int, str]]:
         if any(_KUBERNETES_SECRET.match(text, start, end) for start, end in document):
             edits += [(start, end, "") for start, end in document]
         else:
-            edits += _yaml_document(text, document)
+            edits += _yaml_document(text, document, commands)
     return edits
 
 
-def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, int, str]]:
-    """What a YAML document is blanked by: under a secret key (_secret) every scalar is `""` but the keys of
-    the mappings it holds, block or flow, and every line of a block scalar; in a mapping whose `name` names a
-    secret key, so is its `value`, either order. Every other scalar, key and comment is blanked as text. The
-    reading forgives what is not YAML (a Helm template's `{{ ... }}` reads as flow mappings): a bracket closes
-    whichever is open, and a quote never closed runs to the document's end."""
+def _yaml_document(text: str, lines: list[tuple[int, int]], commands: bool = False) -> list[tuple[int, int, str]]:
+    """What a YAML document is blanked by: under a secret key (_secret) every scalar is `""` but the keys of the
+    mappings it holds, block or flow, and every line of a block scalar; in a mapping whose `name` names a secret
+    key, so is its `value`, either order; in a sequence, the item after a flag naming a secret key
+    (`["--password", "x"]`, _secret_flag) and the password of the item after `-u` or `--user` and the value of a
+    `KEY=value` item (_item_edits); and in a mapping whose `kind` is `Secret` (a Kubernetes Secret inside a
+    `List`'s items, at any depth), every scalar, either order. Every other scalar and key is blanked as text, and
+    a comment to its marker. The reading forgives what is not YAML (a Helm template's `{{ ... }}` reads as flow mappings): a
+    bracket closes whichever is open, and a quote never closed runs to the document's end."""
     edits: list[tuple[int, int, str]] = []
     if not lines:
         return edits
+    spans: list[tuple[int, int]] = []  # every value's span, for a mapping found to be a Secret when it closes
     starts = [start for start, _ in lines]
     stop = lines[-1][1]
     # The open block nodes, innermost last: a `map` (its keys' column, whether its values are secret, whether
     # its last key's value is the more indented lines below and secret, whether its `name` names a secret key,
-    # its `value`'s spans until that is known), a `seq` (its `-` column), and a `scalar` or `block` scalar
-    # whose more indented lines go on (the column of its key or `-`).
+    # its `value`'s spans until that is known, where its values' spans start, whether it is a Secret), a `seq`
+    # (its `-` column, its last item's text), and a `scalar` or `block` scalar whose more indented lines go on
+    # (the column of its key or `-`).
     stack: list[dict] = []
 
-    def put(start: int, end: int, secret: bool, mapping: dict | None = None) -> None:
+    def put(start: int, end: int, secret: bool, mapping: dict | None = None, value: bool = True) -> None:
+        if value and start < end:
+            spans.append((start, end))
         if mapping is not None:  # a `value` before its mapping's `name` is known
             mapping["values"].append((start, end))
+        elif secret and start < end:
+            edits.append((start, end, '""'))
         elif start < end:
-            edits.extend([(start, end, '""')] if secret else _text_edits(text, start, end))
+            edits.extend(
+                _text_edits(text, start, end) + (_text_comment_edits("", text, start, end) if commands else [])
+            )
+
+    def note(start: int, end: int) -> None:  # a comment
+        edits.extend(_comment_edits(text, start, end))
 
     def close(entry: dict) -> None:
         for start, end in entry.get("values", ()):
-            put(start, end, entry["named"])
+            put(start, end, entry["named"], value=False)
+        if entry.get("kubernetes"):  # a Secret: every value in it, those already blanked set aside
+            edits.extend((start, end, '""') for start, end in spans[entry["first"] :])
+            del spans[entry["first"] :]
 
     def inner(top: dict | None) -> bool:  # whether a node inside `top` is secret
         return top is not None and (top["secret"] if top.get("open") is None else top["open"])
@@ -1532,14 +1840,14 @@ def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, i
             return stack[-1]
         entry = {"kind": kind, "column": column, "secret": inner(stack[-1] if stack else None)}
         if kind == "map":
-            entry.update(open=None, named=False, values=[])
+            entry.update(open=None, named=False, values=[], first=len(spans), kubernetes=False)
         stack.append(entry)
         return entry
 
     def comment(start: int, end: int) -> int:  # white space and a comment from `start` on its line: where it ends
         start = _YAML_INDENT.match(text, start, end).end()
         if start < end and _YAML_COMMENT.match(text, start, end):
-            put(start, end, False)
+            note(start, end)
             return end
         return start
 
@@ -1549,7 +1857,7 @@ def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, i
                 p += 1
             elif text[p] == "#":
                 end = lines[bisect_right(starts, p) - 1][1]
-                put(p, end, False)
+                note(p, end)
                 p = end
             else:
                 break
@@ -1566,7 +1874,7 @@ def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, i
         frames: list[dict] = []
         while True:
             if p < stop and text[p] in "[{":
-                mapping = {"named": False, "values": []} if text[p] == "{" else None
+                mapping = {"named": False, "values": [], "first": len(spans)} if text[p] == "{" else None
                 frames.append({"secret": secret, "mapping": mapping, "after": None})
                 p += 1
             p = gap(p)
@@ -1596,9 +1904,12 @@ def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, i
                 put(start, p, secret, mapping)
                 if frame["mapping"] is not None and key == "name" and _secret(text[start:p].strip("\"'")):
                     frame["mapping"]["named"] = True
+                if frame["mapping"] is not None and key == "kind" and text[start:p].strip("\"'") == "Secret":
+                    frame["mapping"]["kubernetes"] = True
                 secret = frame["secret"]
                 continue
-            if text[p] in "[{":  # a collection on its own, or a key
+            if text[p] in "[{":  # a collection on its own, or a key; secret after a flag that names a secret key
+                secret = frame["secret"] or _secret_flag(frame.pop("before", ""))
                 continue
             if text[p] == ":":  # after a collection that is a key
                 frame["after"] = (None, frame["secret"])
@@ -1608,12 +1919,16 @@ def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, i
             colon = _YAML_INDENT.match(text, p, stop).end()
             if colon < stop and text[colon] == ":":
                 key = text[start:p].strip("\"'")
-                put(start, p, False)
+                put(start, p, False, value=False)
                 named = frame["mapping"] is not None and frame["mapping"]["named"]
                 frame["after"] = (key, frame["secret"] or _secret(key) or key == "value" and named)
                 p = colon + 1
-            else:
-                put(start, p, frame["secret"])
+            else:  # an item, secret after a flag that names a secret key
+                before = frame.pop("before", "")
+                put(start, p, frame["secret"] or _secret_flag(before))
+                edits.extend(_item_edits(text, before, start, p))
+                if frame["mapping"] is None:
+                    frame["before"] = text[start:p].strip("\"'")
 
     k = 0
     while k < len(lines):
@@ -1626,7 +1941,7 @@ def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, i
             k += 1
             continue
         if p == end or text[p] == "#":
-            put(p, end, False)
+            note(p, end)
             k += 1
             continue
         if top is not None and top["kind"] == "scalar" and column > top["column"]:  # a plain scalar's next line
@@ -1638,17 +1953,20 @@ def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, i
             continue
         while stack and (stack[-1]["column"] > column or stack[-1]["kind"] in ("scalar", "block")):
             close(stack.pop())
-        owner, secret, mapping, name = None, False, None, None  # what the value on this line belongs to
+        owner, secret, mapping, name, seq = None, False, None, None, None  # what the value on this line belongs to
+        before = ""  # the item before this one, in its sequence
         while item := _YAML_ITEM.match(text, p, end):
             owner = p - start
-            secret = attach(owner, "seq")["secret"]
+            seq = attach(owner, "seq")
+            before = seq.pop("before", "")
+            secret = seq["secret"] or _secret_flag(before)  # an item after a flag that names a secret key
             p = item.end()
         p = _YAML_PROPERTIES.match(text, p, end).end()
         if key := _YAML_KEY.match(text, p, end):
             owner = p - start
             parent = attach(owner, "map")
             name = key["key"].rstrip(" \t").strip("\"'")
-            put(key.start("key"), key.end("key"), False)
+            put(key.start("key"), key.end("key"), False, value=False)
             secret = parent["secret"] or _secret(name) or name == "value" and parent["named"]
             mapping = parent if name == "value" and not secret else None
             parent["open"] = None
@@ -1679,6 +1997,11 @@ def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, i
             stack.append({"kind": "scalar", "column": owner, "secret": secret, "mapping": mapping})
         if name == "name" and text[p] not in "[{" and _secret(text[p:last].strip("\"'")):
             parent["named"] = True
+        if name == "kind" and text[p:last].strip("\"'") == "Secret":
+            parent["kubernetes"] = True
+        if not key and seq is not None and text[p] not in "[{":
+            edits.extend(_item_edits(text, before, p, last))
+            seq["before"] = text[p:last].strip("\"'")
         k = bisect_right(starts, last) - 1  # the line the value ends on, and what follows it there
         after = comment(last, lines[k][1])
         if after < lines[k][1]:  # what a flow collection or a quoted scalar is followed by
@@ -1690,7 +2013,8 @@ def _yaml_document(text: str, lines: list[tuple[int, int]]) -> list[tuple[int, i
 
 
 def _settings_edits(text: str, dialect: str, lists: re.Pattern | None = None) -> list[tuple[int, int, str]]:
-    """What a settings file is blanked by, a setting at a time: a secret key's value, and the rest as text.
+    """What a settings file is blanked by, a setting at a time: a secret key's value, a comment to its marker, and
+    the rest as text.
     `properties`: `key=value`, `key: value` or `key value`, a value going on past a line that ends in an odd
     number of `\\`, comments after `#` or `!`. `env` (`.env.example`): `[export ]KEY=value`, a quoted value
     across lines, a comment after `#`. `ini` (`setup.cfg`, `.gitmodules`): `key = value` or `key: value` under
@@ -1718,7 +2042,8 @@ def _settings_edits(text: str, dialect: str, lists: re.Pattern | None = None) ->
             or not setting
             or not (setting["sep"] or dialect == "properties" and setting.end() > setting.end("key"))
         ):
-            edits += _text_edits(text, start, end)
+            comment = first < end and text[first] in comments and text[first] != "["
+            edits += _comment_edits(text, start, end) if comment else _text_edits(text, start, end)
             k += 1
             continue
         p = last = setting.end()
@@ -1741,15 +2066,17 @@ def _settings_edits(text: str, dialect: str, lists: re.Pattern | None = None) ->
             edits.append((p, last, '""'))
         else:
             edits += _text_edits(text, p, last)
-        edits += _text_edits(text, last, end)
+        edits += _comment_edits(text, last, end)
         k += 1
     return edits
 
 
 def _toml_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, int, str]]:
-    """What TOML is blanked by, a statement at a time: every scalar under a secret key `""`, the key being any
-    part of a `[table]` header's or a dotted key's name, or a key in an inline table (_under), and every other
-    string, comment and line that is not TOML as text."""
+    """What TOML is blanked by, a statement at a time: every scalar under a secret key `""`, the key being any part
+    of a `[table]` header's or a dotted key's name, or a key in an inline table (_under), the array item after a
+    flag that names a secret key (_secret_flag) and the password of the one after `-u` or `--user` and the value
+    of a `KEY=value` item (_item_edits); a comment to its marker, and every other string and line that is not TOML
+    as text."""
     edits: list[tuple[int, int, str]] = []
     n = len(text)
 
@@ -1764,18 +2091,19 @@ def _toml_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, i
         return None
 
     def gap(p: int) -> int:
-        """Past the white space, line ends and comments at p, the comments blanked as text."""
+        """Past the white space, line ends and comments at p, the comments blanked to their markers."""
         while True:
             p = _TOML_GAP.match(text, p).end()
             if not text.startswith("#", p):
                 return p
             found = _LINE_END.search(text, p)
-            edits.extend(_text_edits(text, p, found.start() if found else n))
+            edits.extend(_comment_edits(text, p, found.start() if found else n))
             p = found.start() if found else n
 
     def value(p: int, state: tuple[bool, bool]) -> int:
         """Where the value at p, read in `state`, ends: arrays and inline tables walked, not recursed into."""
         frames: list[tuple[str, tuple[bool, bool]]] = []  # each open array or inline table: its closer, its state
+        before = ""  # the array item before this one: a flag before it names what of it is secret
         while p < n:
             if frames:
                 p = gap(p)
@@ -1783,6 +2111,7 @@ def _toml_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, i
                     break
                 if text[p] == frames[-1][0]:
                     frames.pop()
+                    before = ""
                     p += 1
                     if not frames:
                         return p
@@ -1797,7 +2126,9 @@ def _toml_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, i
                         p += 1  # not TOML: past it
                         continue
                     state, p = keyed[0], gap(keyed[1] + 1)
+            state = (True, True) if _secret_flag(before) else state
             if p < n and text[p] in "[{":
+                before = ""
                 frames.append(("]" if text[p] == "[" else "}", state))
                 p += 1
                 continue
@@ -1811,6 +2142,8 @@ def _toml_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, i
                 edits.append((found.start(), found.end(), '""'))
             elif found[0][0] in "\"'":
                 edits.extend(_text_edits(text, found.start(), found.end()))
+            edits.extend(_item_edits(text, before, found.start(), found.end()))
+            before = found[0].strip("\"'") if frames and frames[-1][0] == "]" else ""
             p = found.end()
             if not frames:
                 return p
@@ -1827,14 +2160,21 @@ def _toml_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, i
         elif (keyed := key(p, table)) and text.startswith("=", keyed[1]):
             p = value(_TOML_SPACE.match(text, keyed[1] + 1).end(), keyed[0])
         found = _LINE_END.search(text, p)  # the rest of the line: a comment, or what is not TOML
-        edits += _text_edits(text, p, found.start() if found else n)
+        rest = (p, found.start() if found else n)
+        edits += (
+            _comment_edits(text, *rest)
+            if text[rest[0] : rest[1]].lstrip(" \t").startswith("#")
+            else _text_edits(text, *rest)
+        )
         p = found.end() if found else n
     return edits
 
 
 def _json_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, int, str]]:
-    """What JSON with comments is blanked by, by its tokens: every value under a secret key `""` (_under), and
-    every other string, value and comment as text."""
+    """What JSON with comments is blanked by, by its tokens: every value under a secret key `""` (_under), the
+    array item after a flag that names a secret key (_secret_flag) and the password of the one after `-u` or
+    `--user` and the value of a `KEY=value` item (_item_edits); a comment to its markers, and every other string
+    and value as text."""
     tokens = [(found.start(), found.end()) for found in _JSON_TOKEN.finditer(text)]
     edits: list[tuple[int, int, str]] = []
     root: tuple[bool, bool] = (False, True)
@@ -1850,29 +2190,41 @@ def _json_edits(text: str, lists: re.Pattern | None = None) -> list[tuple[int, i
                 return word(k) == ":"
         return False
 
+    arrays: list[bool] = []  # whether each open collection is an array
+    before = ""  # the array item before this one: a flag before it names what of it is secret
     for i, (start, end) in enumerate(tokens):
         token = word(i)
         if token in ("{", "["):
+            state, before = (True, True) if _secret_flag(before) else state, ""
             stack.append(state)
+            arrays.append(token == "[")
         elif token in ("}", "]", ","):
             if token != "," and stack:
                 stack.pop()
+                arrays.pop()
+                before = ""
             state = stack[-1] if stack else root  # an array's next item
         elif token == ":" or token.isspace():
             continue
         elif token.startswith(("//", "/*")):
-            edits += _text_edits(text, start, end)
+            edits += _comment_edits(text, start, end)
         elif token.startswith('"') and key(i):
             state = _under(stack[-1] if stack else root, token[1:-1], lists)
         else:
-            edits += [(start, end, '""')] if state[0] else _text_edits(text, start, end)
+            secret = state[0] or _secret_flag(before)
+            edits += (
+                [(start, end, '""')]
+                if secret
+                else _text_edits(text, start, end) + _item_edits(text, before, start, end)
+            )
+            before = token[1:-1] if arrays and arrays[-1] and token.startswith('"') else ""
     return edits
 
 
 def _xml_edits(text: str) -> list[tuple[int, int, str]]:
     """What XML is blanked by, a piece at a time: the text of an element named for a secret and of every element
-    inside it, and the value of an attribute named for one or on such an element; every other text, value and
-    comment as text."""
+    inside it, and the value of an attribute named for one or on such an element; every other text and value as
+    text, and a comment to its markers."""
     edits: list[tuple[int, int, str]] = []
     stack: list[tuple[str, bool]] = []  # each open element: its name, whether it is secret
     open_names: dict[str, int] = {}  # how many of each name are open
@@ -1907,7 +2259,9 @@ def _xml_edits(text: str) -> list[tuple[int, int, str]]:
             if not piece["end"].startswith("/"):
                 stack.append((piece["name"], secret))
                 open_names[piece["name"]] = open_names.get(piece["name"], 0) + 1
-        elif piece[0].startswith("<"):  # a comment, a declaration or instruction, or a `<` that opens nothing
+        elif piece[0].startswith("<!--"):
+            edits += _comment_edits(text, piece.start(), piece.end())
+        elif piece[0].startswith("<"):  # a declaration or instruction, or a `<` that opens nothing
             edits += _text_edits(text, piece.start(), piece.end())
         else:
             content(piece.start(), piece.end(), secret)
@@ -1916,8 +2270,11 @@ def _xml_edits(text: str) -> list[tuple[int, int, str]]:
 
 def _dockerfile_edits(text: str) -> list[tuple[int, int, str]]:
     """What a Dockerfile is blanked by, an instruction at a time, with the lines its escape character continues it
-    onto and its heredocs: in ENV, ARG and LABEL, a secret key's value, whether `KEY=value` or ENV's older
-    `KEY value` (all that follows the key); everything else as text."""
+    onto and its heredocs: in ENV, ARG and LABEL, a secret key's value, whether `KEY=value` or ENV's older `KEY
+    value` (all that follows the key); in an exec form (`CMD ["app", "--password", "x"]`), the argument after a
+    flag that names a secret key (_secret_flag) and the password of the one after `-u` or `--user` and the value
+    of a `KEY=value` item (_item_edits); a comment line to its marker, and everything else as text, a shell
+    command's comments to their markers (_text_comment_edits)."""
     lines = _lines(text)
     escape, k = "\\", 0
     while k < len(lines) and (directive := _DOCKER_DIRECTIVE.match(text, *lines[k])):
@@ -1929,7 +2286,7 @@ def _dockerfile_edits(text: str) -> list[tuple[int, int, str]]:
         start, end = lines[k]
         first = _YAML_INDENT.match(text, start, end).end()
         if first == end or text[first] == "#":
-            edits += _text_edits(text, start, end)
+            edits += _comment_edits(text, start, end)
             k += 1
             continue
         last, continued = k, text[start:end].rstrip(" \t").endswith(escape)
@@ -1945,12 +2302,26 @@ def _dockerfile_edits(text: str) -> list[tuple[int, int, str]]:
                 line = text[slice(*lines[last])]
                 if (line.lstrip("\t") if heredoc[1] else line) == heredoc[3]:
                     break
-            edits += _text_edits(text, lines[body][0] if body < len(lines) else end, lines[last][1])
+            here = (lines[body][0] if body < len(lines) else end, lines[last][1])
+            edits += _text_edits(text, *here) + _text_comment_edits("", text, *here)
         instruction = _DOCKER_INSTRUCTION.match(text, start, end)
         if instruction and instruction[1].upper() in ("ENV", "ARG", "LABEL"):
             edits += _docker_settings(text, instruction.end(), end, escape, instruction[1].upper() == "ENV")
-        else:
-            edits += _text_edits(text, start, end)
+        else:  # a shell's command, whose comments go as theirs do
+            edits += _text_edits(text, start, end) + _text_comment_edits("", text, start, end)
+            if instruction and (array := _DOCKER_EXEC.search(text, instruction.end(), end)):  # its exec form
+                before = ""  # the item before
+                for found in _JSON_TOKEN.finditer(text, array.start() + 1, end):
+                    if found[0] == "]":
+                        break
+                    if found[0].startswith('"'):
+                        secret = _secret_flag(before)
+                        edits += (
+                            [(found.start() + 1, found.end() - 1, "")]
+                            if secret
+                            else _item_edits(text, before, *found.span())
+                        )
+                        before = found[0][1:-1]
         k = last + 1
     return edits
 

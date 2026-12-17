@@ -310,8 +310,10 @@ class ActionSyncTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fake_core = root / "core"
-            (fake_core / "diagram_analysis").mkdir(parents=True)
-            (fake_core / "output_generators").mkdir(parents=True)
+            # Regular packages, so they come before an installed release's on the path.
+            for package in ("diagram_analysis", "output_generators"):
+                (fake_core / package).mkdir(parents=True)
+                (fake_core / package / "__init__.py").write_text("", encoding="utf-8")
             (fake_core / "output_generators" / "rendering.py").write_text(
                 "def project_relations_to_level(*args): return []\n", encoding="utf-8"
             )

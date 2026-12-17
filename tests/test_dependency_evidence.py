@@ -1,6 +1,7 @@
 """Unit tests for dependency_evidence.py: which tracked files count, the manifests and configuration files, secret
 blanking, the statements and picked lines per language, the fit to both of the request's limits and the same bytes
-for the same checkout."""
+for the same checkout. Code is read by its tree-sitter grammar, which the CodeBoarding release the action installs
+brings, so these run with that release installed."""
 
 import json
 import os
@@ -278,7 +279,7 @@ class StatementTests(unittest.TestCase):
                 [16, "require('cjs')"],
                 [17, "import('dyn')"],
                 [18, "import x = require('tsreq');"],
-                [20, 'import data from "./data.json" with { type: "json" };'],
+                [20, 'import data from "./data.json" with { type: "" };'],
             ],
         )
 
@@ -469,7 +470,7 @@ class LinesTests(unittest.TestCase):
             "A.cs": (controller, 3, 8),
             "A.java": (spring + "public Order get() { return null; }\n", 1, 9),
             "A.kt": (spring + "fun get(): Order = TODO()\n", 1, 9),
-            "a.ts": ("@Get('/orders/:id')\n" + "@UseGuards(A)\n" * 10 + "find() {}\n", 1, 12),
+            "a.ts": ("class A {\n@Get('/orders/:id')\n" + "@UseGuards(A)\n" * 10 + "find() {}\n}\n", 2, 13),
             "a.py": ('@router.get("/orders/{id}")\n' + "@cache\n" * 10 + "def get(id):\n    pass\n", 1, 12),
         }
         for name, (text, first, last) in cases.items():
@@ -492,18 +493,15 @@ class LinesTests(unittest.TestCase):
                 expected = [[first, "\n".join(lines[first - 1 : last])], [declaration, lines[declaration - 1]]]
                 self.assertEqual(_lines(name, text), expected)
 
-    def test_decorators_the_file_ends_with_send_their_strings_own_pick(self):
-        self.assertEqual(_lines("a.py", 'x = 1\n@router.get("x")\n'), [[2, '@router.get("x")']])
-        self.assertEqual(_lines("A.java", 'class A {}\n@Path("x")\n'), [[2, '@Path("x")']])
-
     def test_a_pick_never_starts_below_its_own_first_line(self):
         text = '@app.get(\n    "/x",\n    description="""\n' + "    text\n" * 14 + '""",\n)\n' + "@x\n" * 2
         text += "def get():\n    pass\n"
         lines = text.split("\n")
         self.assertEqual(
             _lines("a.py", text),
-            [[1, "\n".join(lines[:7])], [22, "def get():"]],
-            "the docstring's pick, lines 3 to 7, starts with it, not at line 13, 4 lines before its end",
+            [[1, "\n".join([*lines[:3], "    ", "", "", ""])], [22, "def get():"]],
+            "the docstring's pick, lines 3 to 7, starts with it, not at line 13, 4 lines before its end; its words are"
+            " not a shape the service reads, so they are blanked",
         )
 
     def test_a_line_over_2000_characters_is_never_picked_and_its_file_is_left_out(self):
@@ -535,11 +533,11 @@ class LinesTests(unittest.TestCase):
             ),
             "A.cs": (
                 'var c = GetConnectionString("Default") ?? "Server=db;Password=pw;";\n',
-                'var c = GetConnectionString("Default") ?? "Server=db;Password=;";',
+                'var c = GetConnectionString("Default") ?? "Server=";',
             ),
             "Kafka.java": (
                 'String jaas = "a.b.PlainLoginModule required username=\\"u\\" password=\\"pw\\";"; var h = "kafka.internal";\n',
-                'String jaas = "a.b.PlainLoginModule required username=\\"u\\" password=\\"\\";"; var h = "kafka.internal";',
+                'String jaas = ""; var h = "kafka.internal";',
             ),
             "A.kt": (
                 'val dsn = "https://abc123@o1.ingest.sentry.io/42"\n',
@@ -560,6 +558,289 @@ class LinesTests(unittest.TestCase):
         )
         install = "pip install git+https://bot:ghp_x@github.com/acme/tools.git\n"
         self.assertEqual(_statements("ci.sh", install), [[1, "pip install git+https://github.com/acme/tools.git"]])
+
+    def test_the_argument_after_a_secret_flag_and_a_user_flag_s_password_are_blanked_in_text_and_exec_forms(self):
+        # Each line is picked by its address; a Dockerfile's exec form and a shell line are text, not code.
+        cases = {
+            "Dockerfile": (
+                'CMD ["app", "--password", "x", "--api-key=k", "--url", "https://x/y"]\n',
+                'CMD ["app", "--password", "", "--api-key=", "--url", "https://x/y"]',
+            ),
+            "curl.dockerfile": (
+                'CMD ["curl", "--user", "u:p", "https://x/y"]\n',
+                'CMD ["curl", "--user", "u:", "https://x/y"]',
+            ),
+            "ci.sh": (
+                "curl -u bot:pw https://x/y && curl --user=bot:pw https://x/z && curl -ubot:pw https://x/w\n",
+                "curl -u bot: https://x/y && curl --user=bot: https://x/z && curl -ubot: https://x/w",
+            ),
+            "quoted.sh": (
+                "curl -u \"bot:correct horse battery staple\" https://x/y && curl --user 'bot:a b' https://x/z"
+                ' && curl -u"bot:x" https://x/w\n',
+                'curl -u "bot:" https://x/y && curl --user \'bot:\' https://x/z && curl -u"bot:" https://x/w',
+            ),
+            "open.sh": ('curl -u "bot:never closed https://x/y\n', 'curl -u "bot:'),
+        }
+        for name, (text, line) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), [[1, line]])
+
+    def test_a_secret_in_code_is_blanked_by_the_default_whatever_holds_it(self):
+        # Each line is picked by its address. A quoted value is sent only in a shape the service reads, so a secret
+        # is blanked in a nested collection, a constructor, an interpolation or an argument list as anywhere else,
+        # under a secret key or not; an environment variable's name, a key and an address are kept.
+        cases = {
+            "nested.py": (
+                'connect("/db", credentials={"username": "admin", "value": "hunter2"}, opts=("ghp_abc123", {"v": "b"}))\n',
+                'connect("/db", credentials={"username": "", "value": ""}, opts=("", {"v": ""}))',
+            ),
+            "headers.py": (
+                'requests.get("/api/x", headers={"X-API-Key": ["k1", "k2"], "Accept": "json"})\n',
+                'requests.get("/api/x", headers={"X-API-Key": ["", ""], "Accept": ""})',
+            ),
+            "Db.cs": (
+                'Connect("/db", new { Password = new[] { "hunter2" }, Tokens = new List<string> { "t0k" },'
+                ' ApiKey = Environment.GetEnvironmentVariable("API_KEY") });\n',
+                'Connect("/db", new { Password = new[] { "" }, Tokens = new List<string> { "" },'
+                ' ApiKey = Environment.GetEnvironmentVariable("API_KEY") });',
+            ),
+            "Db.java": (
+                'connect("/db", Map.of("password", List.of("hunter2"),'
+                ' "token", Arrays.asList("t0k", System.getenv("API_TOKEN"))));\n',
+                'connect("/db", Map.of("", List.of(""), "", Arrays.asList("", System.getenv("API_TOKEN"))));',
+            ),
+            "Db.kt": (
+                'connect("/db", mapOf("password" to listOf("hunter2"),'
+                ' "token" to mutableListOf("t0k", System.getenv("API_TOKEN"))))\n',
+                'connect("/db", mapOf("password" to listOf(""),'
+                ' "token" to mutableListOf("", System.getenv("API_TOKEN"))))',
+            ),
+            "db.py": (
+                'connect("/db", password=dict(value="hunter2"),'
+                ' token=list(("t0k", getenv("API_TOKEN"))), secret=decode("k3y"))\n',
+                'connect("/db", password=dict(value=""), token=list(("", getenv("API_TOKEN"))), secret=decode(""))',
+            ),
+            "tpl.ts": (
+                'const s = `/db/${connect({password: "hunter2"})}/${user}`;\n',
+                'const s = `/db/${connect({password: ""})}/${user}`;',
+            ),
+            "tpl.js": (
+                'const s = `/db/${connect({url: `/a/${sign({key: "hunter2"})}`})}`;\n',
+                'const s = `/db/${connect({url: `/a/${sign({key: ""})}`})}`;',
+            ),
+            "tpl.py": (
+                "s = f\"/db/{connect(credentials={'value': 'hunter2'})}\"\n",
+                "s = f\"/db/{connect(credentials={'value': ''})}\"",
+            ),
+            "Tpl.kt": ('val s = "/db/${connect(pin = "4711")}"\n', 'val s = "/db/${connect(pin = "")}"'),
+            "Tpl.cs": (
+                'var s = $"/db/{Connect(new { Auth = "Bearer abc" })}";\n',
+                'var s = $"/db/{Connect(new { Auth = "" })}";',
+            ),
+            "run.py": (
+                'subprocess.run(["mysql", "--password", "pw", "--token=t", "--host", "db.internal"])\n',
+                'subprocess.run(["", "", "", "--token=", "", "db.internal"])',
+            ),
+            "curl.py": (
+                'subprocess.run(["curl", "--user", "u:p", "-u", "bot:correct horse", "https://x/y"])\n',
+                'subprocess.run(["", "", "", "", "", "https://x/y"])',
+            ),
+            "env.py": (
+                'docker.run("/img", environment=["DB_PASSWORD=https://x/y", "HOST=db host", "PORT=8080"])\n',
+                'docker.run("/img", environment=["DB_PASSWORD=", "HOST=", "PORT="])',
+            ),
+            "a.ts": (
+                'fetch("/api/x", { secret: { v: "s" }, headers: { "X-API-Key": ["k"] }, mode: "cors" });\n',
+                'fetch("/api/x", { secret: { v: "" }, headers: { "X-API-Key": [""] }, mode: "" });',
+            ),
+        }
+        for name, (text, line) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), [[1, line]])
+
+    def test_a_query_credential_in_an_interpolated_address_is_blanked_as_in_a_plain_one(self):
+        # The address is judged with each interpolation a placeholder, so it is a URL either way.
+        ts = "fetch(`https://api.example.com/${id}?api_key=hunter2`);\nfetch('https://api.example.com/x?api_key=hunter2');\n"
+        py = 'get(f"https://api.example.com/{id}?api_key=hunter2")\nget("https://api.example.com/x?api_key=hunter2")\n'
+        self.assertEqual(
+            _lines("a.ts", ts),
+            [[1, "fetch(`https://api.example.com/${id}?api_key=`);\nfetch('https://api.example.com/x?api_key=');"]],
+        )
+        self.assertEqual(
+            _lines("a.py", py),
+            [[1, 'get(f"https://api.example.com/{id}?api_key=")\nget("https://api.example.com/x?api_key=")']],
+        )
+
+    def test_a_number_under_a_secret_key_is_blanked_and_any_other_number_kept(self):
+        self.assertEqual(
+            _lines("a.py", 'connect("/db/main", password=123456, port=5432)\n'),
+            [[1, 'connect("/db/main", password=, port=5432)']],
+        )
+        cs = 'class A { void F() { Connect("/db/main", new Conn { Password = 123456, Port = 5432 }); } }\n'
+        self.assertEqual(
+            _lines("A.cs", cs),
+            [[1, 'class A { void F() { Connect("/db/main", new Conn { Password = , Port = 5432 }); } }']],
+        )
+
+    def test_a_nested_kotlin_block_comment_is_sent_as_its_markers(self):
+        self.assertEqual(
+            _lines("A.kt", 'fun f() { /* a /* b */ password: hunter2 */ get("/api/x") }\n'),
+            [[1, 'fun f() { /*  /*  */   */ get("/api/x") }']],
+        )
+
+    def test_a_secret_in_a_string_a_number_an_interpolation_and_a_comment_is_blanked_in_every_language(self):
+        cases = {
+            "a.py": (
+                'call("/api/x", token="hunter2", password=4711, key=f"k{n}hunter2", n=8)  # pw: hunter2\n',
+                'call("/api/x", token="", password=, key=f"", n=8)  #  ',
+            ),
+            "a.ts": (
+                'call("/api/x", {token: "hunter2", password: 4711, key: `k${n}hunter2`, n: 8}); /* pw /* hunter2 */\n',
+                'call("/api/x", {token: "", password: , key: ``, n: 8}); /*  /*  */',
+            ),
+            "A.java": (
+                'class A { void f() { call("/api/x", "hunter2", 8); int password = 4711; String key = STR."k\\{n}hunter2";'
+                " /** pw: hunter2 */ } }\n",
+                'class A { void f() { call("/api/x", "", 8); int password = ; String key = STR."\\{n}"; /**   */ } }',
+            ),
+            "A.kt": (
+                'fun f() { call("/api/x", "hunter2", 8); val password = 4711L; val key = "k${n}hunter2";'
+                " /* a /* b */ hunter2 */ }\n",
+                'fun f() { call("/api/x", "", 8); val password = ; val key = ""; /*  /*  */  */ }',
+            ),
+            "A.cs": (
+                'class A { void F() { Call("/api/x", "hunter2", 8); var password = 4711; var key = $"k{n}hunter2";'
+                " /* pw: hunter2 */ } }\n",
+                'class A { void F() { Call("/api/x", "", 8); var password = ; var key = $""; /*   */ } }',
+            ),
+        }
+        for name, (text, sent) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), [[1, sent]])
+
+    def test_code_keeps_only_the_shapes_the_service_reads(self):
+        # Each line is picked by its address.
+        cases = {
+            "kept.py": (
+                'get("https://api.acme.example/v1?key=abc", "kafka.internal:9092", "db:5432", "audit_raw.json",'
+                ' "1.4.0", "io.acme:sdk:1.4", "./src", "GET /orders/{id}", True)\n',
+                'get("https://api.acme.example/v1?key=", "kafka.internal:9092", "db:5432", "audit_raw.json",'
+                ' "1.4.0", "io.acme:sdk:1.4", "./src", "GET /orders/{id}", True)',
+            ),
+            "urls.py": (
+                'urlpatterns = [path("api/", include("orders.reports_urls")), path("x/", include("a_b.c_d"))]\n',
+                'urlpatterns = [path("api/", include("orders.reports_urls")), path("x/", include("a_b.c_d"))]',
+            ),
+            "names.py": (
+                'get("/x", headers={"X-Trace": t}, q=cfg["region"], u=os.environ.get("API_URL"))\n',
+                'get("/x", headers={"X-Trace": t}, q=cfg["region"], u=os.environ.get("API_URL"))',
+            ),
+            "jwt.py": (
+                'get("/x", t="eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c")\n',
+                'get("/x", t="")',
+            ),
+            "tokens.py": (
+                'get("/api/x", pin="4711", hex="9f8e7d6c5b4a39281706", plain="1234", v="v2", w="w")\n',
+                'get("/api/x", pin="", hex="", plain="", v="", w="")',
+            ),
+            "modes.py": (
+                'f = open("out/r.json", "w"); g = os.fdopen(fd, "rb"); h = Path("/x").open(mode="a+"); call("w")\n',
+                'f = open("out/r.json", "w"); g = os.fdopen(fd, "rb"); h = Path("/x").open(mode="a+"); call("")',
+            ),
+            "modes.js": (
+                'fs.openSync("/tmp/x", "a+"); fs.writeFileSync("/tmp/y", data, "utf8");\n',
+                'fs.openSync("/tmp/x", "a+"); fs.writeFileSync("/tmp/y", data, "");',
+            ),
+            "Ctl.java": (
+                '@KafkaListener(topics = "orders", groupId = "billing") void on(String m) { send("/x", "orders"); }\n',
+                '@KafkaListener(topics = "orders", groupId = "billing") void on(String m) { send("/x", ""); }',
+            ),
+        }
+        for name, (text, line) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), [[1, line]])
+
+    def test_a_word_anywhere_inside_a_decorator_s_call_is_kept_and_nowhere_else(self):
+        # Each line is picked by its decorator or address.
+        cases = {
+            "a.py": (
+                '@router.get(route_for("status"), tags=[tag("orders")])\ndef status():\n    return call("word")\n',
+                [[1, '@router.get(route_for("status"), tags=[tag("orders")])\ndef status():']],
+            ),
+            "a.ts": (
+                "@Controller(prefix('orders'))\nexport class C {\n  @Get(join('a', 'b')) f() { return g('/x', 'w'); }\n}\n",
+                [
+                    [
+                        1,
+                        "@Controller(prefix('orders'))\nexport class C {\n  @Get(join('a', 'b')) f() { return g('/x', ''); }",
+                    ]
+                ],
+            ),
+            "A.java": (
+                '@KafkaListener(topics = Topics.of("orders"))\nvoid on() { send("/x", wrap("orders")); }\n',
+                [[1, '@KafkaListener(topics = Topics.of("orders"))\nvoid on() { send("/x", wrap("")); }']],
+            ),
+            "A.cs": (
+                '[Route(Prefix("items"))]\npublic class C { void F() { Call("/x", Inner("w")); } }\n',
+                [[1, '[Route(Prefix("items"))]\npublic class C { void F() { Call("/x", Inner("")); } }']],
+            ),
+        }
+        for name, (text, expected) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), expected)
+
+    def test_a_comment_in_a_file_read_as_text_is_sent_as_its_marker_by_its_format_s_syntax(self):
+        # `#` at a line's start or after white space and outside quotes in shell, steps and requirements; `//` and
+        # `/* */` outside strings in Groovy and Kotlin script. A `#` in a URL or a quoted string is no comment.
+        self.assertEqual(
+            dependency_evidence.blank_secrets(
+                "requirements.txt", "# Pins for acme==1.0\nrequests==2.31  # pinned\ngit+https://x/y#egg=z\n"
+            ),
+            "#   \nrequests==2.31  # \ngit+https://x/y#egg=z\n",
+        )
+        gradle = (
+            "// top\nplugins { id 'java' } /* a\n b */\n"
+            "repositories { maven { url \"https://x/y//z\" } } // tail\ndef s = 'a // b'\n"
+        )
+        self.assertEqual(
+            dependency_evidence.blank_secrets("build.gradle.kts", gradle),
+            "// \nplugins { id 'java' } /* \n  */\n"
+            "repositories { maven { url \"https://x/y//z\" } } // \ndef s = 'a // b'\n",
+        )
+        self.assertEqual(
+            _lines("Jenkinsfile", "pipeline { // c\n  stage('x') { sh 'curl https://a.example/x # q' } /* d */\n}\n"),
+            [[2, "  stage('x') { sh 'curl https://a.example/x # q' } /*  */"]],
+        )
+        workflow = (
+            "on: push\njobs:\n  a:\n    steps:\n      - run: curl https://a.example/#f # c2\n      - run: |\n"
+            "          curl -fsS https://b.example/x  # c3\n          echo \"# no\" '#x' ${#v} https://c.example/z\n"
+        )
+        self.assertEqual(
+            _lines(".github/workflows/ci.yml", workflow),
+            [
+                [5, "      - run: curl https://a.example/#f # "],
+                [
+                    7,
+                    "          curl -fsS https://b.example/x  # \n          echo \"# no\" '#x' ${#v} https://c.example/z",
+                ],
+            ],
+        )
+        dockerfile = "RUN curl https://a.example/x \\\n  && pip install y  # why\n"
+        self.assertEqual(
+            _lines("Dockerfile", dockerfile), [[1, "RUN curl https://a.example/x \\\n  && pip install y  # "]]
+        )
+
+    def test_the_code_inside_an_interpolation_is_read_as_code(self):
+        # Each line is picked by its address: the text around an interpolation is judged without it.
+        cases = {
+            "tpl.ts": ("const s = `/db/${host}/x`;\n", "const s = `/db/${host}/x`;"),
+            "tpl.py": ('s = f"https://{host}/api?token={t}"\n', 's = f"https://{host}/api?token={t}"'),
+            "Tpl.cs": ('Call("/api/x", $"Bearer {token} now");\n', 'Call("/api/x", $"{token}");'),
+            "tpl.js": ('fetch("/api/x", `<b class="a">${x}</b>`);\n', 'fetch("/api/x", `${x}`);'),
+        }
+        for name, (text, line) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), [[1, line]])
 
     def test_a_secret_value_is_blanked_in_every_string_literal_form_with_its_quotes_kept(self):
         # Each line is picked by its address; each secret is a secret key's value in one of its language's forms.
@@ -585,7 +866,7 @@ class LinesTests(unittest.TestCase):
                 ),
                 (
                     'get("/api/keys", token=os.environ["TOKEN"])  # password = "pw"',
-                    'get("/api/keys", token=os.environ["TOKEN"])  # password = ""',
+                    'get("/api/keys", token=os.environ["TOKEN"])  #   ',
                 ),
             ],
             "a.ts": [
@@ -605,7 +886,7 @@ class LinesTests(unittest.TestCase):
                 ('String password = "pw"; var url = "/db/main";', 'String password = ""; var url = "/db/main";'),
                 (
                     'var m = Map.of("password", "pw", "url", "/db/main");',
-                    'var m = Map.of("password", "", "url", "/db/main");',
+                    'var m = Map.of("", "", "", "/db/main");',
                 ),
                 (
                     '@Value("${db.password}") String p; var url = "/db/main";',
@@ -629,8 +910,8 @@ class LinesTests(unittest.TestCase):
                     'public string ApiKey { get; set; } = ""; var url = "/db/main";',
                 ),
                 (
-                    'public string Secret => @"s"; var url = "/db/main";',
-                    'public string Secret => @""; var url = "/db/main";',
+                    'class A { public string Secret => @"s"; string url = "/db/main"; }',
+                    'class A { public string Secret => @""; string url = "/db/main"; }',
                 ),
                 (
                     'Connect("/db/main", password: $"p{x}", token: $@"t", sig: """raw""");',
@@ -638,7 +919,7 @@ class LinesTests(unittest.TestCase):
                 ),
                 (
                     'var d = new Dictionary<string, string> { { "Password", "pw" }, { "Url", "/db/main" } };',
-                    'var d = new Dictionary<string, string> { { "Password", "" }, { "Url", "/db/main" } };',
+                    'var d = new Dictionary<string, string> { { "", "" }, { "", "/db/main" } };',
                 ),
             ],
             "Dockerfile": [
@@ -741,6 +1022,15 @@ class LinesTests(unittest.TestCase):
         self.assertEqual(_lines("route.mjs", "export const GET = 1;\n"), [[1, "export const GET = 1;"]])
         self.assertEqual(_lines("A.java", "class A { public void GET() {} }\n"), [])
 
+    def test_route_handlers_exported_from_a_destructured_binding(self):
+        # Next.js with Auth.js: the handlers are a destructured binding of what an import gives.
+        text = "import { handlers } from '@/auth';\n\n\n\n\n\n\nexport const { GET, POST } = handlers;\n"
+        self.assertEqual(
+            _lines("app/api/auth/[...nextauth]/route.ts", text),
+            [[1, "import { handlers } from '@/auth';"], [8, "export const { GET, POST } = handlers;"]],
+        )
+        self.assertEqual(_lines("route.ts", "const { GET } = handlers;\n"), [])
+
     def test_a_pick_runs_from_its_innermost_bracket_until_its_brackets_close_and_holds_at_most_five_lines(self):
         text = "r = httpx.post(\n    url,\n    '/api/orders',\n    json=body,\n)\n"
         self.assertEqual(
@@ -791,7 +1081,9 @@ class LinesTests(unittest.TestCase):
         )
         script = "#!/bin/sh\n# Pushes the image.\ndocker push a/b # the image\necho a#image\n"
         self.assertEqual(
-            _lines("release.sh", script), [[3, "docker push a/b # the image\necho a#image"]], "nothing in a comment"
+            _lines("release.sh", script),
+            [[3, "docker push a/b #  \necho a#image"]],
+            "nothing in a comment, and a comment is sent as its marker",
         )
         self.assertEqual(
             _lines(".github/workflows/r.yml", "on:\n  workflow_call:\n"),
@@ -799,14 +1091,29 @@ class LinesTests(unittest.TestCase):
             "a reusable workflow",
         )
 
-    def test_code_that_python_cannot_tokenize_sends_its_statements_and_is_left_out(self):
-        root = _checkout(
-            {"broken.py": 'import a\nx = """\n/api/never closed\n', "ok.py": "u = '/api/x'\n"}, Path(self._tmp())
-        )
-        evidence = dependency_evidence.collect(root)
-        self.assertEqual(evidence["statements"], {"broken.py": [[1, "import a"]]})
+    def test_code_its_grammar_cannot_read_sends_nothing_and_is_left_out(self):
+        # A string its line never closes, and a decorator the file ends with, are an error covering a value: there
+        # the grammar cannot tell code from text.
+        files = {
+            "broken.py": 'import a\nx = """\n/api/never closed\n',
+            "Dangling.java": 'class A {}\n@Path("/x")\n',
+            "ok.py": "u = '/api/x'\n",
+        }
+        evidence = dependency_evidence.collect(_checkout(files, Path(self._tmp())))
+        self.assertEqual(evidence["statements"], {})
         self.assertEqual(evidence["lines"], {"ok.py": [[1, "u = '/api/x'"]]})
-        self.assertEqual(evidence["left_out"], ["broken.py"])
+        self.assertCountEqual(evidence["left_out"], ["broken.py", "Dangling.java"])
+        with mock.patch.object(dependency_evidence, "_parser", side_effect=ImportError("no grammars")):
+            evidence = dependency_evidence.collect(_checkout({"ok.py": "import a\nu = '/api/x'\n"}, Path(self._tmp())))
+        self.assertEqual((evidence["statements"], evidence["lines"], evidence["left_out"]), ({}, {}, ["ok.py"]))
+        # Kotlin's grammar comes from the release's loader: where it cannot be had, the loader raises.
+        dependency_evidence._parser.cache_clear()
+        self.addCleanup(dependency_evidence._parser.cache_clear)
+        with mock.patch("infra.tool_registry.kotlin_language", side_effect=RuntimeError("no Kotlin grammar")):
+            evidence = dependency_evidence.collect(
+                _checkout({"A.kt": 'import a.B\nval u = "/api/x"\n'}, Path(self._tmp()))
+            )
+        self.assertEqual((evidence["statements"], evidence["lines"], evidence["left_out"]), ({}, {}, ["A.kt"]))
 
     def _tmp(self) -> str:
         tmp = tempfile.TemporaryDirectory()
@@ -970,7 +1277,7 @@ class BlankSecretsTests(unittest.TestCase):
             "  db:\n"
             "    image: postgres:16\n"
             "    environment:\n"
-            '      POSTGRES_PASSWORD: ""  # dev only\n'
+            '      POSTGRES_PASSWORD: ""  #  \n'
             "      - DB_TOKEN=\n"
             '      - "API_KEY="\n'
             "      DATABASE_URL: postgres://db:5432/app?sslmode=off&password=\n"
@@ -1008,7 +1315,7 @@ class BlankSecretsTests(unittest.TestCase):
         )
         expected = (
             "{\n"
-            '  // "Password": ""\n'
+            "  //  \n"
             '  "ConnectionStrings": {\n'
             '    "Default": "Server=db;User Id=sa;Password=;Encrypt=no",\n'
             '    "Redis": "redis://cache:6379"\n'
@@ -1026,7 +1333,7 @@ class BlankSecretsTests(unittest.TestCase):
         self.assertBlanked(
             ".env.example",
             'SECRET_KEY=changeme\nexport GITHUB_TOKEN="ghp_x"\nORDERS_API_URL=http://orders:8000\n# API_KEY=abc\n',
-            'SECRET_KEY=""\nexport GITHUB_TOKEN=""\nORDERS_API_URL=http://orders:8000\n# API_KEY=\n',
+            'SECRET_KEY=""\nexport GITHUB_TOKEN=""\nORDERS_API_URL=http://orders:8000\n# \n',
         )
         self.assertBlanked(
             "application.properties",
@@ -1063,7 +1370,7 @@ class BlankSecretsTests(unittest.TestCase):
             '    secrets: ["", {b: ""}]\n'
             '    nested: {creds: {password: "", user: y}, list: [1, {token: ""}]}\n'
             "    across: {\n"
-            '      password: "",  # token: \n'
+            '      password: "",  #  \n'
             '      "api_key": "",\n'
             "      host: db.internal,\n"
             "    }\n"
@@ -1095,7 +1402,7 @@ class BlankSecretsTests(unittest.TestCase):
             'password: &pw !!str ""\n'
             "other: *pw\n"
             'api_key: ""\n'
-            "  # c\n"
+            "  # \n"
             'token: ""\n'
             '  ""\n'
             "tokens:\n"
@@ -1137,12 +1444,12 @@ class BlankSecretsTests(unittest.TestCase):
         self.assertBlanked(
             "application.properties",
             "a.password secret1\nb.token=one \\\n  two\nc.url=http://u:p@h/x\n! d.password=x\n",
-            'a.password ""\nb.token=""\n\nc.url=http://h/x\n! d.password=\n',
+            'a.password ""\nb.token=""\n\nc.url=http://h/x\n! \n',
         )
         self.assertBlanked(
             ".env.example",
             "PASSWORD=\"multi\nline\" # c\nTOKEN='single'\nAPI_KEY = spaced # c\nURL=http://x # c\n",
-            'PASSWORD=""\n # c\nTOKEN=""\nAPI_KEY = "" # c\nURL=http://x # c\n',
+            'PASSWORD=""\n # \nTOKEN=""\nAPI_KEY = "" # \nURL=http://x # \n',
         )
 
     def test_text_blanks_every_quoting_and_white_space_around_its_separator(self):
@@ -1188,11 +1495,11 @@ class BlankSecretsTests(unittest.TestCase):
             "[tool.publish]\n"
             'password = ""\n\n'
             'token = ""\n'
-            'api.key = ""  # token=\n'
+            'api.key = ""  # \n'
             'auth = { user = "u", pwd = "", nested = [1, { a = "b" }] }\n'
             'url = "https://pypi.acme.dev/simple"\n'
             "[tool.secrets]\n"
-            'kept = ["",\n  # password=\n  ""]\n'
+            'kept = ["",\n  # \n  ""]\n'
             "[[tool.poetry.source]]\n"
             'name = "acme"\n'
         )
@@ -1210,7 +1517,7 @@ class BlankSecretsTests(unittest.TestCase):
             "[metadata]\nname = api\n"
             "[options]\ninstall_requires =\n    tokenizers==0.15\n    pyjwt\n"
             "[options.extras_require]\nsecrets = keyring\n"
-            '[upload]\npassword = ""\n\nrepository: https://upload.pypi.org\n; token=\n'
+            '[upload]\npassword = ""\n\nrepository: https://upload.pypi.org\n; \n'
         )
         self.assertBlanked("setup.cfg", text, expected)
         self.assertBlanked(
@@ -1230,7 +1537,7 @@ class BlankSecretsTests(unittest.TestCase):
         )
         expected = (
             "<?xml version='1.0'?>\n"
-            "<project><!-- password= -->\n"
+            "<project><!--  -->\n"
             "  <properties><gpg.passphrase></gpg.passphrase><jjwt.version>0.11</jjwt.version></properties>\n"
             '  <credentials>\n    <user></user>\n    <pw a=""></pw>\n  </credentials>\n'
             '  <server password="" id="y"/><url>https://h/x</url>\n'
@@ -1267,7 +1574,7 @@ class BlankSecretsTests(unittest.TestCase):
             "RUN <<EOF\npassword=x\nENV TOKEN kept\nEOF\n"
         )
         expected = (
-            "# syntax=docker/dockerfile:1\n"
+            "# \n"
             "FROM python:3.12\n"
             "ARG DB_PASSWORD=\n"
             'ARG API_TOKEN=""\n'
@@ -1283,7 +1590,82 @@ class BlankSecretsTests(unittest.TestCase):
         self.assertEqual(dependency_evidence._blanked(text, edits), expected)
         escaped = "# escape=`\nENV TOKEN a` b `\n  c\nENV PASSWORD=x` y\n"
         edits = dependency_evidence._merged(dependency_evidence._dockerfile_edits(escaped))
-        self.assertEqual(dependency_evidence._blanked(escaped, edits), "# escape=`\nENV TOKEN \n\nENV PASSWORD=\n")
+        self.assertEqual(dependency_evidence._blanked(escaped, edits), "# \nENV TOKEN \n\nENV PASSWORD=\n")
+
+    def test_a_kubernetes_secret_inside_a_list_is_blanked_at_any_depth_in_either_order_and_form(self):
+        text = (
+            "apiVersion: v1\nkind: List\nitems:\n"
+            "  - apiVersion: v1\n    kind: Service\n    metadata: {name: orders}\n"
+            "  - apiVersion: v1\n    data:\n      connection: aHVudGVyMg==\n    kind: Secret\n"
+            "    metadata:\n      name: db\n"
+            '  - {apiVersion: v1, data: {connection: aHVu}, kind: "Secret"}\n'
+            "  - apiVersion: v1\n    kind: List\n    items:\n"
+            '      - kind: Secret\n        stringData: {url: "postgres://db"}\n'
+            "  - kind: ConfigMap\n    data: {url: http://orders}\n"
+        )
+        expected = (
+            "apiVersion: v1\nkind: List\nitems:\n"
+            "  - apiVersion: v1\n    kind: Service\n    metadata: {name: orders}\n"
+            '  - apiVersion: ""\n    data:\n      connection: ""\n    kind: ""\n'
+            '    metadata:\n      name: ""\n'
+            '  - {apiVersion: "", data: {connection: ""}, kind: ""}\n'
+            "  - apiVersion: v1\n    kind: List\n    items:\n"
+            '      - kind: ""\n        stringData: {url: ""}\n'
+            "  - kind: ConfigMap\n    data: {url: http://orders}\n"
+        )
+        self.assertBlanked("k8s/list.yaml", text, expected)
+
+    def test_the_item_after_a_flag_naming_a_secret_is_blanked_in_every_sequence(self):
+        text = (
+            "services:\n  db:\n"
+            '    command: ["--password", "x", "--host", "h", "--token=t", "-api-key", [k], after]\n'
+            "    entrypoint:\n      - mysqld\n      - --password\n      - hunter2\n      - --port\n      - '3306'\n"
+        )
+        expected = (
+            "services:\n  db:\n"
+            '    command: ["--password", "", "--host", "h", "--token=", "-api-key", [""], after]\n'
+            "    entrypoint:\n      - mysqld\n      - --password\n      - \"\"\n      - --port\n      - '3306'\n"
+        )
+        self.assertBlanked("compose.yaml", text, expected)
+        self.assertBlanked(
+            "compose.yaml",
+            'a:\n  command: ["curl", "--user", "u:p"]\n  entrypoint:\n    - curl\n    - -u\n    - "bot:pw"\n',
+            'a:\n  command: ["curl", "--user", "u:"]\n  entrypoint:\n    - curl\n    - -u\n    - "bot:"\n',
+        )
+        self.assertBlanked(
+            "appsettings.json",
+            '{"Args": ["--password", "x", "--host", "h", "--token", ["y"], "z"], "Flag": "--password", "B": "b"}',
+            '{"Args": ["--password", "", "--host", "h", "--token", [""], "z"], "Flag": "--password", "B": "b"}',
+        )
+        self.assertBlanked(
+            "pyproject.toml",
+            'args = ["--password", "x", "--host", "h", "-api-key", ["y"], "z"]\nflag = "--token"\nb = "b"\n',
+            'args = ["--password", "", "--host", "h", "-api-key", [""], "z"]\nflag = "--token"\nb = "b"\n',
+        )
+
+    def test_a_string_item_or_env_line_that_is_only_a_secret_key_and_its_value_has_all_of_the_value_blanked(self):
+        text = (
+            "services:\n  db:\n    environment:\n      - POSTGRES_PASSWORD=correct horse battery staple\n"
+            '      - "API_TOKEN=a b c"\n      - \'SECRET=x y\'\n      - HOST=db host\n      - PASSWORD="q r"\n'
+            "    labels: [API_KEY=a b, z]\n    command: TOKEN=abc curl https://x/y\n"
+        )
+        expected = (
+            "services:\n  db:\n    environment:\n      - POSTGRES_PASSWORD=\n"
+            '      - "API_TOKEN="\n      - \'SECRET=\'\n      - HOST=db host\n      - PASSWORD=""\n'
+            "    labels: [API_KEY=, z]\n    command: TOKEN= curl https://x/y\n"
+        )
+        self.assertBlanked("compose.yaml", text, expected)  # a command keeps all but the value's first word
+        self.assertBlanked("a.json", '{"Env": ["DB_PASSWORD=a b", "X=y z"]}', '{"Env": ["DB_PASSWORD=", "X=y z"]}')
+        self.assertBlanked(
+            "CNAME", "DB_PASSWORD=correct horse\nHOST=a b\nrun TOKEN=x y\n", "DB_PASSWORD=\nHOST=a b\nrun TOKEN= y\n"
+        )
+
+    def test_the_password_of_a_user_flag_is_blanked_and_its_user_kept(self):
+        text = "curl -u bot:pw https://h\ncurl --user=bot:pw x\ncurl -ubot:pw\ncurl -u 'bot:p'\ncurl --user bot https://x\n"
+        expected = (
+            "curl -u bot: https://h\ncurl --user=bot: x\ncurl -ubot:\ncurl -u 'bot:'\ncurl --user bot https://x\n"
+        )
+        self.assertBlanked("CNAME", text, expected)
 
     def test_a_key_is_secret_by_the_word_list_lower_cased_without_separators(self):
         secret = ["DB_PASSWORD", "passwd", "MYSQL_PWD", "client-secret", "AccessToken", "aws.credentials"]
@@ -1340,7 +1722,7 @@ class BlankSecretsTests(unittest.TestCase):
         expected = (
             "spec:\n  containers:\n    - name: api\n      env:\n"
             '        - name: DB_PASSWORD\n          value: ""\n'
-            '        - name: "STRIPE_KEY"\n          # the key\n          value: ""\n'
+            '        - name: "STRIPE_KEY"\n          #  \n          value: ""\n'
             "        - name: ORDERS_URL\n          value: http://orders\n"
             '        - name: API_TOKEN\n          valueFrom:\n            configMapKeyRef: {name: c, key: ""}\n'
             "        - name: NEXT\n          value: kept\n"
@@ -1384,6 +1766,10 @@ class BlankSecretsTests(unittest.TestCase):
             "pom.xml": "<password>" + "<a>" * (size // 3),
             "tags.xml": "<a " + "b='c' " * (size // 6),
             "package-lock.json": '{"a": "' + "Bearer x " * (size // 9) + '"}',
+            "argv.yaml": "a:\n" + "  - --password\n" * (size // 15) + "b: [" + '"--token", ' * (size // 11) + "]",
+            "secrets.yaml": "items:\n" + "  - kind: Secret\n    data:\n      a: b\n" * (size // 36),
+            "nested-secrets.yaml": "kind: Secret\n" + "a: {kind: Secret, b: " * (size // 21),
+            "argv.json": "[" + '"--token", ' * (size // 11) + "]",
         }
         for name, text in cases.items():
             with self.subTest(name):
