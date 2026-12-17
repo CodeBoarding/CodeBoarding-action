@@ -233,8 +233,10 @@ handler's export, or in a step file a URL or `uses`, `curl`, `git`, `docker` and
 lines that open and close its call (five at most), or with its whole run of decorators and their
 declaration (twelve at most). A line over 2,000 characters is never sent. Every configuration file,
 statement and line is sent with its secrets blanked: the value of every key named like a password,
-secret, token, key, credential or signature (a Kubernetes env `value:` under such a `name:` too), the
-userinfo of every URL (`user:password@`, a DSN's key) and every bearer token. A `.env` file, or any
+secret, token, key, credential or signature (a Kubernetes env `value:` under such a `name:` too),
+however the file writes it (every string literal form of its language, YAML block or flow collections,
+any white space around `=` or `:`), the userinfo of every URL (`user:password@`, a DSN's key) and every
+bearer token. A `.env` file, or any
 `.env.*` but `.env.example`, is never read. Vendored directories and `dist/` are left out, and so is a
 path with a backslash or over 4,096 characters, which the service would refuse. A test path (in a test,
 fixture or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name)

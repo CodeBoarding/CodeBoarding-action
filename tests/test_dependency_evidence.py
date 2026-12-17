@@ -560,6 +560,136 @@ class LinesTests(unittest.TestCase):
         install = "pip install git+https://bot:ghp_x@github.com/acme/tools.git\n"
         self.assertEqual(_statements("ci.sh", install), [[1, "pip install git+https://github.com/acme/tools.git"]])
 
+    def test_a_secret_value_is_blanked_in_every_string_literal_form_with_its_quotes_kept(self):
+        # Each line is picked by its address; each secret is a secret key's value in one of its language's forms.
+        cases = {
+            "a.py": [
+                ('connect("/db/main", password= "hunter2")', 'connect("/db/main", password= "")'),
+                ('connect("/db/main", password="""hunter2""")', 'connect("/db/main", password="""""")'),
+                ("connect(\"/db/main\", password='''hunter2''')", "connect(\"/db/main\", password='''''')"),
+                (
+                    "connect(\"/db/main\", password=r'pw', token=b\"t\", api_key=f\"{x}k\", secret=rb'''s''')",
+                    "connect(\"/db/main\", password=r'', token=b\"\", api_key=f\"\", secret=rb'''''')",
+                ),
+                (
+                    'connect("/db/main", password=("a" "b"), token="a" + "b")',
+                    'connect("/db/main", password=("" ""), token="" + "")',
+                ),
+                ('cfg = {"password": "pw", "url": "/db/main"}', 'cfg = {"password": "", "url": "/db/main"}'),
+                ('api_key: str = "k"; get("/api/keys")', 'api_key: str = ""; get("/api/keys")'),
+                ('os.environ["API_TOKEN"] = "t"; get("/api/keys")', 'os.environ["API_TOKEN"] = ""; get("/api/keys")'),
+                (
+                    'token = os.getenv("API_TOKEN", "dflt") or "other"; get("/api/keys")',
+                    'token = os.getenv("API_TOKEN", "") or ""; get("/api/keys")',
+                ),
+                (
+                    'get("/api/keys", token=os.environ["TOKEN"])  # password = "pw"',
+                    'get("/api/keys", token=os.environ["TOKEN"])  # password = ""',
+                ),
+            ],
+            "a.ts": [
+                ("fetch('/db/main', {password: `hunter2`});", "fetch('/db/main', {password: ``});"),
+                (
+                    "fetch('/db/main', {token: `a${b}c`, \"api-key\": 'k', secret: \"s\"});",
+                    "fetch('/db/main', {token: ``, \"api-key\": '', secret: \"\"});",
+                ),
+                (
+                    "const apiKey: string = process.env.API_KEY ?? 'dflt'; fetch('/api/keys');",
+                    "const apiKey: string = process.env.API_KEY ?? ''; fetch('/api/keys');",
+                ),
+                ("const token = 'k' + `j`; fetch('/api/keys');", "const token = '' + ``; fetch('/api/keys');"),
+                ("headers['X-Api-Key'] = 'k'; fetch('/api/keys');", "headers['X-Api-Key'] = ''; fetch('/api/keys');"),
+            ],
+            "A.java": [
+                ('String password = "pw"; var url = "/db/main";', 'String password = ""; var url = "/db/main";'),
+                (
+                    'var m = Map.of("password", "pw", "url", "/db/main");',
+                    'var m = Map.of("password", "", "url", "/db/main");',
+                ),
+                (
+                    '@Value("${db.password}") String p; var url = "/db/main";',
+                    '@Value("${db.password}") String p; var url = "/db/main";',
+                ),
+            ],
+            "A.kt": [
+                ('val apiKey: String = "k$x"; val url = "/db/main"', 'val apiKey: String = ""; val url = "/db/main"'),
+                (
+                    'val m = mapOf("token" to """raw""", "url" to "/db/main")',
+                    'val m = mapOf("token" to """""", "url" to "/db/main")',
+                ),
+                (
+                    'val t = System.getenv("API_TOKEN") ?: "dflt"; get("/db/main")',
+                    'val t = System.getenv("API_TOKEN") ?: ""; get("/db/main")',
+                ),
+            ],
+            "A.cs": [
+                (
+                    'public string ApiKey { get; set; } = "k"; var url = "/db/main";',
+                    'public string ApiKey { get; set; } = ""; var url = "/db/main";',
+                ),
+                (
+                    'public string Secret => @"s"; var url = "/db/main";',
+                    'public string Secret => @""; var url = "/db/main";',
+                ),
+                (
+                    'Connect("/db/main", password: $"p{x}", token: $@"t", sig: """raw""");',
+                    'Connect("/db/main", password: $"", token: $@"", sig: """""");',
+                ),
+                (
+                    'var d = new Dictionary<string, string> { { "Password", "pw" }, { "Url", "/db/main" } };',
+                    'var d = new Dictionary<string, string> { { "Password", "" }, { "Url", "/db/main" } };',
+                ),
+            ],
+            "Dockerfile": [
+                ("RUN curl --token abc https://x.io/y", "RUN curl --token  https://x.io/y"),
+                ('RUN PASSWORD= "pw" curl https://x.io/y', 'RUN PASSWORD= "" curl https://x.io/y'),
+            ],
+            "Jenkinsfile": [
+                (
+                    "git url: 'https://x.io/r.git', password: \"\"\"pw\"\"\"; def token = '''t'''",
+                    "git url: 'https://x.io/r.git', password: \"\"\"\"\"\"; def token = ''''''",
+                ),
+            ],
+            ".github/workflows/ci.yml": [
+                (
+                    "- uses: acme/act@v1\n  with: {token: abc, repository: o/r}",
+                    '- uses: acme/act@v1\n  with: {token: "", repository: o/r}',
+                ),
+            ],
+        }
+        for name, pairs in cases.items():
+            for text, line in pairs:
+                with self.subTest(name=name, text=text):
+                    self.assertEqual(_lines(name, text + "\n"), [[1, line]])
+
+    def test_a_secret_literal_across_lines_keeps_its_line_ends(self):
+        cases = {
+            "a.py": (
+                'connect(\n  "/db/main",\n  password="""\nhunter2\n  """,\n  timeout=3,\n)\n',
+                'connect(\n  "/db/main",\n  password="""\n\n""",',
+            ),
+            "a.ts": ("fetch('/db/main', {\n  token: `a\n  b`,\n});\n", "fetch('/db/main', {\n  token: `\n`,\n});"),
+            "A.java": (
+                'connect("/db/main",\n  password = """\n    pw\n    """);\n',
+                'connect("/db/main",\n  password = """\n\n""");',
+            ),
+            "A.cs": ('Connect("/db/main",\n  token: @"a\nb");\n', 'Connect("/db/main",\n  token: @"\n");'),
+        }
+        for name, (text, item) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(_lines(name, text), [[1, item]])
+
+    def test_names_reads_and_addresses_beside_a_secret_key_are_kept(self):
+        # Only a literal is a value: a secret key's name, a read of one and a call's arguments are sent as they are.
+        cases = {
+            "a.py": 'token = os.getenv("API_TOKEN"); get("/api/keys")\nget("/api/a", token=read_token("/api/b"))\n',
+            "a.ts": "const key = config['ApiKeys:Stripe']; fetch('/api/keys');\nfetch('/api/token', '/api/b');\n",
+            "A.cs": 'var token = Configuration["Jwt:SigningKey"]; var url = "/api/keys";\n',
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertEqual("\n".join(item for _, item in _lines(name, text)), text.rstrip("\n"))
+
     def test_environment_and_configuration_reads_by_token_never_in_comments_or_strings(self):
         cases = {
             "a.py": (
@@ -799,7 +929,7 @@ class BlankSecretsTests(unittest.TestCase):
             "    image: postgres:16\n"
             "    environment:\n"
             '      POSTGRES_PASSWORD: ""  # dev only\n'
-            '      - DB_TOKEN=""\n'
+            "      - DB_TOKEN=\n"
             '      - "API_KEY="\n'
             "      DATABASE_URL: postgres://db:5432/app?sslmode=off&password=\n"
             "      ORDERS_API_URL: http://orders-api:8000\n"
@@ -836,7 +966,7 @@ class BlankSecretsTests(unittest.TestCase):
         )
         expected = (
             "{\n"
-            '  // "Password": "comment"\n'
+            '  // "Password": ""\n'
             '  "ConnectionStrings": {\n'
             '    "Default": "Server=db;User Id=sa;Password=;Encrypt=no",\n'
             '    "Redis": "redis://cache:6379"\n'
@@ -867,6 +997,137 @@ class BlankSecretsTests(unittest.TestCase):
             '[submodule "tools"]\n\tpath = tools\n\turl = https://github.com/acme/tools.git\n',
         )
         self.assertBlanked("CNAME", "docs.acme.dev\n", "docs.acme.dev\n")
+
+    def test_yaml_flow_collections_under_a_secret_key_or_holding_one(self):
+        text = (
+            "services:\n"
+            "  db:\n"
+            "    environment: {POSTGRES_PASSWORD: hunter2, POSTGRES_USER: app}\n"
+            "    env: [DB_TOKEN=abc, \"API_KEY=def\", 'PLAIN=ok']\n"
+            "    secrets: [a, {b: c}]\n"
+            "    nested: {creds: {password: x, user: y}, list: [1, {token: z}]}\n"
+            "    across: {\n"
+            "      password: hunter2,  # token: t\n"
+            '      "api_key": "k",\n'
+            "      host: db.internal,\n"
+            "    }\n"
+            "    ports: ['5432:5432']\n"
+        )
+        expected = (
+            "services:\n"
+            "  db:\n"
+            '    environment: {POSTGRES_PASSWORD: "", POSTGRES_USER: app}\n'
+            "    env: [DB_TOKEN=, \"API_KEY=\", 'PLAIN=ok']\n"
+            '    secrets: ["", {b: ""}]\n'
+            '    nested: {creds: {password: "", user: y}, list: [1, {token: ""}]}\n'
+            "    across: {\n"
+            '      password: "",  # token: \n'
+            '      "api_key": "",\n'
+            "      host: db.internal,\n"
+            "    }\n"
+            "    ports: ['5432:5432']\n"
+        )
+        self.assertBlanked("compose.yaml", text, expected)
+
+    def test_yaml_anchors_tags_aliases_multi_line_scalars_and_compact_lists(self):
+        text = (
+            "password: &pw !!str hunter2\n"
+            "other: *pw\n"
+            'api_key: "quoted\n'
+            '  across"  # c\n'
+            "token: plain\n"
+            "  continued\n"
+            "tokens:\n"
+            "- one\n"
+            "- two\n"
+            "after: kept\n"
+            "credentials:\n"
+            "  - user: u\n"
+            "    pass: p\n"
+            "  - |\n"
+            "    block\n"
+            "helm: {{ .Values.host }}\n"
+            "secret: {{ .Values.secret | quote }}\n"
+        )
+        expected = (
+            'password: &pw !!str ""\n'
+            "other: *pw\n"
+            'api_key: ""\n'
+            "  # c\n"
+            'token: ""\n'
+            '  ""\n'
+            "tokens:\n"
+            '- ""\n'
+            '- ""\n'
+            "after: kept\n"
+            "credentials:\n"
+            '  - user: ""\n'
+            '    pass: ""\n'
+            "  - |\n"
+            '    ""\n'
+            "helm: {{ .Values.host }}\n"
+            'secret: {{ "" }}\n'
+        )
+        self.assertBlanked("values.yaml", text, expected)
+
+    def test_a_yaml_mapping_named_for_a_secret_blanks_its_value_in_either_order_and_form(self):
+        text = (
+            "env:\n"
+            "  - {name: DB_PASSWORD, value: a}\n"
+            "  - {value: b, name: API_TOKEN}\n"
+            "  - value: c\n"
+            "    name: STRIPE_KEY\n"
+            "  - value: d\n"
+            "    name: ORDERS_URL\n"
+        )
+        expected = (
+            "env:\n"
+            '  - {name: DB_PASSWORD, value: ""}\n'
+            '  - {value: "", name: API_TOKEN}\n'
+            '  - value: ""\n'
+            "    name: STRIPE_KEY\n"
+            "  - value: d\n"
+            "    name: ORDERS_URL\n"
+        )
+        self.assertBlanked("k8s/deploy.yaml", text, expected)
+
+    def test_settings_separators_quotes_and_continued_lines(self):
+        self.assertBlanked(
+            "application.properties",
+            "a.password secret1\nb.token=one \\\n  two\nc.url=http://u:p@h/x\n! d.password=x\n",
+            'a.password ""\nb.token=""\n\nc.url=http://h/x\n! d.password=\n',
+        )
+        self.assertBlanked(
+            ".env.example",
+            "PASSWORD=\"multi\nline\" # c\nTOKEN='single'\nAPI_KEY = spaced # c\nURL=http://x # c\n",
+            'PASSWORD=""\n # c\nTOKEN=""\nAPI_KEY = "" # c\nURL=http://x # c\n',
+        )
+
+    def test_text_blanks_every_quoting_and_white_space_around_its_separator(self):
+        # A shell script or a Dockerfile is text: every quoting, and the white space around `=` and `:`.
+        text = (
+            'PASSWORD= "a b"\n'
+            "TOKEN = 'c'\n"
+            "api_key: `d`\n"
+            'secret = """e\nf"""\n'
+            "sig='''g'''\n"
+            'json=\'{"password": "h", "token":"i"}\'\n'
+            "pwd: j\n"
+            "pass:k\n"
+            "mysql --password l -u root\n"
+        )
+        expected = (
+            'PASSWORD= ""\n'
+            "TOKEN = ''\n"
+            "api_key: ``\n"
+            'secret = """\n"""\n'
+            "sig=''''''\n"
+            'json=\'{"password": "", "token":""}\'\n'
+            "pwd: \n"
+            "pass:k\n"
+            "mysql --password  -u root\n"
+        )
+        self.assertEqual(dependency_evidence.blank_secrets("CNAME", text), expected)
 
     def test_a_key_is_secret_by_the_word_list_lower_cased_without_separators(self):
         secret = ["DB_PASSWORD", "passwd", "MYSQL_PWD", "client-secret", "AccessToken", "aws.credentials"]
@@ -917,7 +1178,7 @@ class BlankSecretsTests(unittest.TestCase):
             '        - name: DB_PASSWORD\n          value: ""\n'
             '        - name: "STRIPE_KEY"\n          # the key\n          value: ""\n'
             "        - name: ORDERS_URL\n          value: http://orders\n"
-            "        - name: API_TOKEN\n          valueFrom:\n            configMapKeyRef: {name: c, key: k}\n"
+            '        - name: API_TOKEN\n          valueFrom:\n            configMapKeyRef: {name: c, key: ""}\n'
             "        - name: NEXT\n          value: kept\n"
         )
         self.assertBlanked("k8s/deploy.yaml", text, expected)
@@ -949,6 +1210,10 @@ class BlankSecretsTests(unittest.TestCase):
             ".env.example": 'TOKEN="' * (size // 7),
             "appsettings.json": '{"a": "' + "Password=x;" * (size // 11) + '"}',
             "CNAME": "://a:b" * (size // 6) + "Bearer " * (size // 7),
+            "nested.yaml": "a: " + "[" * (size // 2) + "\nb: " + "{a: " * (size // 8),
+            "flow.yaml": "password: [" + "a, " * (size // 3) + "]",
+            "quotes.yaml": "a: '" + "''" * (size // 2),
+            "continued.properties": "token=a\\\n" * (size // 9),
         }
         for name, text in cases.items():
             with self.subTest(name):
