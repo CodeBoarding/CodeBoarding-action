@@ -12,9 +12,9 @@ This repo is a GitHub Action with two modes, selected by the `mode` input:
   against a current baseline.
 
 The action is a thin orchestration wrapper, not the analysis engine: the engine
-(`CodeBoarding/CodeBoarding`) is a separate repo checked out at runtime and
-pinned to a release in `action.yml`. `scripts/engine_adapter.py` is the CLI
-adapter into it (no analysis logic lives there). Engine changes reach users only
+(`CodeBoarding/CodeBoarding`) is a separate repo, installed from PyPI at the
+release `action.yml` pins. `scripts/analyze_repository.py` runs its CLI and
+checks the JSON it returns (no analysis logic lives there). Engine changes reach users only
 when that pin is bumped *and* a new action release ships.
 
 ## Bumping the engine pin

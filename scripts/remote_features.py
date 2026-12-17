@@ -95,7 +95,7 @@ MAX_BRIEFING_JSON_BYTES = 32 * 1024 * 1024
 MAX_FILES = 300
 # A file larger than this is sent neither as a changed file's contents nor as source.
 MAX_FILE_BYTES = 300_000
-# Fixed hosts matching closed_functions/llm.py; never supplied by a remote service.
+# Fixed hosts matching licensing-aws remote_analysis/llm.py; never supplied by a remote service.
 PROVIDER_HOSTS = {
     "ollama": "ollama.com",
     "openrouter": "openrouter.ai",
