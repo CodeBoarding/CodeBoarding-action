@@ -1132,7 +1132,11 @@ class BlankSecretsTests(unittest.TestCase):
     def test_a_key_is_secret_by_the_word_list_lower_cased_without_separators(self):
         secret = ["DB_PASSWORD", "passwd", "MYSQL_PWD", "client-secret", "AccessToken", "aws.credentials"]
         secret += ["ApiKeys", "private_key", "Storage.AccountKey", "SIGNING_KEY", "key", "Pass", "sig", "'token'"]
+        # `pass` and `sig` as a word of the key, however it is split.
+        secret += ["SMTP_PASS", "smtpPass", "mail.pass", "REDIS-PASS", "APIPass", "db_pass2", "PASSWORD", "db_pwd"]
+        secret += ["x-sig"]
         kept = ["keyboard", "keys", "passage", "bypass", "signature", "name", "url", "ORDERS_API_URL"]
+        kept += ["PASSPORT_URL", "passportUrl", "compass", "BYPASS_CACHE", "signature_url", "Passenger"]
         for key in secret:
             self.assertTrue(dependency_evidence._secret(key), key)
         for key in kept:

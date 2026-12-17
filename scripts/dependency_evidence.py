@@ -207,8 +207,10 @@ MAX_PICK_LINES = 5
 MAX_RUN_LINES = 12
 # A line longer than this is generated or data: it is never picked.
 MAX_LINE_CHARS = 2000
-# A key is secret when, lower-cased and without `_`, `-` and `.`, it holds one of SECRET_WORDS, ends with
-# SECRET_SUFFIX or is one of SECRET_NAMES (_secret). Its value is blanked before anything is sent.
+# A key is secret when, lower-cased and without `_`, `-` and `.`, it holds one of SECRET_WORDS or ends with
+# SECRET_SUFFIX, or when one of its words (split at any other character and where camelCase turns) is one of
+# SECRET_NAMES, which are too short to find inside a longer word (`bypass`, `passport`, `signature`) (_secret).
+# Its value is blanked before anything is sent.
 SECRET_WORDS = ("password", "passwd", "pwd", "secret", "token", "credential", "apikey", "privatekey", "accountkey")
 SECRET_SUFFIX = "key"
 SECRET_NAMES = ("pass", "sig")
@@ -1056,6 +1058,8 @@ def _exported(word: Callable[[int], str], j: int) -> bool:
 # run has one possessive quantifier, and nothing is matched lazily up to a lookahead.
 
 _UNSEPARATED = str.maketrans("", "", "_-.")
+# A key's words: `SMTP_PASS`, `smtpPass`, `mail.pass` and `APIPass` all end in the word `pass`.
+_KEY_WORD = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 # A URL's userinfo, `user:password@` or a DSN's `key@`, before its host (not an image's `name@sha256:`).
 _USERINFO = re.compile(r"(?<=://)[^\s/?#@\"'\\]*+@(?=[\w.-]++(?::\d++)?+(?![\w.:@-]))")
 # A bearer token, as an Authorization header carries it.
@@ -1120,7 +1124,9 @@ _OPERATOR = frozenset("=+-*/%&|^!<>?:~")
 def _secret(key: str) -> bool:
     """Whether a value under this key is blanked (SECRET_WORDS)."""
     name = key.strip("\"'").lower().translate(_UNSEPARATED)
-    return name.endswith(SECRET_SUFFIX) or name in SECRET_NAMES or any(word in name for word in SECRET_WORDS)
+    if name.endswith(SECRET_SUFFIX) or any(word in name for word in SECRET_WORDS):
+        return True
+    return any(word.lower() in SECRET_NAMES for word in _KEY_WORD.findall(key))
 
 
 def _merged(edits: list[tuple[int, int, str]]) -> list[tuple[int, int, str]]:
