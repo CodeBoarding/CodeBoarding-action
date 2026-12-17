@@ -1,12 +1,18 @@
 """The review comment: the lines the web platform reads, the Flow review's findings and flows, and the
 history it carries from push to push."""
 
+import io
 import json
+import os
 import re
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -295,8 +301,208 @@ class HistoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
             rc.history_command({"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)})
-            self.assertEqual(output.read_text(), "block=\n")
+            self.assertEqual(output.read_text(), "block=\nstale=false\nunreadable=false\nkeep=false\n")
             self.assertEqual(json.loads((Path(tmp) / rc.HISTORY_FILE).read_text()), {})
+
+    def test_a_body_edited_on_github_with_crlf_line_ends_keeps_its_history(self):
+        line = rc.history_line({"push": 2, "head": "c", "findings": [], "flows": []})
+        self.assertEqual(rc.read_history(f"text\r\n{line}\r\n<!-- marker -->")["push"], 2)
+
+
+class ModelTextTests(unittest.TestCase):
+    """The Flow review and the guide are a model's words: nothing in them may act on the comment."""
+
+    def test_html_markdown_and_mentions_in_findings_and_flows_are_inert(self):
+        hostile = finding("x", kind="risk")
+        hostile["title"] = "Ends <!-- here </details> [click](https://evil.example) *bold*"
+        hostile["description"] = "Uses @Autowired; see owner/repo#12 and #7; keep `@Bean <T>` as code"
+        hostile["check"] = "<img src=x onerror=alert(1)>"
+        journeys = [{**JOURNEYS[0], "title": "Flow </details> @octocat"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=[hostile], journeys=journeys)
+        self.assertNotIn("<!-- here", body)
+        self.assertIn("&lt;!-- here &lt;/details&gt; \\[click\\](https://evil.example) \\*bold\\*", body)
+        self.assertNotIn("<img src=x", body)
+        self.assertIn("Uses `@Autowired`; see `owner/repo#12` and `#7`; keep `@Bean <T>` as code", body)
+        self.assertIn("Flow &lt;/details&gt; `@octocat`", body)
+        # Every mention left is inside a code span, or in the hidden lines GitHub does not render.
+        prose = re.sub(r"`[^`]*`|<!--.*?-->", "", body, flags=re.S)
+        self.assertNotRegex(prose, r"(?<![\w/])@[A-Za-z]")
+        # The machine-read lines are whole.
+        self.assertEqual(history_of(body)["findings"][0]["id"], "x")
+        self.assertRegex(
+            body, r"<!-- codeboarding: platform_url=\S+ changed=3 .* risks=1 warnings=0 flows=1 push=1 -->\n$"
+        )
+
+    def test_a_sentence_cut_inside_a_code_span_shows_its_backtick(self):
+        self.assertEqual(rc.first_sentence("Calls `foo(bar) and goes on. Next."), "Calls \\`foo(bar) and goes on.")
+
+    def test_malformed_findings_and_journeys_are_left_out_not_fatal(self):
+        findings = [finding("good"), {"kind": "risk", "title": "no id"}, "text", {"id": "", "title": "empty"}]
+        findings[0]["anchors"].append("not an anchor")
+        findings[0]["anchors"][0]["steps"].append("not a step")
+        journeys = [
+            JOURNEYS[0],
+            {"title": "no id"},
+            "text",
+            {**JOURNEYS[0], "id": "J2", "steps": ["x", {"component": "2"}]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), findings=findings, journeys=journeys)
+        self.assertIn("1 warning to confirm · 2 flows", body)
+        self.assertEqual([f["id"] for f in history_of(body)["findings"]], ["good"])
+        self.assertEqual(
+            rc.advance({}, "a" * 40, {"status": "ok", "findings": [{"title": "no id"}]}, [])["findings"], []
+        )
+
+
+class LengthTests(unittest.TestCase):
+    """GitHub refuses a body over 65,536 characters, which would fail the run."""
+
+    def _long(self, tmp, diagram=None, **kw):
+        findings = [finding(f"r{i}", kind="risk") for i in range(40)] + [finding(f"w{i}") for i in range(40)]
+        for f in findings:
+            f["description"] = "Long words. " * 120
+        journeys = [{**JOURNEYS[0], "id": f"J{i}", "title": f"Flow {i} " + "x" * 300} for i in range(60)]
+        if diagram is None:
+            return build(Path(tmp), findings=findings, journeys=journeys, **kw)
+        with mock.patch.object(rc, "render_mermaid", return_value=(diagram, {})):
+            return build(Path(tmp), findings=findings, journeys=journeys, **kw)
+
+    def test_a_long_review_is_shortened_to_fit_and_says_where_the_rest_is(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = self._long(tmp)
+        self.assertLessEqual(len(body), rc.MAX_BODY)
+        self.assertIn("**40 risks to resolve** · 40 warnings to confirm · 60 flows", body)
+        self.assertIn("…and 30 more risks [in CodeBoarding](", body)
+        self.assertIn("utm_content=more_risks", body)
+        self.assertIn("[57 more flows in CodeBoarding](", body)
+        self.assertIn("```mermaid", body)
+        self.assertEqual(len(history_of(body)["findings"]), 80)
+        self.assertIn(" risks=40 warnings=40 flows=60 push=1 -->", body)
+
+    def test_a_diagram_too_large_to_fit_beside_the_findings_gives_way_to_a_link(self):
+        diagram = "```mermaid\ngraph LR\n" + "    A --> B\n" * 4000 + "```"
+        with tempfile.TemporaryDirectory() as tmp:
+            body = self._long(tmp, diagram=diagram)
+        self.assertLessEqual(len(body), rc.MAX_BODY)
+        self.assertNotIn("```mermaid", body)
+        self.assertIn("The diagram is too large for this comment: [see it in CodeBoarding](", body)
+
+    def test_a_diagram_the_risk_marks_push_past_the_limit_is_drawn_without_them(self):
+        def render(diff, direction, render_depth, risky=frozenset()):
+            return (None, {}) if risky else ("```mermaid\ngraph LR\n    A --> B\n```", {})
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rc, "render_mermaid", side_effect=render):
+            body = build(Path(tmp), findings=[finding("r", kind="risk", component="1")])
+        self.assertIn("A --> B", body)
+        self.assertNotIn("⚠ marks where a risk starts", body)
+
+
+class _Response(io.BytesIO):
+    def __init__(self, payload, link=""):
+        super().__init__(json.dumps(payload).encode())
+        self.headers = {"Link": link}
+
+
+ENV = {"GITHUB_REPOSITORY": "owner/repo", "PR_NUMBER": "605", "COMMENT_HEADER": "cb", "GITHUB_TOKEN": "t"}
+MARKER = "<!-- Sticky Pull Request Commentcb -->"
+
+
+class CommentReadTests(unittest.TestCase):
+    def test_the_bots_first_comment_is_read_across_pages(self):
+        line = rc.history_line({"push": 4, "head": "a", "findings": [], "flows": []})
+        pages = {
+            "first": ([{"user": {"type": "User"}, "body": f"quoting {MARKER}"}], '<https://api/next>; rel="next"'),
+            "https://api/next": (
+                [
+                    {"user": {"type": "Bot"}, "body": f"{line}\n{MARKER}"},
+                    {"user": {"type": "Bot"}, "body": f"duplicate {MARKER}"},
+                ],
+                "",
+            ),
+        }
+        with mock.patch.object(rc, "_get", side_effect=lambda env, url: pages[url if url in pages else "first"]):
+            self.assertEqual(rc.read_comment_history(ENV)["push"], 4)
+
+    def test_a_passing_api_error_is_retried(self):
+        error = urllib.error.HTTPError("u", 502, "bad gateway", {}, None)
+        calls = [error, error, _Response([])]
+
+        def urlopen(request, timeout):
+            item = calls.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        with mock.patch("urllib.request.urlopen", side_effect=urlopen), mock.patch("time.sleep") as sleep:
+            self.assertEqual(rc._get(ENV, "https://api/x"), ([], ""))
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5])
+
+    def test_an_unreadable_comment_is_left_alone_until_the_final_comment_reads_it_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            env = {**ENV, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
+            with mock.patch.object(rc, "_get", side_effect=urllib.error.URLError("down")), mock.patch("time.sleep"):
+                rc.history_command(env)
+            self.assertIn("unreadable=true\nkeep=true\n", output.read_text())
+            earlier = rc.history_line({"push": 2, "head": "a" * 40, "findings": [], "flows": []})
+            with mock.patch.object(rc, "_sticky_body", return_value=f"{earlier}\n{MARKER}"):
+                body = build(Path(tmp), findings=[], HISTORY_UNREADABLE="true", **ENV)
+        self.assertEqual(history_of(body)["push"], 3)
+
+    def test_a_rerun_of_a_commit_the_pull_request_moved_past_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            env = {**ENV, "HEAD_SHA": "a" * 40, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
+            with mock.patch.object(rc, "_get", return_value=({"head": {"sha": "b" * 40}}, "")):
+                rc.history_command(env)
+            self.assertEqual(output.read_text(), "block=\nstale=true\nunreadable=false\nkeep=true\n")
+            with mock.patch.object(rc, "_get", return_value=({"head": {"sha": "a" * 40}}, "")):
+                self.assertFalse(rc.is_stale(env))
+            with mock.patch.object(rc, "_get", side_effect=urllib.error.URLError("down")):
+                self.assertFalse(rc.is_stale(env))
+
+
+class ProgressScriptTests(unittest.TestCase):
+    """update-review-progress.sh edits the same comment while a base is built."""
+
+    def _run(self, tmp, **env):
+        tmp = Path(tmp)
+        fake = tmp / "bin" / "gh"
+        fake.parent.mkdir()
+        fake.write_text(
+            "#!/usr/bin/env bash\n"
+            'echo "$*" >> "$GH_LOG"\n'
+            'if [ "$2" = "--paginate" ]; then printf "User 5\\nBot 7\\nBot 9\\n"; fi\n'
+        )
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        log = tmp / "gh.log"
+        run_env = {
+            **os.environ,
+            "PATH": f"{fake.parent}:{os.environ['PATH']}",
+            "GH_LOG": str(log),
+            "RUNNER_TEMP": str(tmp),
+            "PROGRESS_HEADER": "cb",
+            "PR_NUMBER": "605",
+            "REPOSITORY": "owner/repo",
+            "REVIEW_BASE_SHA": "a" * 40,
+            **env,
+        }
+        subprocess.run(
+            ["bash", str(ROOT / "scripts/action/update-review-progress.sh"), "base"], env=run_env, check=True
+        )
+        return log.read_text() if log.exists() else ""
+
+    def test_it_edits_the_bots_first_comment_and_carries_the_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = self._run(tmp, HISTORY_BLOCK="<!-- codeboarding-history: {} -->")
+        self.assertIn("-X PATCH repos/owner/repo/issues/comments/7 -f body=", log)
+        self.assertIn("<!-- codeboarding-history: {} -->\n<!-- Sticky Pull Request Commentcb -->", log)
+
+    def test_it_leaves_the_comment_alone_when_asked_to_keep_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(self._run(tmp, KEEP_COMMENT="true"), "")
 
 
 if __name__ == "__main__":

@@ -6,6 +6,8 @@
 set -euo pipefail
 step="$1"
 [ -n "${PROGRESS_HEADER:-}" ] && [ -n "${PR_NUMBER:-}" ] && [ -n "${REPOSITORY:-}" ] || exit 0
+# A stale run, or one that could not read the comment's history, leaves the comment as it is.
+[ "${KEEP_COMMENT:-}" != true ] || exit 0
 export GH_HOST="${GH_HOST:-github.com}"
 GH_HOST="${GH_HOST#*://}"
 
@@ -14,9 +16,10 @@ marker="<!-- Sticky Pull Request Comment${PROGRESS_HEADER} -->"
 id_file="${RUNNER_TEMP:?}/codeboarding-progress-comment-${PROGRESS_HEADER}"
 id="$(cat "$id_file" 2>/dev/null || true)"
 if [ -z "$id" ]; then
-  id="$(gh api --paginate "repos/$REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" \
-    --jq ".[] | select((.body // \"\") | contains(\"$marker\")) | .id" |
-    tail -n 1)"
+  # The comment the posting action keeps: the first with the marker, the bot's before anyone else's.
+  ids="$(gh api --paginate "repos/$REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" \
+    --jq ".[] | select((.body // \"\") | contains(\"$marker\")) | \"\(.user.type) \(.id)\"")"
+  id="$({ grep '^Bot ' <<<"$ids" || printf '%s\n' "$ids"; } | head -n 1 | cut -d' ' -f2)"
   [ -n "$id" ] || exit 0
   echo "$id" > "$id_file"
 fi
