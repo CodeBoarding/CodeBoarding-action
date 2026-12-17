@@ -116,7 +116,7 @@ class WebPlatformContractTests(unittest.TestCase):
             body = build(Path(tmp), findings=[], ARTIFACT_URL="https://example.com/artifact")
         status = next(line for line in body.splitlines() if line.startswith("**Status:**"))
         self.assertEqual(status, "**Status:** 3 changed components · no risks found · 1 flow")
-        self.assertIn(f"<sub>Reviewed [`bbbbbbb`]", body)
+        self.assertIn("<sub>Reviewed `bbbbbbb` · ", body)
         self.assertNotIn("actions/runs", body)
         self.assertNotIn("artifact", body.lower().replace("codeboarding", ""))
 
@@ -143,8 +143,9 @@ class FindingsTests(unittest.TestCase):
             body,
         )
         self.assertIn("**1 risk to resolve**", body)
-        digest = "files#diff-" + __import__("hashlib").sha256(b"src/ledger/retry.ts").hexdigest() + "R52"
-        self.assertIn(digest, body)
+        # Every link goes to the platform, the file and line included.
+        self.assertIn("· [`retry.ts:52`](https://app.codeboarding.org/owner/repo/pull/605?finding=double-refund&", body)
+        self.assertNotIn("github.com", body)
 
     def test_the_diagram_marks_the_drawn_component_a_risk_starts_in(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -184,19 +185,18 @@ class HistoryTests(unittest.TestCase):
                     {**JOURNEYS[0], "id": "J2", "title": "Refund settlement"},
                 ],
             )
-        self.assertIn(f"Reviewed [`bbbbbbb`](https://github.com/owner/repo/pull/605/commits/{'b' * 40})", second)
+        self.assertIn("Reviewed `bbbbbbb`", second)
         self.assertIn("🆕 [**Title of double-refund**]", second)
         self.assertIn("<details><summary>✓ Resolved (1)</summary>", second)
         self.assertIn(
-            f"~~Title of rounding~~ · warning · fixed in [`bbbbbbb`](https://github.com/owner/repo/pull/605/commits/{'b' * 40})",
+            "~~Title of rounding~~ · warning · fixed in `bbbbbbb`",
             second,
         )
         self.assertIn("🆕 [**Refund settlement**]", second)
         # Matched by id: a reworded flow is neither new nor gone.
         self.assertIn("- [**Refund retries, reworded**]", second)
         self.assertNotIn("no longer changed", second)
-        self.assertIn("Since [`aaaaaaa`](", second)
-        self.assertIn("): 1 new risk · 1 resolved · 1 new flow · [see only these changes]", second)
+        self.assertIn("Since `aaaaaaa`: 1 new risk · 1 resolved · 1 new flow · [see only these changes]", second)
         self.assertIn(f"range={'a' * 40}..{'b' * 40}", second)
 
     def test_a_flow_whose_id_is_retired_is_no_longer_touched_for_one_push(self):
@@ -240,7 +240,7 @@ class HistoryTests(unittest.TestCase):
             second = build(Path(tmp), findings=[finding("rounding")], status="partial", history=history_of(first))
         self.assertNotIn("Resolved", second)
         self.assertIn("**Not rechecked on this push**", second)
-        self.assertIn("risk · Title of double-refund · first seen in [`aaaaaaa`]", second)
+        self.assertIn("risk · Title of double-refund · first seen in `aaaaaaa`", second)
         self.assertIn("partly reviewed", second)
 
     def test_a_rerun_of_the_same_head_keeps_its_push_and_its_tags(self):
@@ -250,7 +250,7 @@ class HistoryTests(unittest.TestCase):
             again = build(Path(tmp), findings=[finding("double-refund", kind="risk")], history=history_of(second))
         self.assertEqual(history_of(again)["push"], 2)
         self.assertIn("🆕 [**Title of double-refund**]", again)
-        self.assertIn("fixed in [`bbbbbbb`]", again)
+        self.assertIn("fixed in `bbbbbbb`", again)
         self.assertIn(f"range={'a' * 40}..{'b' * 40}", again)
 
     def test_the_history_line_survives_titles_that_would_end_an_html_comment(self):

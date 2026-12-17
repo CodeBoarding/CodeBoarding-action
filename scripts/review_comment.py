@@ -28,7 +28,6 @@ stroke colours. The last line is the machine-readable summary, one line of ``key
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -159,17 +158,6 @@ def platform_link(env: dict, content: str = "", **focus: str) -> str:
     return f"{PLATFORM}/{env['GITHUB_REPOSITORY']}/pull/{env['PR_NUMBER']}?{urlencode(query)}"
 
 
-def line_link(env: dict, anchor: dict) -> str:
-    """The anchor's line in the pull request's Files tab: one diff per file, addressed by its path's
-    SHA-256, R for the head side and L for the base."""
-    digest = hashlib.sha256(anchor["file"].encode()).hexdigest()
-    side = "L" if anchor.get("side") == "base" else "R"
-    server = env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-    return (
-        f"{server}/{env['GITHUB_REPOSITORY']}/pull/{env['PR_NUMBER']}/files#diff-{digest}{side}{anchor.get('line', '')}"
-    )
-
-
 def lead_anchor(finding: dict) -> dict | None:
     anchors = [a for a in finding.get("anchors") or [] if isinstance(a, dict) and a.get("file")]
     origins = [a for a in anchors if a.get("role") == "origin"]
@@ -224,13 +212,12 @@ def line_ref(env: dict, finding: dict) -> str:
     if not anchor:
         return ""
     name = f"{Path(anchor['file']).name}:{anchor['line']}" if anchor.get("line") else Path(anchor["file"]).name
-    return f" · [`{name}`]({line_link(env, anchor)})"
+    return f" · [`{name}`]({finding_link(env, finding, 'line')})"
 
 
-def commit_ref(env: dict, sha: str) -> str:
-    server = env.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
-    url = f"{server}/{env['GITHUB_REPOSITORY']}/pull/{env['PR_NUMBER']}/commits/{sha}"
-    return f"[`{sha[:7]}`]({url})" if sha else "an earlier push"
+def commit_ref(sha: str) -> str:
+    """A commit by name only: every link in the comment goes to the platform."""
+    return f"`{sha[:7]}`" if sha else "an earlier push"
 
 
 def new_tag(entry: dict | None, push: int) -> str:
@@ -270,7 +257,7 @@ def stale_section(env: dict, stale: list) -> list:
         return []
     lines = ["**Not rechecked on this push**", ""]
     lines += [
-        f"- {f.get('kind') or 'finding'} · {one_line(f.get('title'))} · first seen in {commit_ref(env, f.get('first_head', ''))}"
+        f"- {f.get('kind') or 'finding'} · {one_line(f.get('title'))} · first seen in {commit_ref(f.get('first_head', ''))}"
         for f in stale
     ]
     return lines + [""]
@@ -366,7 +353,7 @@ def since_line(env: dict, history: dict) -> str:
     head, prev = history["head"], history["prev_head"]
     if prev and head and prev != head:
         parts.append(f"[see only these changes]({platform_link(env, 'since', range=f'{prev}..{head}')})")
-    return f"Since {commit_ref(env, prev)}: " + (" · ".join(parts) if parts else "nothing new found")
+    return f"Since {commit_ref(prev)}: " + (" · ".join(parts) if parts else "nothing new found")
 
 
 def resolved_section(env: dict, history: dict) -> list:
@@ -375,7 +362,7 @@ def resolved_section(env: dict, history: dict) -> list:
         return []
     lines = [f"<details><summary>✓ Resolved ({len(resolved)})</summary>", ""]
     lines += [
-        f"- ~~{one_line(f.get('title'))}~~ · {f.get('kind')} · fixed in {commit_ref(env, f.get('resolved_head', ''))}"
+        f"- ~~{one_line(f.get('title'))}~~ · {f.get('kind')} · fixed in {commit_ref(f.get('resolved_head', ''))}"
         for f in resolved
     ]
     return lines + ["", "</details>", ""]
@@ -483,7 +470,7 @@ def build(env: dict) -> str:
 
     # The commit this describes, then what changed since the last one. The run and its artifacts are
     # one click away on the check, so the comment leaves them out.
-    footer = [f"Reviewed {commit_ref(env, head)}"] if head else []
+    footer = [f"Reviewed {commit_ref(head)}"] if head else []
     if push > 1:
         footer.append(since_line(env, history))
     footer.append(f"[Open the full review]({platform_link(env, 'footer')})")
