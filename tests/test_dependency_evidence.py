@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -530,7 +531,7 @@ class LinesTests(unittest.TestCase):
             ),
             "a.ts": (
                 'fetch(\'/api/orders\', {\n  headers: { "Authorization": "Bearer abc.def" },\n});\n',
-                'fetch(\'/api/orders\', {\n  headers: { "Authorization": "Bearer " },\n});',
+                'fetch(\'/api/orders\', {\n  headers: { "Authorization": "" },\n});',
             ),
             "A.cs": (
                 'var c = GetConnectionString("Default") ?? "Server=db;Password=pw;";\n',
@@ -546,7 +547,7 @@ class LinesTests(unittest.TestCase):
             ),
             "Dockerfile": (
                 "RUN curl -H 'Authorization: Bearer t0k' https://x/y\n",
-                "RUN curl -H 'Authorization: Bearer ' https://x/y",
+                "RUN curl -H 'Authorization: ' https://x/y",
             ),
         }
         for name, (text, line) in cases.items():
@@ -885,10 +886,51 @@ class ConfigFileTests(unittest.TestCase):
         left_out = ["appsettings.json", "big.yaml", "compose.yaml"]
         self.assertEqual((evidence["manifests"], evidence["left_out"]), ({}, left_out))
 
-    def test_package_manifests_are_sent_as_they_are(self):
-        files = {"package.json": '{"dependencies": {"js-tokens": "^4.0.0"}, "secret": "kept"}\n'}
+    def test_a_manifest_sends_its_packages_as_they_are_and_blanks_its_secrets(self):
+        # A package, version or alias named like a secret (jsonwebtoken, a credentials provider, a secrets manager)
+        # names a package and stays; a setting's secret, a URL's userinfo and nothing else is blanked.
+        files = {
+            "package.json": (
+                '{"name": "web", "dependencies": {"jsonwebtoken": "^9.0.0", "@aws-sdk/credential-providers": "^3.0.0",'
+                ' "tools": "git+https://bot:ghp_x@github.com/acme/tools.git"}, "config": {"apiKey": "k"}}\n'
+            ),
+            "package-lock.json": (
+                '{"packages": {"node_modules/jsonwebtoken": {"version": "9.0.0",'
+                ' "resolved": "https://u:p@npm.acme.dev/jsonwebtoken-9.0.0.tgz"}}}\n'
+            ),
+            "pyproject.toml": (
+                '[project]\nname = "api"\ndependencies = ["tokenizers>=0.15"]\n'
+                '[tool.poetry.dependencies]\nsecretstorage = "^3.3"\n[tool.publish]\npassword = "s3cret"\n'
+            ),
+            "setup.cfg": (
+                "[options]\ninstall_requires =\n    keyring\n[options.extras_require]\nsecrets = keyring\n"
+                "[upload]\npassword = s3cret\n"
+            ),
+            "gradle.properties": "signing.password=s3cret\njjwtVersion=0.11.5\nawsSecretsManagerVersion=2.0\n",
+            "gradle/libs.versions.toml": (
+                '[versions]\njjwt-token = "0.11.5"\n'
+                '[libraries]\nsecrets-manager = { module = "com.amazonaws:aws-secretsmanager", version = "1.0" }\n'
+            ),
+            "pom.xml": (
+                "<project><properties><gpg.passphrase>pp</gpg.passphrase><aws-secretsmanager.version>2.0"
+                "</aws-secretsmanager.version>"
+                "</properties></project>\n"
+            ),
+            "requirements.txt": "--extra-index-url https://user:pw@pypi.acme.dev/simple\ntokenizers==0.15\n",
+            "tsconfig.json": '{"compilerOptions": {"paths": {"@auth/token/*": ["src/token/*"]}}}\n',
+        }
         evidence = dependency_evidence.collect(_checkout(files, self.root))
-        self.assertEqual(evidence["manifests"], files)
+        blanked = {
+            "package.json": files["package.json"].replace("bot:ghp_x@", "").replace('"k"', '""'),
+            "package-lock.json": files["package-lock.json"].replace("u:p@", ""),
+            "pyproject.toml": files["pyproject.toml"].replace('"s3cret"', '""'),
+            "setup.cfg": files["setup.cfg"].replace("s3cret", '""'),
+            "gradle.properties": files["gradle.properties"].replace("s3cret", '""'),
+            "pom.xml": files["pom.xml"].replace(">pp<", "><"),
+            "requirements.txt": files["requirements.txt"].replace("user:pw@", ""),
+        }
+        kept = {name: files[name] for name in ("gradle/libs.versions.toml", "tsconfig.json")}
+        self.assertEqual(evidence["manifests"], {**kept, **blanked})
 
 
 class BlankSecretsTests(unittest.TestCase):
@@ -1129,14 +1171,132 @@ class BlankSecretsTests(unittest.TestCase):
         )
         self.assertEqual(dependency_evidence.blank_secrets("CNAME", text), expected)
 
+    def test_toml_tables_dotted_keys_inline_tables_arrays_and_every_string_form(self):
+        text = (
+            "[tool.publish]\n"
+            'password = """multi\nline"""\n'
+            "token = 'literal'\n"
+            "api.key = 123  # token=abc\n"
+            'auth = { user = "u", pwd = "p", nested = [1, { a = "b" }] }\n'
+            'url = "https://u:p@pypi.acme.dev/simple"\n'
+            "[tool.secrets]\n"
+            'kept = ["a",\n  # password=c\n  "b"]\n'
+            "[[tool.poetry.source]]\n"
+            'name = "acme"\n'
+        )
+        expected = (
+            "[tool.publish]\n"
+            'password = ""\n\n'
+            'token = ""\n'
+            'api.key = ""  # token=\n'
+            'auth = { user = "u", pwd = "", nested = [1, { a = "b" }] }\n'
+            'url = "https://pypi.acme.dev/simple"\n'
+            "[tool.secrets]\n"
+            'kept = ["",\n  # password=\n  ""]\n'
+            "[[tool.poetry.source]]\n"
+            'name = "acme"\n'
+        )
+        self.assertBlanked("pyproject.toml", text, expected)
+        tomllib.loads(dependency_evidence.blank_secrets("pyproject.toml", text))
+
+    def test_ini_sections_and_values_continued_on_deeper_lines(self):
+        text = (
+            "[metadata]\nname = api\n"
+            "[options]\ninstall_requires =\n    tokenizers==0.15\n    pyjwt\n"
+            "[options.extras_require]\nsecrets = keyring\n"
+            "[upload]\npassword = s3cret\n  more\nrepository: https://u:p@upload.pypi.org\n; token=abc\n"
+        )
+        expected = (
+            "[metadata]\nname = api\n"
+            "[options]\ninstall_requires =\n    tokenizers==0.15\n    pyjwt\n"
+            "[options.extras_require]\nsecrets = keyring\n"
+            '[upload]\npassword = ""\n\nrepository: https://upload.pypi.org\n; token=\n'
+        )
+        self.assertBlanked("setup.cfg", text, expected)
+        self.assertBlanked(
+            ".gitmodules", '[submodule "token"]\n\tpath = token\n', '[submodule "token"]\n\tpath = token\n'
+        )
+
+    def test_xml_elements_attributes_cdata_and_comments(self):
+        text = (
+            "<?xml version='1.0'?>\n"
+            "<project><!-- password=c -->\n"
+            "  <properties><gpg.passphrase>pp</gpg.passphrase><jjwt.version>0.11</jjwt.version></properties>\n"
+            '  <credentials>\n    <user>u</user>\n    <pw a="1">p</pw>\n  </credentials>\n'
+            '  <server password="x" id="y"/><url>https://u:p@h/x</url>\n'
+            "  <x><![CDATA[token=abc]]></x><ApiKey><![CDATA[k]]></ApiKey>\n"
+            '  <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="7.0.0" />\n'
+            "</project>\n"
+        )
+        expected = (
+            "<?xml version='1.0'?>\n"
+            "<project><!-- password= -->\n"
+            "  <properties><gpg.passphrase></gpg.passphrase><jjwt.version>0.11</jjwt.version></properties>\n"
+            '  <credentials>\n    <user></user>\n    <pw a=""></pw>\n  </credentials>\n'
+            '  <server password="" id="y"/><url>https://h/x</url>\n'
+            "  <x><![CDATA[token=]]></x><ApiKey><![CDATA[]]></ApiKey>\n"
+            '  <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="7.0.0" />\n'
+            "</project>\n"
+        )
+        self.assertBlanked("Api.csproj", text, expected)
+
+    def test_an_authorization_value_is_blanked_whatever_its_scheme(self):
+        self.assertBlanked(
+            "application.yml",
+            "a: 'Authorization: Basic dXNlcg=='\nb: -H \"Authorization: token ghp_x\"\nc: Bearer eyJ.abc\n"
+            "headers:\n  Authorization: Digest x\n  Proxy-Authorization: Basic y\n",
+            "a: 'Authorization: '\nb: -H \"Authorization: \"\nc: Bearer \n"
+            'headers:\n  Authorization: ""\n  Proxy-Authorization: ""\n',
+        )
+        self.assertBlanked(
+            "appsettings.json", '{"Headers": {"Authorization": "Basic x"}}', '{"Headers": {"Authorization": ""}}'
+        )
+
+    def test_a_dockerfile_blanks_env_arg_and_label_values_in_either_form(self):
+        text = (
+            "# syntax=docker/dockerfile:1\n"
+            "FROM python:3.12\n"
+            "ARG DB_PASSWORD=s3cret\n"
+            'ARG API_TOKEN="a b"\n'
+            "ENV PASSWORD hunter2 and more\n"
+            "ENV SMTP_PASS=x TOKEN='y z' \\\n"
+            "    ORDERS_URL=https://u:p@orders\n"
+            "ENV ORDERS_URL http://orders\n"
+            "LABEL org.opencontainers.image.source=https://github.com/acme/api secret=x\n"
+            'RUN curl -H "Authorization: Basic dXNlcg==" https://acme.dev\n'
+            "RUN <<EOF\npassword=x\nENV TOKEN kept\nEOF\n"
+        )
+        expected = (
+            "# syntax=docker/dockerfile:1\n"
+            "FROM python:3.12\n"
+            "ARG DB_PASSWORD=\n"
+            'ARG API_TOKEN=""\n'
+            "ENV PASSWORD \n"
+            "ENV SMTP_PASS= TOKEN='' \\\n"
+            "    ORDERS_URL=https://orders\n"
+            "ENV ORDERS_URL http://orders\n"
+            "LABEL org.opencontainers.image.source=https://github.com/acme/api secret=\n"
+            'RUN curl -H "Authorization: " https://acme.dev\n'
+            "RUN <<EOF\npassword=\nENV TOKEN kept\nEOF\n"
+        )
+        edits = dependency_evidence._merged(dependency_evidence._dockerfile_edits(text))
+        self.assertEqual(dependency_evidence._blanked(text, edits), expected)
+        escaped = "# escape=`\nENV TOKEN a` b `\n  c\nENV PASSWORD=x` y\n"
+        edits = dependency_evidence._merged(dependency_evidence._dockerfile_edits(escaped))
+        self.assertEqual(dependency_evidence._blanked(escaped, edits), "# escape=`\nENV TOKEN \n\nENV PASSWORD=\n")
+
     def test_a_key_is_secret_by_the_word_list_lower_cased_without_separators(self):
         secret = ["DB_PASSWORD", "passwd", "MYSQL_PWD", "client-secret", "AccessToken", "aws.credentials"]
         secret += ["ApiKeys", "private_key", "Storage.AccountKey", "SIGNING_KEY", "key", "Pass", "sig", "'token'"]
         # `pass` and `sig` as a word of the key, however it is split.
         secret += ["SMTP_PASS", "smtpPass", "mail.pass", "REDIS-PASS", "APIPass", "db_pass2", "PASSWORD", "db_pwd"]
-        secret += ["x-sig"]
+        secret += ["x-sig", "Authorization", "Proxy-Authorization", "gpg.passphrase"]
         kept = ["keyboard", "keys", "passage", "bypass", "signature", "name", "url", "ORDERS_API_URL"]
         kept += ["PASSPORT_URL", "passportUrl", "compass", "BYPASS_CACHE", "signature_url", "Passenger"]
+        kept += ["authorization_endpoint", "authorizationUrl"]
+        # A key whose last word is `version` names a version, however it is split.
+        kept += ["awsSecretsManagerVersion", "aws-secretsmanager.version", "jwtTokenVersion", "TOKEN_VERSION"]
+        secret += ["versionToken", "version_password"]
         for key in secret:
             self.assertTrue(dependency_evidence._secret(key), key)
         for key in kept:
@@ -1162,7 +1322,7 @@ class BlankSecretsTests(unittest.TestCase):
             "blob: https://acme.blob.core.windows.net/c?sv=2022-11-02&sig=&se=2026\n"
             "dsn: https://o1.ingest.sentry.io/42\n"
             "db: postgres://db:5432/app\n"
-            "header: 'Authorization: Bearer '\n"
+            "header: 'Authorization: '\n"
             "image: docker://alpine@sha256:0123abcd\n"
             "git: ssh://github.com/acme/tools.git\n"
         )
@@ -1218,12 +1378,22 @@ class BlankSecretsTests(unittest.TestCase):
             "flow.yaml": "password: [" + "a, " * (size // 3) + "]",
             "quotes.yaml": "a: '" + "''" * (size // 2),
             "continued.properties": "token=a\\\n" * (size // 9),
+            "pyproject.toml": "a = " + "[" * (size // 2) + "\nb = " + "{a = " * (size // 8),
+            "strings.toml": 'token = """' + '\\"' * (size // 2),
+            "setup.cfg": "password =\n" + "  x\n" * (size // 4),
+            "pom.xml": "<password>" + "<a>" * (size // 3),
+            "tags.xml": "<a " + "b='c' " * (size // 6),
+            "package-lock.json": '{"a": "' + "Bearer x " * (size // 9) + '"}',
         }
         for name, text in cases.items():
             with self.subTest(name):
                 started = time.monotonic()
                 dependency_evidence.blank_secrets(name, text)
                 self.assertLess(time.monotonic() - started, 5, "a 48 KB line once took 11.6 s")
+        for text in ("ENV TOKEN a \\\n" * (size // 13), "RUN <<A <<B\n" * (size // 12), "ENV " + "'" * size):
+            started = time.monotonic()
+            dependency_evidence._dockerfile_edits(text)
+            self.assertLess(time.monotonic() - started, 5)
 
 
 class TestPathTests(unittest.TestCase):

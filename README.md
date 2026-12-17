@@ -231,13 +231,18 @@ hold an address (a string with a `/` or a dotted name such as a host or a file n
 annotation's or attribute's strings and what it decorates, an environment or configuration read, a route
 handler's export, or in a step file a URL or `uses`, `curl`, `git`, `docker` and the like, each with the
 lines that open and close its call (five at most), or with its whole run of decorators and their
-declaration (twelve at most). A line over 2,000 characters is never sent. Every configuration file,
-statement and line is sent with its secrets blanked: the value of every key named like a password,
-secret, token, key, credential or signature (a Kubernetes env `value:` under such a `name:` too),
-however the file writes it (every string literal form of its language, YAML block or flow collections,
-any white space around `=` or `:`), the userinfo of every URL (`user:password@`, a DSN's key) and every
-bearer token. A `.env` file, or any
-`.env.*` but `.env.example`, is never read. Vendored directories and `dist/` are left out, and so is a
+declaration (twelve at most). A line over 2,000 characters is never sent. Every manifest, configuration
+file, statement and line is sent with its secrets blanked: the value of every key named like a password,
+passphrase, secret, token, key, credential, signature or `Authorization` header (a Kubernetes env
+`value:` under such a `name:` too), but not one whose last word is `version`, which names a version
+(`awsSecretsManagerVersion`), however the file writes it (every string literal form of its language, YAML
+block or flow collections, JSON, TOML, XML, properties and INI files, a Dockerfile's `ENV`, `ARG` and
+`LABEL`, any white space around `=` or `:`), the userinfo of every URL (`user:password@`, a DSN's key)
+and every bearer or other `Authorization` credential. A manifest's packages are sent as they are: a key
+under its dependencies names a package, never a secret, and a lockfile or version catalog is blanked only
+for the credentials in its URLs. A Groovy build script (`build.gradle`) is read as text, so a secret in
+its command-call form (`password 'x'`, with no `=` or `:`) is not blanked. A `.env` file, or any `.env.*`
+but `.env.example`, is never read. Vendored directories and `dist/` are left out, and so is a
 path with a backslash or over 4,096 characters, which the service would refuse. A test path (in a test,
 fixture or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name)
 sends its path and nothing else, and so does a `setup.py` at any depth (its path marks a Python
@@ -264,7 +269,7 @@ answer, `interface.json`, is saved byte for byte, so an unchanged repository giv
   all. Sync sends only the run's OIDC token, never `github_token`, which can write to the repository,
   so the sync job needs `id-token: write`.
 
-**Sync now sends this repository's manifests, configuration files (secrets blanked), import statements, address lines and file list to the service on every push** while
+**Sync now sends this repository's manifests and configuration files (secrets blanked), import statements, address lines and file list to the service on every push** while
 `review_guide_url` is set, which is the default. Set it to `''` to keep them on the runner.
 
 When the service gives no interface, an error document is saved in its place, wherever the interface
