@@ -628,26 +628,6 @@ runs:
         CURRENT: ${{ steps.sync_analyze.outputs.current || steps.review_baseline.outputs.current }}
       run: "$GITHUB_ACTION_PATH/scripts/action/stage-analysis.sh"
 
-    # Before delivery, so the commit carrying the analysis carries interface.json too, wherever it goes,
-    # and between staging the analysis and storing it, so reviews forking here find it in the stored
-    # analysis. Uses production by default; an empty URL disables it. It never fails the run, and sends
-    # only the OIDC token: this job's github_token can write to the repository.
-    - name: Read the interface
-      id: interface
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != ''
-      continue-on-error: true
-      shell: bash
-      env:
-        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
-        REPOSITORY: ${{ github.repository }}
-        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
-        ANALYSIS_DIR: ${{ steps.sync_analyze.outputs.analysis_dir }}
-        ANALYZED_SHA: ${{ steps.sync_analyze.outputs.analyzed_sha }}
-        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
-        GITHUB_TOKEN: ${{ inputs.github_token }}
-        LICENSE_KEY: ${{ inputs.license_key }}
-      run: python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py" sync
-
     # The full analysis is kept longer than a review's 14 days on purpose: a review
     # references its base by id, and the renewal check republishes any base with
     # less than that left, while this margin decides how often that fires.
@@ -663,6 +643,43 @@ runs:
         # A re-run attempt stores nothing under a name attempt 1 stored: other reviews may
         # already name that base by id. Its own review then carries the base inline.
         overwrite: false
+        if-no-files-found: ignore
+
+    # After the analysis is stored, so a slow or failing service never costs it, and before delivery, so the
+    # commit carrying the analysis carries interface.json too, wherever it goes. Uses production by default;
+    # an empty URL disables it. It never fails the run, stops itself after 300 seconds, and sends only the
+    # OIDC token: this job's github_token can write to the repository. A final answer stored for the same
+    # request is reused without asking again.
+    - name: Read the interface
+      id: interface
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
+        REPOSITORY: ${{ github.repository }}
+        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        ANALYSIS_DIR: ${{ steps.sync_analyze.outputs.analysis_dir }}
+        ANALYZED_SHA: ${{ steps.sync_analyze.outputs.analyzed_sha }}
+        INTERFACE_DIR: ${{ runner.temp }}/codeboarding-interface
+        # The interface store holds artifacts, which only GitHub.com keeps here.
+        INTERFACE_BASE_NAME: ${{ github.server_url == 'https://github.com' && steps.state.outputs.interface_base_name || '' }}
+        FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        LICENSE_KEY: ${{ inputs.license_key }}
+      run: python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py" sync
+
+    # A final answer under the commit's name, for every later run that reads that commit; any other answer
+    # is not stored.
+    - name: Store the interface
+      if: steps.guard.outputs.is_fork != 'true' && steps.interface.outputs.base_store != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.interface.outputs.base_store }}
+        path: ${{ runner.temp }}/codeboarding-interface/base
+        retention-days: 30
+        overwrite: true
         if-no-files-found: ignore
 
     - name: Deliver baseline
@@ -682,6 +699,7 @@ runs:
         # read, off (turned off, or the step skipped) or failed (it tried and got none, or crashed before
         # saying): on failed the commit holds an error document, never an older commit's interface.
         INTERFACE: ${{ steps.interface.outcome == 'skipped' && 'off' || steps.interface.outputs.interface || 'failed' }}
+        INTERFACE_PATH: ${{ runner.temp }}/codeboarding-interface/closed/interface.json
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
 
     # Opt-in; never fails the run. A composite step cannot set timeout-minutes (the runner rejects
@@ -802,10 +820,11 @@ runs:
         ANALYSED_FILES_CHANGED: ${{ steps.review_render.outputs.analysed_files_changed }}
       run: "$GITHUB_ACTION_PATH/scripts/action/build-review-artifact.sh"
 
-    # After the artifact holds the analysis and before it is uploaded: the guide and the interface,
-    # read beside it, are more files in it. Uses production by default; an empty URL disables them.
-    # It never fails the run. Stage one pointer after the request, even when the guide is disabled or
-    # unavailable.
+    # After the artifact holds the analysis and before it is uploaded: the guide and the interface are
+    # more files in it. Uses production by default; an empty URL disables them. It never fails the run.
+    # The interface is read in a process of its own beside the guide's request, sharing nothing with it,
+    # and is waited for at most 330 seconds from the step's start. Stage one pointer after the request,
+    # even when the guide is disabled or unavailable.
     - name: Generate review journeys and Flow review and read the interface
       id: remote_features
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
@@ -826,6 +845,9 @@ runs:
         HEAD_ANALYSIS_PATH: ${{ steps.review_analyze.outputs.analysis_path }}
         BASE_ANALYSIS_PATH: ${{ steps.review_baseline.outputs.base_analysis_path }}
         CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        INTERFACE_DIR: ${{ runner.temp }}/codeboarding-interface
+        INTERFACE_BASE_NAME: ${{ github.server_url == 'https://github.com' && steps.state.outputs.interface_base_name || '' }}
+        INTERFACE_HEAD_NAME: ${{ github.server_url == 'https://github.com' && steps.state.outputs.interface_head_name || '' }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         LICENSE_KEY: ${{ inputs.license_key }}
         LLM: ${{ inputs.llm }}
@@ -857,6 +879,29 @@ runs:
             echo "::notice::Could not deepen history; only proven ancestors will be used"
         fi
         python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py"
+
+    # As sync stores its interface (Store the interface), one upload for each commit the review read.
+    - name: Store the head interface
+      if: steps.guard.outputs.is_fork != 'true' && steps.remote_features.outputs.head_store != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.remote_features.outputs.head_store }}
+        path: ${{ runner.temp }}/codeboarding-interface/head
+        retention-days: 30
+        overwrite: true
+        if-no-files-found: ignore
+
+    - name: Store the base interface
+      if: steps.guard.outputs.is_fork != 'true' && steps.remote_features.outputs.base_store != '' && github.server_url == 'https://github.com'
+      continue-on-error: true
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.remote_features.outputs.base_store }}
+        path: ${{ runner.temp }}/codeboarding-interface/base
+        retention-days: 30
+        overwrite: true
+        if-no-files-found: ignore
 
     - name: Keep the guide for this pull request's next run
       if: steps.guard.outputs.is_fork != 'true' && steps.remote_features.outputs.pointer == 'true' && steps.state.outputs.warmstart_name != '' && github.server_url == 'https://github.com'

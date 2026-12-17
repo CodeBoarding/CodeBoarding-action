@@ -18,17 +18,23 @@ from the commit it was made for: the guide as `previous`, so the service can rep
 the review as `previousWarnings`, so findings keep their IDs. Each is sent only when it answers for this
 repository and this pull request, and was made for an earlier commit than this head.
 
-The interface (what a commit provides to and requires from other repositories) is read beside the guide
-and stored as closed/interface.json, the service's answer byte for byte, and the merge base's as
-closed/interface.base.json, copied from the base analysis when that carries the commit's from the same
-extractor. Its request sends the component tree (which component holds each file), the repository's newest tag
-names and dependency-evidence.json, collected by dependency_evidence.py: the manifests, configuration files,
-import, package and namespace statements and tracked paths the service reads, and the few lines of code and
-steps around each address, decorator and configuration read, all but the package manifests with their
-secrets blanked. No other code leaves the runner. Sync saves
-the analysed commit's beside the analysis directory, for the baseline commit to carry. When the service
-gives no interface (any refusal or error, a network failure, a request that could not be built), an
-error document is stored in its place (see failed_interface).
+The interface (what a commit provides to and requires from other repositories) is stored as
+closed/interface.json, the service's answer byte for byte, and the merge base's as
+closed/interface.base.json. A review reads both in a process of its own beside the guide's request
+(start_interface): no credential file, directory, output or bound in common, so neither can break or
+delay the other. Its request sends
+the component tree (which component holds each file), the repository's newest tag names and
+dependency-evidence.json, collected by dependency_evidence.py: the manifests, configuration files, import,
+package and namespace statements and tracked paths the service reads, and the few lines of code and steps
+around each address, decorator and configuration read, all but the package manifests with their secrets
+blanked. No other code leaves the runner. Sync reads the analysed commit's, for the baseline commit to
+carry. When the service gives no interface (any refusal or error, a network failure, a request
+that could not be built), an error document is stored in its place (see failed_interface).
+
+Each final answer (is_final) is kept in the interface store, an artifact named
+codeboarding-interface-<commit>-<tree> (resolve-cache-keys.sh), with the key of the request that got it
+(interface_key), for 30 days. A later run of the same key reuses it without checking anything out or
+sending anything, and a run that gets no final answer hands on the stored one.
 
 What a request sends
 --------------------
@@ -75,12 +81,15 @@ when the workflow cannot mint one.
 Environment: CLOSED_FUNCTIONS_URL, REPOSITORY, PR_NUMBER, ARTIFACT_DIR, HEAD_ANALYSIS_PATH,
 BASE_ANALYSIS_PATH, CHECKOUT_DIR, GITHUB_TOKEN, GITHUB_API_URL, and optionally GUIDE_STATE, LICENSE_KEY,
 LLM, MODEL, AGENT_MODEL, <PROVIDER>_API_KEY, <PROVIDER>_BASE_URL, ACTIONS_ID_TOKEN_REQUEST_URL/_TOKEN.
+The interface also reads INTERFACE_DIR, its own directory, and INTERFACE_HEAD_NAME and INTERFACE_BASE_NAME,
+the store's names; sync reads ANALYSIS_DIR and ANALYZED_SHA instead of the review's paths.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import importlib.util
 import json
 import lzma
@@ -88,11 +97,12 @@ import os
 import pickle
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stdout
+import time
+from contextlib import contextmanager, nullcontext, redirect_stdout, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.error import HTTPError
@@ -140,6 +150,16 @@ MAX_DELTA_CHARS = 18_000
 SHA = re.compile(r"[0-9a-f]{40}")
 # The service parses and calls no model; past this the run stores an error document for the interface.
 INTERFACE_TIMEOUT = 180
+# One bound for all of a step's interface work: the tags, the stored answers, the evidence, the merge base's
+# checkout and every request. A review waits for its interface process this long from its start, and the
+# grace after it for the process to write what it read, before stopping it (finish_interface).
+INTERFACE_STEP_SECONDS = 300
+INTERFACE_GRACE_SECONDS = 30
+# Errors the request itself decides, so asking again with the same request cannot change them: answers as
+# final as an interface, stored and reused like one. Every other error is asked again by the next run.
+FINAL_ERRORS = ("too_many_entries", "over_budget")
+# The shape of an interface request beyond what interface_key hashes; a change to it asks every commit again.
+INTERFACE_KEY_SCHEMA = 1
 # The most an error document's detail and its log line keep of the reason, "..." included.
 MAX_DETAIL_CHARS = 500
 # The newest hundred tag names, one page: the service keeps the versions they release for a package it
@@ -602,24 +622,17 @@ def model_headers(env: dict) -> dict[str, str]:
 
 
 def _bearer(env: dict) -> dict[str, str]:
+    """The Authorization header that tells the service the caller is this repository's run: a fresh OIDC
+    token and the license, as the hosted proxy gets them (oidc_relay), put together in memory, so no two
+    requests share anything on disk."""
     url, token = env.get("ACTIONS_ID_TOKEN_REQUEST_URL", ""), env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
     if not url or not token:
         # Without `id-token: write` the run's own token proves the same thing: it can read this
         # repository. It carries no license, so the owner's free bucket pays.
         return {"Authorization": f"Bearer {env['GITHUB_TOKEN']}"}
     relay = _relay()
-    license_file = None
-    if env.get("LICENSE_KEY", "").strip():
-        license_file = Path(env.get("RUNNER_TEMP", "/tmp")) / "codeboarding-guide-license.txt"
-        license_file.write_text(env["LICENSE_KEY"].strip())
-    try:
-        config = relay.RelayConfig(
-            upstream_base_url="", id_token_request_url=url, id_token_request_token=token, license_file=license_file
-        )
-        return {"Authorization": relay._authorization(config)}
-    finally:
-        if license_file is not None:
-            license_file.unlink(missing_ok=True)
+    config = relay.RelayConfig(upstream_base_url="", id_token_request_url=url, id_token_request_token=token)
+    return {"Authorization": relay.authorization(relay._mint_oidc_token(config), env.get("LICENSE_KEY", "").strip())}
 
 
 # --- Requests -------------------------------------------------------------------------------------
@@ -846,12 +859,9 @@ def run_review_guide(service_url: str, data: bytes, headers: dict, artifact: Pat
 # --- Interface ------------------------------------------------------------------------------------
 
 
-def interface_request(repo: str, sha: str, tags: list[str] | None, checkout: Path, analysis_path: Path) -> tuple:
-    """The interface request for the commit checked out at `checkout`, before it is encoded, and the dependency
-    evidence it carries, cut until the request as sent fits the service's limits. When the analysis alone is
-    over them, encoding says so."""
-
-    # The service reads only which component holds each file, so the rest of the analysis stays here.
+def interface_components(analysis_path: Path) -> str:
+    """The component tree an interface request carries as analysis.json: the service reads only which
+    component holds each file, so the rest of the analysis stays here."""
     root, sub_analyses = read_analysis(analysis_path)
 
     def components(scope) -> list[dict]:
@@ -866,10 +876,16 @@ def interface_request(repo: str, sha: str, tags: list[str] | None, checkout: Pat
             for component in scope.components
         ]
 
-    analysis = json.dumps({"components": components(root)})
+    return json.dumps({"components": components(root)})
+
+
+def interface_request(repo: str, sha: str, tags: list[str] | None, checkout: Path, components: str) -> tuple:
+    """The interface request for the commit checked out at `checkout`, with `components` its component tree
+    (interface_components), before it is encoded, and the dependency evidence it carries, cut until the
+    request as sent fits the service's limits. When the component tree alone is over them, encoding says so."""
 
     def request(evidence: dict) -> dict:
-        files = {"analysis.json": analysis, "dependency-evidence.json": json.dumps(evidence, separators=(",", ":"))}
+        files = {"analysis.json": components, "dependency-evidence.json": json.dumps(evidence, separators=(",", ":"))}
         return {"version": 1, "repo": repo, "sha": sha, **({} if tags is None else {"tags": tags}), "files": files}
 
     evidence = dependency_evidence.collect(checkout, lambda evidence: dependency_evidence.fits(request(evidence)))
@@ -891,19 +907,19 @@ def repository_tags(env: dict) -> list[str] | None:
         return None
 
 
-def interface(service_url: str, headers: dict, env: dict, checkout: Path, sha: str, analysis_path: Path, tags) -> bytes:
-    """The interface.json of the commit checked out at `checkout`, as the bytes the service answered, which
-    are the same for an unchanged repository. An error answer raises HTTPError, for failed_interface."""
-    body, evidence = interface_request(env["REPOSITORY"], sha, tags, checkout, analysis_path)
-    data = _encode(body, dependency_evidence.MAX_JSON_BYTES, "request", dependency_evidence.PRESET)
-    if left_out := evidence["left_out"]:
-        shown = ", ".join(left_out[:5]) + (", ..." if len(left_out) > 5 else "")
-        total = len(evidence["paths"])
-        print(f"Interface: {len(left_out)} of {total} paths' evidence left out of {sha[:7]}'s request: {shown}")
-    answer = _send(f"{service_url.rstrip('/')}/v1/interface", data, headers, INTERFACE_TIMEOUT)
-    if not is_interface(json.loads(answer), sha):
-        raise ValueError(f"the service returned no interface of {sha[:7]}")
-    return answer
+def interface_key(service_url: str, tags: list[str] | None, components: str) -> dict:
+    """What decides a commit's interface request beyond the commit and its tree, which the store's name holds:
+    the service asked, the tags sent, the component tree sent (interface_components), and the rules the
+    evidence is collected and cut by (dependency_evidence.py, limits included). INTERFACE_KEY_SCHEMA stands for
+    the rest of the request's shape. Built before anything is checked out or collected, so a run decides on it
+    first."""
+    return {
+        "schema": INTERFACE_KEY_SCHEMA,
+        "service": service_url,
+        "tags": tags,
+        "analysis": hashlib.sha256(components.encode()).hexdigest(),
+        "evidence": hashlib.sha256(Path(dependency_evidence.__file__).read_bytes()).hexdigest(),
+    }
 
 
 def is_interface(document, sha: str) -> bool:
@@ -911,13 +927,36 @@ def is_interface(document, sha: str) -> bool:
     return isinstance(document, dict) and isinstance(document.get("extractor"), str) and document.get("sha") == sha
 
 
-def failed_interface(repo: str, sha: str, error: Exception) -> bytes:
+def is_final(answer: bytes, sha: str) -> bool:
+    """Whether the same request asked again could not change `answer`: an interface of `sha`, or an error the
+    request itself decides (FINAL_ERRORS). Anything else, a timeout, an outage or a refused caller, is asked
+    again by the next run."""
+    try:
+        document = json.loads(answer)
+    except ValueError:
+        return False
+    final_error = isinstance(document, dict) and document.get("sha") == sha and document.get("error") in FINAL_ERRORS
+    return is_interface(document, sha) or final_error
+
+
+def _extractor(answer: bytes | None) -> str | None:
+    """The extractor an interface came from; None for an error document or no answer."""
+    return json.loads(answer).get("extractor") if answer else None
+
+
+def fits(answer: bytes, extractor: str | None) -> bool:
+    """Whether `answer` can stand beside an interface from `extractor` (None: beside anything). A review
+    compares its two sides, so they must come from one extractor; an error document has none to differ."""
+    return extractor is None or _extractor(answer) in (None, extractor)
+
+
+def failed_interface(repo: str, sha: str, error: BaseException) -> bytes:
     """The error document (error_document) stored in place of the interface of `sha` that the service did
     not give. Its code is the service's own when its error answer named one (too_many_entries, over_budget,
     auth, failed, ...) and request_failed for anything else: an error answer that names none, an answer that
     is no interface or a broken error answer (too_many_entries without its family), a network failure, a
-    request that could not be built. A refused caller and a request not sent (Skip: too large, no token)
-    are a plain line in the log, the rest a notice."""
+    request that could not be built, the step's bound. A refused caller and a request not sent (Skip: too
+    large, no token) are a plain line in the log, the rest a notice."""
     body = _error_body(error) if isinstance(error, HTTPError) else {}
     named = body.get("error") if isinstance(body.get("error"), str) else ""
     if named == "too_many_entries" and not isinstance(body.get("family"), str):
@@ -950,90 +989,377 @@ def error_document(repo: str, sha: str, code: str, detail: str, family: str | No
     return json.dumps({"repo": repo, "sha": sha, "error": code, **named, "detail": detail}).encode()
 
 
+@dataclass(eq=False)
+class Side:
+    """One commit the interface is read for. `role` is `base` for the commit sync analysed or a review's merge
+    base and `head` for a review's head, as the stores name them (resolve-cache-keys.sh), and `name` its name
+    in the interface store, empty where nothing is stored (a fork's head, a server without artifacts).
+    `answer` is what the side hands on, which only settle sets: the stored final answer until the service
+    gives this run one, and `fresh` says the service gave it in this run, so it goes to the store."""
+
+    role: str
+    sha: str
+    analysis: Path
+    name: str
+    key: dict | None = None
+    stored: dict | None = None
+    answer: bytes | None = None
+    fresh: bool = False
+
+
+def settle(side: Side, answer: bytes, fresh: bool) -> None:
+    """Gives `side` `answer`, unless that would replace a final answer with one that is not: a side keeps the
+    final answer it has, the stored one or this run's, through any later failure, a retry's included."""
+    if side.answer is not None and is_final(side.answer, side.sha) and not is_final(answer, side.sha):
+        print(f"::notice::Interface of {side.sha[:7]}: handing on the final answer it had, this one is not final.")
+        return
+    side.answer, side.fresh = answer, fresh
+
+
+def download_stored(env: dict, name: str, dest: Path) -> None:
+    """Downloads what the interface store holds under `name` into `dest`, with fetch-state.sh as an optional
+    fetch: a miss or an API error is a run without it."""
+    fetch = {"ARTIFACT_NAME": name, "DEST": str(dest), "OPTIONAL": "true", "GITHUB_OUTPUT": ""}
+    fetch.update(GH_TOKEN=env["GITHUB_TOKEN"], GH_HOST=env.get("GITHUB_SERVER_URL", "https://github.com"))
+    script = Path(__file__).resolve().parent / "action" / "fetch-state.sh"
+    subprocess.run([str(script)], env={**env, **fetch}, check=False)
+
+
+def _fetch_stored(env: dict, side: Side, work: Path) -> None:
+    """What the interface store holds under the side's name (download_stored, into
+    INTERFACE_DIR/stored/<role>), unless the run wants nothing stored reused (FRESH_ANALYSIS). A final answer
+    for the side's commit, with the key of the request that got it, becomes the side's answer (settle);
+    nothing else is taken for one."""
+    if not side.name or env.get("FRESH_ANALYSIS") == "true":
+        return
+    dest = work / "stored" / side.role
+    download_stored(env, side.name, dest)
+    try:
+        stored = {
+            "key": json.loads((dest / "metadata.json").read_text())["key"],
+            "answer": (dest / INTERFACE_NAME).read_bytes(),
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if is_final(stored["answer"], side.sha):
+        side.stored = stored
+        settle(side, stored["answer"], fresh=False)
+
+
+def _here(env: dict):
+    """The step's own checkout, for the commit it holds (a review's head, the commit sync analysed)."""
+    return lambda _sha: nullcontext(Path(env["CHECKOUT_DIR"]))
+
+
 @contextmanager
-def _worktree(env: dict, sha: str):
-    """A checkout of `sha`: the merge base's that review-generate-baseline.sh left, when it is at that
-    commit and unchanged, or else a worktree of the checkout, fetched first when the shallow checkout does
-    not hold the commit."""
+def _checkout(env: dict, sha: str, work: Path):
+    """A checkout of `sha` to read its evidence from: the merge base's that review-generate-baseline.sh left,
+    when it is at that commit and unchanged, or else one of the interface's own in INTERFACE_DIR, a repository
+    that borrows the step checkout's objects (git alternates) and fetches only a commit they lack. Neither
+    writes to a repository another step reads, and whatever stops it, the own one is removed."""
     left = Path(env.get("RUNNER_TEMP") or tempfile.gettempdir()) / "codeboarding-review" / "base"
     if left.is_dir():
-        git_left = ["git", "-C", str(left)]
+        # No optional locks: comparing never refreshes that checkout's index.
+        git_left = ["git", "--no-optional-locks", "-C", str(left)]
         head = subprocess.run([*git_left, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         if head == sha and not subprocess.run([*git_left, "diff", "--quiet", "HEAD"], capture_output=True).returncode:
             yield left
             return
-    git = ["git", "-C", env["CHECKOUT_DIR"]]
-    if subprocess.run([*git, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode:
-        auth = base64.b64encode(f"x-access-token:{env['GITHUB_TOKEN']}".encode()).decode()
-        remote = f"{env.get('GITHUB_SERVER_URL', 'https://github.com').rstrip('/')}/{env['REPOSITORY']}.git"
-        # The header goes in the environment, never the command line an error would print.
-        config = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.extraheader"}
-        config["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
-        fetch = [*git, "fetch", "-q", "--depth=1", remote, sha]
-        if subprocess.run(fetch, env={**os.environ, **config}, capture_output=True, timeout=300).returncode:
-            raise RuntimeError(f"could not fetch {sha[:7]}")
-    path = Path(tempfile.mkdtemp(prefix="codeboarding-interface-", dir=env.get("RUNNER_TEMP")))
-    subprocess.run([*git, "worktree", "add", "-q", "--detach", str(path), sha], capture_output=True, check=True)
+    path = work / f"checkout-{sha}"
+    git = ["git", "-C", str(path)]
     try:
+        subprocess.run(["git", "init", "-q", str(path)], capture_output=True, check=True)
+        objects = subprocess.run(
+            ["git", "-C", env["CHECKOUT_DIR"], "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        (path / ".git" / "objects" / "info" / "alternates").write_text(f"{objects}/objects\n")
+        if subprocess.run([*git, "cat-file", "-e", f"{sha}^{{commit}}"], capture_output=True).returncode:
+            auth = base64.b64encode(f"x-access-token:{env['GITHUB_TOKEN']}".encode()).decode()
+            remote = f"{env.get('GITHUB_SERVER_URL', 'https://github.com').rstrip('/')}/{env['REPOSITORY']}.git"
+            # The header goes in the environment, never the command line an error would print. The step
+            # checkout's commits are not offered as had: it is shallow, so the service would leave out objects
+            # it lacks.
+            config = {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "http.extraheader"}
+            config["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {auth}"
+            config.update(GIT_CONFIG_KEY_1="core.alternateRefsCommand", GIT_CONFIG_VALUE_1="true")
+            fetch = [*git, "fetch", "-q", "--depth=1", remote, sha]
+            if subprocess.run(fetch, env={**env, **config}, capture_output=True).returncode:
+                raise RuntimeError(f"could not fetch {sha[:7]}")
+        subprocess.run([*git, "checkout", "-q", "--detach", sha], capture_output=True, check=True)
         yield path
     finally:
-        subprocess.run([*git, "worktree", "remove", "--force", str(path)], capture_output=True)
+        shutil.rmtree(path, ignore_errors=True)
 
 
-def run_interface(service_url: str, headers: dict | Exception, env: dict, artifact: Path, metadata: dict) -> None:
-    """The interface at the head, saved as closed/interface.json, and at the merge base as
-    closed/interface.base.json: a copy of the one the base analysis carries when it is that commit's from the
-    head's extractor (sync saves it there), else read from the service. Each that the service does not give
-    is saved as its error document (failed_interface), and an error document is never copied. A failed head
-    has no extractor for the base to match and nothing to compare it with, so the base is not asked for.
-    `headers` is the error that kept the run from getting them when it could not: then the head is that
-    error's document."""
-    repo, closed = env["REPOSITORY"], artifact / "closed"
+def _interface_bearer(env: dict) -> dict[str, str]:
+    """The interface's own bearer, minted for each request (_bearer). Sync's GITHUB_TOKEN can write to the
+    repository, so there it is an OIDC token or nothing."""
+    if env.get("MODE") == "sync" and not (
+        env.get("ACTIONS_ID_TOKEN_REQUEST_URL") and env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    ):
+        raise Skip("the job cannot mint an OIDC token; add `id-token: write` to its permissions")
+    return _bearer(env)
+
+
+def read_side(side: Side, env: dict, checkout, tags, extractor: str | None = None) -> None:
+    """Reads `side`, deciding on its key (interface_key) before any work: a stored final answer of an equal key
+    that fits `extractor` is reused, with nothing checked out or sent. Anything else checks the commit out
+    (`checkout(sha)`, a context manager of its path), collects its evidence and asks the service, and what it
+    answers, or the error document of what went wrong (failed_interface), is settled on the side."""
+    service_url = env["CLOSED_FUNCTIONS_URL"].strip().rstrip("/")
     try:
-        tags = repository_tags(env)
-        head_sha = metadata["head_sha"]
-        head_analysis, base_analysis = Path(env["HEAD_ANALYSIS_PATH"]), Path(env["BASE_ANALYSIS_PATH"])
-        closed.mkdir(parents=True, exist_ok=True)
-        try:
-            if isinstance(headers, Exception):
-                raise headers
-            head = interface(service_url, headers, env, Path(env["CHECKOUT_DIR"]), head_sha, head_analysis, tags)
-        except Exception as error:
-            (closed / INTERFACE_NAME).write_bytes(failed_interface(repo, head_sha, error))
-            print("Base interface skipped: the head's interface failed")
+        components = interface_components(side.analysis)
+        side.key = interface_key(service_url, tags, components)
+        if side.stored and side.stored["key"] == side.key and fits(side.stored["answer"], extractor):
+            settle(side, side.stored["answer"], fresh=False)
+            print(f"Interface: reused the stored interface of {side.sha[:7]}: its inputs are unchanged.")
             return
-        (closed / INTERFACE_NAME).write_bytes(head)
-        extractor = json.loads(head)["extractor"]
-        print(f"Interface: saved closed/{INTERFACE_NAME}.")
+        if side.stored:
+            stored_key = side.stored["key"] if isinstance(side.stored["key"], dict) else {}
+            if changed := [part for part in sorted(side.key) if side.key[part] != stored_key.get(part)]:
+                print(f"Interface: asking again for {side.sha[:7]}: {', '.join(changed)} changed.")
+            else:
+                print(f"Interface: asking again for {side.sha[:7]}: the other side's is from {extractor}.")
+        with checkout(side.sha) as path:
+            body, evidence = interface_request(env["REPOSITORY"], side.sha, tags, path, components)
+        data = _encode(body, dependency_evidence.MAX_JSON_BYTES, "request", dependency_evidence.PRESET)
+        if left_out := evidence["left_out"]:
+            shown = ", ".join(left_out[:5]) + (", ..." if len(left_out) > 5 else "")
+            total = len(evidence["paths"])
+            print(
+                f"Interface: {len(left_out)} of {total} paths' evidence left out of {side.sha[:7]}'s request: {shown}"
+            )
+        answer = _send(f"{service_url}/v1/interface", data, _interface_bearer(env), INTERFACE_TIMEOUT)
+        if not is_interface(json.loads(answer), side.sha):
+            raise ValueError(f"the service returned no interface of {side.sha[:7]}")
+        print(f"Interface: read the interface of {side.sha[:7]}.")
+    except Exception as error:
+        answer = failed_interface(env["REPOSITORY"], side.sha, error)
+    settle(side, answer, fresh=True)
+
+
+class OutOfTime(BaseException):
+    """The interface's bound ran out. A BaseException, so no `except Exception` on the way swallows it and
+    reads on."""
+
+
+def _out_of_time(_signum, _frame):
+    raise OutOfTime(f"no interface within the step's {INTERFACE_STEP_SECONDS} seconds")
+
+
+def read_bounded(env: dict, work: Path, sides: list[Side], plan) -> None:
+    """Runs `plan(read)` under one bound, INTERFACE_STEP_SECONDS for the tags, the stored answers, evidence
+    collection, the merge base's checkout and the service calls of every side together, with one SIGALRM (so
+    in the main thread of a process of its own). `read(side, checkout, extractor=None)` reads a side
+    (read_side), after fetching what the store holds for it the first time (_fetch_stored). A side the bound
+    stops settles on its error document, so it keeps a final answer it already had."""
+    tags: list = []  # read once, by the first side, inside the bound
+    fetched: list[Side] = []
+    reading: list[Side] = []
+
+    def read(side: Side, checkout, extractor=None) -> None:
+        reading[:] = [side]
+        if side not in fetched:
+            fetched.append(side)
+            _fetch_stored(env, side, work)
+        tags[:] = tags or [repository_tags(env)]
+        read_side(side, env, checkout, tags[0], extractor)
+        reading.clear()
+
+    previous = signal.signal(signal.SIGALRM, _out_of_time)
+    try:
+        try:
+            signal.setitimer(signal.ITIMER_REAL, INTERFACE_STEP_SECONDS)
+            plan(read)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    # Outside the disarm, so an alarm that rings before it still lands here, where it only settles the side
+    # being read.
+    except OutOfTime as error:
+        for side in reading:
+            settle(side, failed_interface(env["REPOSITORY"], side.sha, error), fresh=True)
+    finally:
+        signal.signal(signal.SIGALRM, previous)
+
+
+def stage(side: Side, work: Path, outputs: dict) -> None:
+    """When the service gave `side` a final answer in this run and the side has a name, lays out what the
+    interface store keeps under that name in INTERFACE_DIR/<role>, the answer and metadata.json with the
+    request's key, and sets the step output `<role>_store` to the name, which the store step uploads for 30
+    days. Nothing else is stored, so the store only ever holds final answers."""
+    if not (side.fresh and side.name and side.key and is_final(side.answer, side.sha)):
+        return
+    directory = work / side.role
+    directory.mkdir(parents=True)
+    (directory / INTERFACE_NAME).write_bytes(side.answer)
+    metadata = {"kind": "interface", "commit": side.sha, "key": side.key}
+    (directory / "metadata.json").write_text(json.dumps(metadata, indent=1))
+    outputs[f"{side.role}_store"] = side.name
+
+
+def _hand_on(path: Path, answer: bytes) -> None:
+    """Writes a file the run hands on, whole or not at all, since a review stops an interface that overruns its
+    bound (finish_interface) and takes whatever it left."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    partial.write_bytes(answer)
+    partial.replace(path)
+
+
+def _fresh(work: Path) -> Path:
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    return work
+
+
+def _write_outputs(env: dict, outputs: dict) -> None:
+    if outputs and env.get("GITHUB_OUTPUT"):
+        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            output.writelines(f"{name}={value}\n" for name, value in outputs.items())
+
+
+def sync(env: dict | None = None) -> int:
+    """`remote_features.py sync`: the interface of the commit sync analysed, a step of its own after the
+    analysis is stored, so a slow or failing service never costs the analysis, and before delivery, which
+    commits INTERFACE_DIR/closed/interface.json beside analysis.json. Only an OIDC token is sent, since this
+    job's GITHUB_TOKEN can write to the repository. The step output `interface` says what is handed on: `read`
+    for an interface, `failed` for an error document or nothing at all (a crash, for which delivery stores
+    one), `off` when the workflow turned it off. Always exits 0."""
+    env = dict(os.environ if env is None else env, MODE="sync")
+    outputs = {"interface": "off"}
+    if env.get("CLOSED_FUNCTIONS_URL", "").strip():
+        outputs["interface"] = "failed"
+        try:
+            work = _fresh(Path(env["INTERFACE_DIR"]))
+            analysis = Path(env["ANALYSIS_DIR"]) / "analysis.json"
+            side = Side("base", env["ANALYZED_SHA"], analysis, env.get("INTERFACE_BASE_NAME", ""))
+            read_bounded(env, work, [side], lambda read: read(side, _here(env)))
+            stage(side, work, outputs)
+            _hand_on(work / "closed" / INTERFACE_NAME, side.answer)
+            if is_interface(json.loads(side.answer), side.sha):
+                outputs["interface"] = "read"
+        except Exception as error:  # never fail the run over the interface
+            print(f"::notice::interface failed: {type(error).__name__}: {error}")
+    _write_outputs(env, outputs)
+    return 0
+
+
+def review_interface(env: dict | None = None) -> int:
+    """`remote_features.py review-interface`: a review's interface at its head and its merge base, in the
+    process start_interface starts. Hands on closed/interface.json and closed/interface.base.json in
+    INTERFACE_DIR, which finish_interface copies into the review artifact, and stages each side the service
+    answered finally (stage). The base is not read when the head has no interface, since there is nothing to
+    compare it with, and a review never hands on two sides from different extractors: a stored base is reused
+    only when it fits the head, a stored head is asked again when the service gave the base from another
+    extractor, and a base that still does not fit is left out. Always exits 0."""
+    env = dict(os.environ if env is None else env, MODE="review")
+    outputs: dict[str, str] = {}
+    try:
+        work = Path(env["INTERFACE_DIR"])
+        metadata = json.loads((Path(env["ARTIFACT_DIR"]) / "metadata.json").read_text())
+        head = Side("head", metadata["head_sha"], Path(env["HEAD_ANALYSIS_PATH"]), env.get("INTERFACE_HEAD_NAME", ""))
         base_sha = metadata.get("merge_base_sha") or metadata.get("base_sha")
+        base = Side("base", base_sha, Path(env["BASE_ANALYSIS_PATH"]), env.get("INTERFACE_BASE_NAME", ""))
+
+        def plan(read) -> None:
+            read(head, _here(env))
+            if not base_sha or (extractor := _extractor(head.answer)) is None:
+                return
+            read(base, lambda sha: _checkout(env, sha, work), extractor)
+            other = _extractor(base.answer)
+            if base.fresh and other not in (None, extractor) and not head.fresh:
+                read(head, _here(env), other)
+
+        read_bounded(env, work, [head, base], plan)
+        for side in (head, base):
+            stage(side, work, outputs)
+        _hand_on(work / "closed" / INTERFACE_NAME, head.answer)
+        extractor = _extractor(head.answer)
         if not base_sha:
             print("Base interface skipped: the review's metadata names no merge base")
-            return
-        try:
-            base = (base_analysis.parent / INTERFACE_NAME).read_bytes()
-            saved = json.loads(base)
-        except (OSError, ValueError):
-            saved = None
-        if is_interface(saved, base_sha) and saved["extractor"] == extractor:
-            source = "copied from the baseline"
+        elif extractor is None:
+            print("Base interface skipped: the head's interface failed")
+        elif base.answer is None:
+            print("Base interface skipped: the step's bound ran out before it")
+        elif not fits(base.answer, extractor):
+            print(f"Base interface left out: it is not from the head's extractor, {extractor}")
         else:
-            try:
-                with _worktree(env, base_sha) as checkout:
-                    base = interface(service_url, headers, env, checkout, base_sha, base_analysis, tags)
-            except Exception as error:
-                base, source = failed_interface(repo, base_sha, error), None
-            else:
-                source = f"the baseline had no interface of {base_sha[:7]} from {extractor}"
-        (closed / INTERFACE_BASE_NAME).write_bytes(base)
-        if source:
-            print(f"Interface: saved closed/{INTERFACE_BASE_NAME}: {source}.")
-    except Exception as error:  # writing failed, or the metadata names no head: nothing to describe
+            _hand_on(work / "closed" / INTERFACE_BASE_NAME, base.answer)
+    except Exception as error:  # never fail the run over the interface
+        print(f"::notice::interface failed: {type(error).__name__}: {error}")
+    _write_outputs(env, outputs)
+    return 0
+
+
+def start_interface(env: dict) -> tuple | None:
+    """review_interface in a process of its own, started before the guide's request and finished after it
+    (finish_interface), so the two share nothing they could break in each other: the process mints its own
+    token (_bearer writes nothing), works only in INTERFACE_DIR, logs to its own file, writes its step outputs
+    to its own file, and has its own bound. None when the service is turned off."""
+    if not env.get("CLOSED_FUNCTIONS_URL", "").strip():
+        return None
+    try:
+        work = _fresh(Path(env["INTERFACE_DIR"]))
+        with open(work / "log", "wb") as log:
+            process = subprocess.Popen(
+                [sys.executable, "-u", str(Path(__file__).resolve()), "review-interface"],
+                env={**env, "GITHUB_OUTPUT": str(work / "outputs")},
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        return process, time.monotonic()
+    except Exception as error:  # never fail the review over the interface
+        print(f"::notice::interface failed: it could not start: {type(error).__name__}: {error}")
+        return None
+
+
+def finish_interface(started: tuple | None, env: dict, ctx: dict | None) -> None:
+    """Waits for the interface process no longer than its own bound from its start (INTERFACE_STEP_SECONDS and
+    INTERFACE_GRACE_SECONDS to write what it read), which the guide's request almost always outlasts, and
+    stops it and everything it started past that. Only then takes what it left: its log, its closed/ files
+    into the review artifact, and its step outputs. A head it left nothing for gets its error document, so
+    the artifact never lacks one."""
+    if started is None:
+        return
+    process, start = started
+    try:
+        work = Path(env["INTERFACE_DIR"])
+        try:
+            process.wait(max(0.0, start + INTERFACE_STEP_SECONDS + INTERFACE_GRACE_SECONDS - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            print(f"::notice::Interface stopped: still reading after its {INTERFACE_STEP_SECONDS} seconds")
+        print((work / "log").read_text(errors="replace"), end="")
+        closed = Path(env["ARTIFACT_DIR"]) / "closed"
+        closed.mkdir(parents=True, exist_ok=True)
+        for name in (INTERFACE_NAME, INTERFACE_BASE_NAME):
+            if (work / "closed" / name).is_file():
+                shutil.copyfile(work / "closed" / name, closed / name)
+        if not (closed / INTERFACE_NAME).is_file() and ctx and ctx["head"]:
+            reason = f"the interface process stopped (exit {process.returncode}) before saving a result"
+            (closed / INTERFACE_NAME).write_bytes(
+                error_document(env["REPOSITORY"], ctx["head"], "request_failed", reason)
+            )
+        if (work / "outputs").is_file() and env.get("GITHUB_OUTPUT"):
+            with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                output.write((work / "outputs").read_text())
+    except Exception as error:  # never fail the review over the interface
         print(f"::notice::interface failed: {type(error).__name__}: {error}")
 
 
 def main(env: dict | None = None) -> int:
+    """The review step: the guide's request here, and the interface in a process of its own (start_interface),
+    started first and finished last."""
     env = dict(os.environ if env is None else env)
     ctx = None
+    interface = start_interface(env)
     try:
         artifact = Path(env["ARTIFACT_DIR"])
         metadata = json.loads((artifact / "metadata.json").read_text())
@@ -1042,36 +1368,25 @@ def main(env: dict | None = None) -> int:
         if not service_url.strip():
             return 0
         try:
-            bearer = _bearer(env)
-        except Exception as error:  # the guide and the interface both need it
-            reason = f"getting credentials failed: {type(error).__name__}: {error}"
-            print(f"::notice::review-guide failed: {reason}")
-            run_interface(service_url, RuntimeError(reason), env, artifact, metadata)
+            # The run's own provider: its model decides, and its code reaches no other model. Headers
+            # that cannot be built fail the guide rather than fall back to ours.
+            headers = {**_bearer(env), **model_headers(env)}
+        except Exception as error:
+            print(f"::notice::review-guide failed: getting credentials failed: {type(error).__name__}: {error}")
             return 0
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            # Beside the guide, which it never waits for: the interface calls no model, so it needs the
-            # bearer alone.
-            pool.submit(run_interface, service_url, bearer, env, artifact, metadata)
-            try:
-                # The run's own provider: its model decides, and its code reaches no other model. Headers
-                # that cannot be built fail the guide rather than fall back to ours.
-                headers = {**bearer, **model_headers(env)}
-            except Exception as error:
-                print(f"::notice::review-guide failed: getting credentials failed: {type(error).__name__}: {error}")
-                return 0
-            if "x-llm-provider" in headers and "x-llm-api-key" not in headers:
-                print("::notice::review-guide skipped: the service cannot call this run's provider")
-                return 0
-            try:
-                print("Journey analysis: preparing the analysis bundle.")
-                data = guide_request(ctx, collect(env), env)
-            except TooLarge as error:
-                print(f"::notice::review-guide skipped: {error}")
-                return 0
-            except Exception as error:
-                print(f"::notice::review-guide failed: collecting inputs failed: {type(error).__name__}: {error}")
-                return 0
-            run_review_guide(service_url, data, headers, artifact)
+        if "x-llm-provider" in headers and "x-llm-api-key" not in headers:
+            print("::notice::review-guide skipped: the service cannot call this run's provider")
+            return 0
+        try:
+            print("Journey analysis: preparing the analysis bundle.")
+            data = guide_request(ctx, collect(env), env)
+        except TooLarge as error:
+            print(f"::notice::review-guide skipped: {error}")
+            return 0
+        except Exception as error:
+            print(f"::notice::review-guide failed: collecting inputs failed: {type(error).__name__}: {error}")
+            return 0
+        run_review_guide(service_url, data, headers, artifact)
     except Exception as error:  # never fail the review over the guide
         print(f"::warning::Requesting the review guide failed: {type(error).__name__}: {error}")
     finally:
@@ -1080,48 +1395,7 @@ def main(env: dict | None = None) -> int:
                 _stage_pointer(ctx, env, artifact)
             except (OSError, ValueError, KeyError) as error:
                 print(f"::notice::Could not stage review history ({type(error).__name__})")
-    return 0
-
-
-def sync(env: dict | None = None) -> int:
-    """Sync's entry: the interface of the analysed commit, written beside the analysis directory for the
-    commit delivery makes, in place or on the baseline branch, to carry beside analysis.json, and into the
-    staged base analysis that reviews forking there fetch. Never in the analysis directory itself: a state
-    directory seeds later runs, which describe other commits. Only an OIDC token is sent, since this job's GITHUB_TOKEN can write to the repository. The step output
-    `interface` says what happened: `read`, `off` when the workflow turned it off, or `failed` when it tried
-    and got none (a refusal, a missing route, a request too large and an outage alike), in which case the
-    error document (failed_interface) is saved in its place. Delivery stores one too on `failed` with no file,
-    or with no output at all, after a crash. Always exits 0."""
-    env = dict(os.environ if env is None else env)
-    service_url = env.get("CLOSED_FUNCTIONS_URL", "").strip()
-    state = "off"
-    if service_url:
-        state = "failed"
-        try:
-            checkout, analysis_dir = Path(env["CHECKOUT_DIR"]), Path(env["ANALYSIS_DIR"])
-            sha = env["ANALYZED_SHA"]
-            try:
-                if not env.get("ACTIONS_ID_TOKEN_REQUEST_URL") or not env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
-                    raise Skip("the job cannot mint an OIDC token; add `id-token: write` to its permissions")
-                answer = interface(
-                    service_url, _bearer(env), env, checkout, sha, analysis_dir / "analysis.json", repository_tags(env)
-                )
-            except Exception as error:
-                answer = failed_interface(env["REPOSITORY"], sha, error)
-            else:
-                state = "read"
-            stage = [Path(env["STAGE_DIR"]) / "base"] if env.get("STAGE_DIR") else []
-            for directory in [analysis_dir.parent, *stage]:
-                if directory.is_dir():
-                    (directory / INTERFACE_NAME).write_bytes(answer)
-            if state == "read":
-                print(f"Interface: saved {INTERFACE_NAME} of {sha[:7]}.")
-        except Exception as error:  # nothing saved: delivery stores the error document
-            state = "failed"
-            print(f"::notice::interface failed: {type(error).__name__}: {error}")
-    if env.get("GITHUB_OUTPUT"):
-        with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-            output.write(f"interface={state}\n")
+        finish_interface(interface, env, ctx)
     return 0
 
 
@@ -1167,7 +1441,8 @@ def interface_request_command(argv: list[str]) -> int:
                 if tags is not None and not (isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)):
                     raise ValueError("--tags must hold a JSON list of tag names")
                 analysis = args.analysis or args.checkout / ".codeboarding" / "analysis.json"
-                document, _evidence = interface_request(args.repo, args.sha, tags, args.checkout, analysis)
+                components = interface_components(analysis)
+                document, _evidence = interface_request(args.repo, args.sha, tags, args.checkout, components)
                 # Refused as a run would refuse it.
                 _encode(document, dependency_evidence.MAX_JSON_BYTES, "request", dependency_evidence.PRESET)
         status = 0
@@ -1186,4 +1461,6 @@ if __name__ == "__main__":
         path, repo, sha, detail = sys.argv[2:]
         Path(path).write_bytes(error_document(repo, sha, "request_failed", detail))
         sys.exit(0)
+    if sys.argv[1:] == ["review-interface"]:
+        sys.exit(review_interface())
     sys.exit(sync() if sys.argv[1:] == ["sync"] else main())

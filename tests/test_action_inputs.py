@@ -76,7 +76,8 @@ class ActionInputTests(unittest.TestCase):
         self.assertIn("| `fresh_analysis` |", readme)
 
     def test_every_store_upload_skips_forks(self) -> None:
-        """A stored analysis is read by later runs' pickle loader, so a fork's run never writes one."""
+        """A stored analysis is read by later runs' pickle loader, so a fork's run never writes one, nor an
+        interface: later runs reuse what the interface store holds."""
         steps = ACTION.split("\n    - name: ")
         uploads = [
             step
@@ -85,7 +86,7 @@ class ActionInputTests(unittest.TestCase):
             and "codeboarding-review-" not in step
             and "codeboarding-preview-" not in step
         ]
-        self.assertEqual(len(uploads), 4, [step.splitlines()[0] for step in uploads])
+        self.assertEqual(len(uploads), 7, [step.splitlines()[0] for step in uploads])
         for step in uploads:
             self.assertIn("steps.guard.outputs.is_fork != 'true'", step, step.splitlines()[0])
             # A re-run attempt stores under the same names, which a plain upload refuses, except

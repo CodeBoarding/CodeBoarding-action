@@ -16,6 +16,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import metadata
 from pathlib import Path
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
@@ -384,7 +385,7 @@ class CredentialTests(unittest.TestCase):
     def test_without_oidc_the_runs_own_token_proves_the_repository(self):
         self.assertEqual(remote_features._bearer({"GITHUB_TOKEN": "ghs_run"}), {"Authorization": "Bearer ghs_run"})
 
-    def test_oidc_bearer_includes_license_and_removes_temporary_file(self):
+    def test_oidc_bearer_includes_license_and_writes_no_file(self):
         mint = _Server(lambda p, b: (200, {"value": "jwt.token.sig"}))
         self.addCleanup(mint.close)
         with tempfile.TemporaryDirectory() as tmp:
@@ -451,8 +452,8 @@ class _ServiceCase(unittest.TestCase):
             ("_contents", {"return_value": "base"}),
             ("call_graph", {"return_value": {"nodes": {}, "edges": []}}),
             ("read_analysis", {"return_value": (_analysis([]), {})}),
-            # InterfaceReviewTests run it against a checkout with commits.
-            ("run_interface", {}),
+            # InterfaceProcessTests run it in a process of its own.
+            ("start_interface", {"return_value": None}),
         ):
             patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
@@ -772,8 +773,8 @@ class PushChainTests(unittest.TestCase):
             ("_contents", {"return_value": "base"}),
             ("call_graph", {"return_value": {"nodes": {}, "edges": []}}),
             ("read_analysis", {"return_value": (_analysis([]), {})}),
-            # InterfaceReviewTests run it against a checkout with commits.
-            ("run_interface", {}),
+            # InterfaceProcessTests run it in a process of its own.
+            ("start_interface", {"return_value": None}),
         ):
             patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
@@ -1012,7 +1013,7 @@ def _interface_answer(path, body):
 
 
 class InterfaceRequestTests(unittest.TestCase):
-    """interface() cuts the evidence until the whole request as sent fits, the analysis beside it included."""
+    """read_side cuts the evidence until the whole request as sent fits, the analysis beside it included."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1024,21 +1025,27 @@ class InterfaceRequestTests(unittest.TestCase):
         _commit(self.checkout, {"package.json": "{}", **self.code})
         self.component = rng.randbytes(20_000).hex()  # an analysis that takes room the evidence alone had
 
-    def interface(self, limit: int) -> tuple[mock.Mock, dict]:
-        """The request interface() sends under a compressed limit of `limit`, and its evidence."""
+    def read(self, limit: int) -> tuple[object, mock.Mock]:
+        """A side read_side read under a compressed limit of `limit`, and its _send."""
         answer = json.dumps({"extractor": EXTRACTOR, "sha": "S"}).encode()
+        side = remote_features.Side("head", "S", Path("a"), "")
+        env = {"REPOSITORY": "o/r", "CLOSED_FUNCTIONS_URL": "https://service"}
         with (
             mock.patch.object(
                 remote_features, "read_analysis", return_value=(_analysis([_component(self.component)]), {})
             ),
             mock.patch.object(remote_features, "MAX_COMPRESSED_BYTES", limit),
             mock.patch.object(remote_features.dependency_evidence, "MAX_COMPRESSED_BYTES", limit),
+            mock.patch.object(remote_features, "_interface_bearer", return_value={}),
             mock.patch.object(remote_features, "_send", return_value=answer) as send,
             mock.patch("builtins.print"),
         ):
-            remote_features.interface(
-                "https://service", {}, {"REPOSITORY": "o/r"}, self.checkout, "S", Path("a"), ["v1"]
-            )
+            remote_features.read_side(side, env, lambda _sha: nullcontext(self.checkout), ["v1"])
+        return side, send
+
+    def interface(self, limit: int) -> tuple[mock.Mock, dict]:
+        """The request read_side sends under a compressed limit of `limit`, and its evidence."""
+        _side, send = self.read(limit)
         files = json.loads(lzma.decompress(send.call_args.args[1]))["files"]
         return send, json.loads(files["dependency-evidence.json"])
 
@@ -1060,8 +1067,10 @@ class InterfaceRequestTests(unittest.TestCase):
         self.assertEqual(evidence["manifests"], {"package.json": "{}"})
 
     def test_too_large_when_not_even_the_analysis_fits(self):
-        with self.assertRaises(remote_features.TooLarge):
-            self.interface(1_000)
+        side, send = self.read(1_000)
+        send.assert_not_called()
+        self.assertEqual(json.loads(side.answer)["error"], "request_failed")
+        self.assertIn("over the service's limit", json.loads(side.answer)["detail"])
 
     def test_tags_are_one_sorted_page_or_none_when_github_does_not_give_them(self):
         env = {"REPOSITORY": "o/r", "GITHUB_TOKEN": "t", "GITHUB_GRAPHQL_URL": "https://api.example/graphql"}
@@ -1178,7 +1187,23 @@ class InterfaceCommandTests(unittest.TestCase):
             self.assertEqual(limits[key], sorted(limits[key]), key)
 
 
-class InterfaceSyncTests(unittest.TestCase):
+def _keep(stored: dict):
+    """A download_stored that finds what `stored` holds under a store name, `(answer, key)`, laid out as
+    the store keeps it, and nothing under any other name."""
+
+    def download(env, name, dest):
+        if name in stored:
+            answer, key = stored[name]
+            dest.mkdir(parents=True)
+            (dest / "interface.json").write_text(answer if isinstance(answer, str) else json.dumps(answer))
+            (dest / "metadata.json").write_text(json.dumps({"kind": "interface", "key": key}))
+
+    return download
+
+
+class _SyncCase(unittest.TestCase):
+    """remote_features.py sync against a checkout of one commit and a local service."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -1192,13 +1217,12 @@ class InterfaceSyncTests(unittest.TestCase):
         (self.analysis / "analysis.json").write_text("{}")
         top = _analysis([_component("1", "App", {"src/a.ts": ["a.f"]}, "d")])
         parsed = (top, {"1": _analysis([_component("1.1", "Inner")])})
-        self.staged = root / "out" / "base"
-        self.staged.mkdir(parents=True)
+        self.work = root / "interface"
         self.env = {
             "REPOSITORY": "o/r",
             "CHECKOUT_DIR": str(checkout),
             "ANALYSIS_DIR": str(self.analysis),
-            "STAGE_DIR": str(root / "out"),
+            "INTERFACE_DIR": str(self.work),
             "ANALYZED_SHA": self.sha,
             "GITHUB_TOKEN": "ghs_can_write",
             "ACTIONS_ID_TOKEN_REQUEST_URL": "https://token.example",
@@ -1206,37 +1230,53 @@ class InterfaceSyncTests(unittest.TestCase):
             "RUNNER_TEMP": str(root),
             "GITHUB_OUTPUT": str(root / "github-output"),
         }
+        self.stored = {}  # what the interface store holds, by name: (answer, key)
         stubs = (
-            ("_bearer", {"Authorization": "Bearer oidc"}),
-            ("repository_tags", ["v1.0.0"]),
-            ("read_analysis", parsed),
+            ("_bearer", {"return_value": {"Authorization": "Bearer oidc"}}),
+            ("repository_tags", {"return_value": ["v1.0.0"]}),
+            ("read_analysis", {"return_value": parsed}),
+            ("download_stored", {"side_effect": _keep(self.stored)}),
         )
-        for name, value in stubs:
-            patch = mock.patch.object(remote_features, name, return_value=value)
+        for name, kwargs in stubs:
+            patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
             self.addCleanup(patch.stop)
 
-    def sync(self, env: dict, state: str) -> None:
-        """sync() exits 0 and sets the step output `interface` to `state`, which delivery reads."""
+    def sync(self, env: dict, state: str, store: str | None = None) -> None:
+        """sync() exits 0 and sets the step output `interface` to `state`, which delivery reads, and
+        `base_store` to `store`, the name the interface is stored under."""
         output = Path(env["GITHUB_OUTPUT"])
         output.write_text("")
         self.assertEqual(remote_features.sync(env), 0)
-        self.assertEqual(output.read_text(), f"interface={state}\n")
+        stored = "" if store is None else f"base_store={store}\n"
+        self.assertEqual(output.read_text(), f"interface={state}\n{stored}")
 
-    def run_sync(self, respond, state: str):
+    def run_sync(self, respond, state: str, store: str | None = None):
         service = _Server(respond)
         self.addCleanup(service.close)
         self.env["CLOSED_FUNCTIONS_URL"] = service.url
         with mock.patch("builtins.print") as printed:
-            self.sync(self.env, state)
+            self.sync(self.env, state, store)
         return service, [str(call.args[0]) for call in printed.call_args_list if "nterface" in str(call.args[0])]
 
     def written(self) -> list[bytes]:
-        paths = (self.analysis.parent / "interface.json", self.staged / "interface.json")
-        return [path.read_bytes() for path in paths if path.exists()]
+        """What delivery commits: the one interface.json sync hands on."""
+        path = self.work / "closed" / "interface.json"
+        return [path.read_bytes()] if path.exists() else []
 
-    def test_the_answer_is_written_as_sent_beside_the_analysis_and_into_the_staged_base(self):
-        service, _ = self.run_sync(_interface_answer, "read")
+    def error_document(self) -> dict:
+        """The error document sync handed on."""
+        [written] = self.written()
+        document = json.loads(written)
+        family = ["family"] if document["error"] == "too_many_entries" else []
+        self.assertEqual(list(document), ["repo", "sha", "error", *family, "detail"], "family for too_many_entries")
+        self.assertEqual((document["repo"], document["sha"]), ("o/r", self.sha))
+        return document
+
+
+class InterfaceSyncTests(_SyncCase):
+    def test_the_answer_is_handed_on_as_sent_for_delivery(self):
+        service, printed = self.run_sync(_interface_answer, "read")
         [request] = service.requests
         self.assertEqual((request["path"], request["headers"]["Authorization"]), ("/v1/interface", "Bearer oidc"))
         body = _sent(request)
@@ -1255,18 +1295,10 @@ class InterfaceSyncTests(unittest.TestCase):
         }
         self.assertEqual(json.loads(body["files"]["dependency-evidence.json"]), evidence)
         answer = _interface_answer("", request["body"])[1]
-        self.assertEqual(self.written(), [answer, answer])
-        self.assertFalse((self.analysis / "interface.json").exists(), "never in the state a later run seeds from")
-
-    def error_document(self) -> dict:
-        """The error document written beside the analysis and into the staged base, the same in both."""
-        first, second = self.written()
-        self.assertEqual(first, second)
-        document = json.loads(first)
-        family = ["family"] if document["error"] == "too_many_entries" else []
-        self.assertEqual(list(document), ["repo", "sha", "error", *family, "detail"], "family for too_many_entries")
-        self.assertEqual((document["repo"], document["sha"]), ("o/r", self.sha))
-        return document
+        self.assertEqual(self.written(), [answer])
+        self.assertEqual(printed, [f"Interface: read the interface of {self.sha[:7]}."])
+        self.assertFalse((self.analysis.parent / "interface.json").exists(), "only in its own directory")
+        self.assertFalse((self.work / "base").exists(), "nothing to store without a name")
 
     def test_every_try_that_gives_no_interface_stores_its_error_document_in_one_line(self):
         def slow(path, body):
@@ -1397,8 +1429,158 @@ class InterfaceSyncTests(unittest.TestCase):
         self.assertIn("id-token: write", document["detail"])
 
 
+class InterfaceStoreTests(_SyncCase):
+    """The interface store under sync: what is stored, what a later run reuses, and what it hands on."""
+
+    NAME = "codeboarding-interface-c-t"
+
+    def setUp(self):
+        super().setUp()
+        self.env["INTERFACE_BASE_NAME"] = self.NAME
+
+    def key(self, service: str) -> dict:
+        """The key sync's request to `service` has."""
+        components = remote_features.interface_components(self.analysis / "analysis.json")
+        return remote_features.interface_key(service, ["v1.0.0"], components)
+
+    def serve(self, respond=_interface_answer) -> _Server:
+        """A service whose URL the key names before anything is asked."""
+        service = _Server(respond)
+        self.addCleanup(service.close)
+        self.env["CLOSED_FUNCTIONS_URL"] = service.url
+        return service
+
+    def staged(self) -> tuple[bytes, dict]:
+        """What the store step uploads: the answer and its metadata."""
+        directory = self.work / "base"
+        return (directory / "interface.json").read_bytes(), json.loads((directory / "metadata.json").read_text())
+
+    def interface(self, extractor: str = EXTRACTOR) -> dict:
+        return {"schema": 1, "extractor": extractor, "sha": self.sha, "entries": []}
+
+    def test_a_final_answer_is_stored_under_the_commits_name_with_its_key(self):
+        service = self.serve()
+        with mock.patch("builtins.print"):
+            self.sync(self.env, "read", self.NAME)
+        [request] = service.requests
+        answer, metadata = self.staged()
+        self.assertEqual(answer, _interface_answer("", request["body"])[1])
+        self.assertEqual(metadata, {"kind": "interface", "commit": self.sha, "key": self.key(service.url)})
+        self.assertEqual(self.written(), [answer], "delivery commits the same bytes")
+
+    def test_a_final_answer_of_the_same_key_is_reused_without_asking_or_storing(self):
+        service = self.serve()
+        final_error = {"repo": "o/r", "sha": self.sha, "error": "over_budget", "detail": "over its time"}
+        for answer, state in ((self.interface(), "read"), (final_error, "failed")):
+            with self.subTest(answer["sha"] and state):
+                self.stored[self.NAME] = (answer, self.key(service.url))
+                with (
+                    mock.patch.object(remote_features.dependency_evidence, "collect") as collect,
+                    mock.patch("builtins.print") as printed,
+                ):
+                    self.sync(self.env, state)
+                collect.assert_not_called()
+                self.assertEqual(service.requests, [])
+                self.assertEqual([json.loads(w) for w in self.written()], [answer])
+                self.assertFalse((self.work / "base").exists(), "already stored")
+                self.assertIn(
+                    f"Interface: reused the stored interface of {self.sha[:7]}: its inputs are unchanged.",
+                    [str(call.args[0]) for call in printed.call_args_list],
+                )
+
+    def test_any_other_key_asks_again(self):
+        service = self.serve()
+        for part, value in (("tags", ["v2"]), ("analysis", "0"), ("evidence", "0"), ("schema", 0), ("service", "x")):
+            with self.subTest(part):
+                service.requests.clear()
+                self.stored[self.NAME] = (self.interface("2025.1.1"), {**self.key(service.url), part: value})
+                with mock.patch("builtins.print") as printed:
+                    self.sync(self.env, "read", self.NAME)
+                self.assertEqual(len(service.requests), 1)
+                self.assertEqual(json.loads(self.written()[0])["extractor"], EXTRACTOR)
+                self.assertEqual(self.staged()[1]["key"], self.key(service.url))
+                self.assertIn(
+                    f"Interface: asking again for {self.sha[:7]}: {part} changed.",
+                    [str(call.args[0]) for call in printed.call_args_list],
+                )
+
+    def test_only_a_final_answer_is_stored(self):
+        cases = (
+            ((422, {"error": "too_many_entries", "family": "npm"}), "failed", self.NAME),
+            ((422, {"error": "over_budget"}), "failed", self.NAME),
+            ((500, {"message": "broken"}), "failed", None),
+            ((403, {"error": "auth"}), "failed", None),
+            ((200, {"sha": self.sha}), "failed", None),
+        )
+        for answer, state, store in cases:
+            with self.subTest(answer[1]):
+                self.serve(lambda p, b: answer)
+                with mock.patch("builtins.print"):
+                    self.sync(self.env, state, store)
+                self.assertEqual((self.work / "base").exists(), store is not None)
+
+    def test_with_no_final_answer_the_stored_final_one_is_handed_on(self):
+        stored = self.interface("2025.1.1")
+        self.stored[self.NAME] = (stored, {"tags": "older"})
+        for respond in (lambda p, b: (500, {"message": "broken"}), lambda p, b: (200, b"{")):
+            with self.subTest():
+                self.serve(respond)
+                with mock.patch("builtins.print") as printed:
+                    self.sync(self.env, "read")
+                self.assertEqual([json.loads(w) for w in self.written()], [stored])
+                self.assertFalse((self.work / "base").exists(), "the stored one is not stored again")
+                self.assertIn(
+                    f"::notice::Interface of {self.sha[:7]}: handing on the final answer it had,"
+                    " this one is not final.",
+                    [str(call.args[0]) for call in printed.call_args_list],
+                )
+
+    def test_a_fresh_analysis_reads_nothing_stored_and_still_stores_its_answer(self):
+        service = self.serve()
+        self.stored[self.NAME] = (self.interface(), self.key(service.url))
+        with mock.patch("builtins.print"):
+            self.sync({**self.env, "FRESH_ANALYSIS": "true"}, "read", self.NAME)
+        remote_features.download_stored.assert_not_called()
+        self.assertEqual(len(service.requests), 1)
+
+    def test_an_answer_stored_for_another_commit_or_not_final_is_never_taken(self):
+        for answer in (
+            {**self.interface(), "sha": "another"},
+            {"repo": "o/r", "sha": self.sha, "error": "request_failed", "detail": "x"},
+            "{",
+        ):
+            with self.subTest(answer):
+                service = self.serve()
+                self.stored[self.NAME] = (answer, self.key(service.url))
+                with mock.patch("builtins.print"):
+                    self.sync(self.env, "read", self.NAME)
+                self.assertEqual(len(service.requests), 1)
+
+    def test_the_step_stops_itself_and_hands_on_an_error_document_or_the_stored_answer(self):
+        def slow(path, body):
+            time.sleep(2)
+            return _interface_answer(path, body)
+
+        for stored in (None, self.interface("2025.1.1")):
+            with self.subTest(stored=stored is not None):
+                self.stored.clear()
+                if stored:
+                    self.stored[self.NAME] = (stored, {"tags": "older"})
+                self.serve(slow)
+                with mock.patch.object(remote_features, "INTERFACE_STEP_SECONDS", 0.5), mock.patch("builtins.print"):
+                    self.sync(self.env, "read" if stored else "failed")
+                if stored:
+                    self.assertEqual([json.loads(w) for w in self.written()], [stored])
+                else:
+                    self.assertEqual(
+                        self.error_document()["detail"], "OutOfTime: no interface within the step's 0.5 seconds"
+                    )
+                self.assertFalse((self.work / "base").exists())
+
+
 class InterfaceReviewTests(unittest.TestCase):
-    """run_interface against a shallow checkout of the head, whose merge base it fetches when it needs it."""
+    """review_interface, in this process, against a shallow checkout of the head, whose merge base it
+    fetches into a repository of its own when it needs it."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -1413,110 +1595,142 @@ class InterfaceReviewTests(unittest.TestCase):
         _git(root, "clone", "-q", "--bare", str(work), str(self.remote))
         self.checkout = root / "checkout"
         _git(root, "clone", "-q", "--depth=1", f"file://{self.remote}", str(self.checkout))
-        self.artifact, head, self.base_dir = root / "artifact", root / "head", root / "base"
-        for directory in (self.artifact, head, self.base_dir):
+        self.artifact, head, base = root / "artifact", root / "head", root / "base"
+        for directory in (self.artifact, head, base):
             directory.mkdir()
             (directory / "analysis.json").write_text('{"components": []}')
+        self.work = root / "interface"
+        self.work.mkdir()
         self.env = {
             "REPOSITORY": "o/r",
+            "ARTIFACT_DIR": str(self.artifact),
             "CHECKOUT_DIR": str(self.checkout),
             "HEAD_ANALYSIS_PATH": str(head / "analysis.json"),
-            "BASE_ANALYSIS_PATH": str(self.base_dir / "analysis.json"),
+            "BASE_ANALYSIS_PATH": str(base / "analysis.json"),
+            "INTERFACE_DIR": str(self.work),
+            "INTERFACE_HEAD_NAME": "codeboarding-interface-head",
+            "INTERFACE_BASE_NAME": "codeboarding-interface-base",
             "GITHUB_TOKEN": "ghs_run",
             "GITHUB_SERVER_URL": str(root),
+            "GITHUB_OUTPUT": str(root / "github-output"),
             "RUNNER_TEMP": str(root),
         }
-        self.metadata = {"head_sha": self.head, "base_sha": "TIP", "merge_base_sha": self.base}
-        for name, value in (("repository_tags", []), ("read_analysis", (_analysis([]), {}))):
-            patch = mock.patch.object(remote_features, name, return_value=value)
+        self.metadata({"head_sha": self.head, "base_sha": "TIP", "merge_base_sha": self.base})
+        self.stored = {}  # what the interface store holds, by name: (answer, key)
+        stubs = (
+            ("repository_tags", {"return_value": []}),
+            ("read_analysis", {"return_value": (_analysis([]), {})}),
+            ("_bearer", {"return_value": {"Authorization": "Bearer ghs_run"}}),
+            ("download_stored", {"side_effect": _keep(self.stored)}),
+        )
+        for name, kwargs in stubs:
+            patch = mock.patch.object(remote_features, name, **kwargs)
             patch.start()
             self.addCleanup(patch.stop)
+
+    def metadata(self, metadata: dict) -> None:
+        (self.artifact / "metadata.json").write_text(json.dumps(metadata))
 
     def run_interface(self, respond):
         service = _Server(respond)
         self.addCleanup(service.close)
-        bearer = {"Authorization": "Bearer ghs_run"}
+        self.env["CLOSED_FUNCTIONS_URL"] = service.url
+        Path(self.env["GITHUB_OUTPUT"]).write_text("")
         with mock.patch("builtins.print") as printed:
-            remote_features.run_interface(service.url, bearer, self.env, self.artifact, self.metadata)
+            self.assertEqual(remote_features.review_interface(self.env), 0)
         return service, [str(call.args[0]) for call in printed.call_args_list]
 
     def closed(self) -> list[str]:
-        closed = self.artifact / "closed"
+        closed = self.work / "closed"
         return sorted(path.name for path in closed.iterdir()) if closed.exists() else []
 
-    def test_the_head_goes_in_the_artifact_and_a_current_baseline_is_copied_as_the_base(self):
-        saved = '{"sha": "%s",  "extractor": "%s"}' % (self.base, EXTRACTOR)  # spaced as json.dumps never is
-        (self.base_dir / "interface.json").write_text(saved)
+    def handed_on(self, name: str) -> dict:
+        return json.loads((self.work / "closed" / name).read_text())
+
+    def staged(self) -> dict:
+        """What the store steps upload, by role, and the step outputs that name it."""
+        outputs = dict(line.split("=", 1) for line in Path(self.env["GITHUB_OUTPUT"]).read_text().splitlines())
+        staged = {}
+        for role in ("head", "base"):
+            if (self.work / role).exists():
+                self.assertEqual(outputs.pop(f"{role}_store"), self.env[f"INTERFACE_{role.upper()}_NAME"])
+                staged[role] = json.loads((self.work / role / "interface.json").read_text())
+        self.assertEqual(outputs, {})
+        return staged
+
+    def key(self, side: str) -> dict:
+        """The key both sides' requests have: the same tags and component tree."""
+        components = remote_features.interface_components(Path(self.env[f"{side.upper()}_ANALYSIS_PATH"]))
+        return remote_features.interface_key(self.env["CLOSED_FUNCTIONS_URL"], [], components)
+
+    def interface(self, sha: str, extractor: str = EXTRACTOR) -> dict:
+        return {"schema": 1, "extractor": extractor, "sha": sha, "entries": []}
+
+    def asked(self, service) -> list[str]:
+        return [_sent(request)["sha"] for request in service.requests]
+
+    def test_both_sides_are_handed_on_and_staged_for_the_store(self):
         service, _ = self.run_interface(_interface_answer)
-        [request] = service.requests
-        self.assertEqual(_sent(request)["sha"], self.head, "the base is not asked for again")
+        self.assertEqual(self.asked(service), [self.head, self.base])
+        evidence = {_sent(r)["sha"]: _evidence(r) for r in service.requests}
+        self.assertEqual(evidence[self.base]["manifests"], {"package.json": '{"version": "1"}'}, "at the merge base")
+        self.assertEqual(evidence[self.base]["paths"], ["package.json"])
+        self.assertEqual(evidence[self.head]["manifests"], {"package.json": '{"version": "2"}'})
+        self.assertEqual(evidence[self.head]["statements"], {"a.py": [[1, "import os"]]})
         self.assertEqual(self.closed(), ["interface.base.json", "interface.json"])
-        answer = _interface_answer("", request["body"])[1]
-        self.assertEqual((self.artifact / "closed" / "interface.json").read_bytes(), answer)
-        self.assertEqual((self.artifact / "closed" / "interface.base.json").read_text(), saved)
+        answers = {sha: _interface_answer("", r["body"])[1] for sha, r in zip(self.asked(service), service.requests)}
+        self.assertEqual((self.work / "closed" / "interface.json").read_bytes(), answers[self.head])
+        self.assertEqual((self.work / "closed" / "interface.base.json").read_bytes(), answers[self.base])
+        self.assertEqual(
+            self.staged(), {"head": self.handed_on("interface.json"), "base": self.handed_on("interface.base.json")}
+        )
+
+    def test_the_base_is_fetched_into_a_repository_of_its_own_and_the_checkouts_is_untouched(self):
+        git_dir = self.checkout / ".git"
+        before = {path: path.read_bytes() for path in (git_dir / "shallow", git_dir / "config")}
+        self.run_interface(_interface_answer)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertFalse((git_dir / "worktrees").exists())
+        present = subprocess.run(["git", "-C", str(self.checkout), "cat-file", "-e", self.base], capture_output=True)
+        self.assertNotEqual(present.returncode, 0, "never fetched there")
+        self.assertEqual([path.name for path in self.work.glob("checkout-*")], [], "its own repository is removed")
 
     def test_no_merge_base_in_the_metadata_skips_the_base_and_fetches_nothing(self):
-        self.metadata = {"head_sha": self.head}
-        with mock.patch.object(remote_features, "_worktree") as worktree:
+        self.metadata({"head_sha": self.head})
+        with mock.patch.object(remote_features, "_checkout") as checkout:
             service, printed = self.run_interface(_interface_answer)
-        worktree.assert_not_called()
+        checkout.assert_not_called()
         self.assertEqual((len(service.requests), self.closed()), (1, ["interface.json"]))
         self.assertEqual(printed[-1], "Base interface skipped: the review's metadata names no merge base")
-
-    def test_the_base_is_read_too_unless_the_baseline_has_its_commit_from_this_extractor(self):
-        saved = self.base_dir / "interface.json"
-        older = {"sha": self.base, "extractor": "2025.1.1"}
-        failed = {"repo": "o/r", "sha": self.base, "error": "too_many_entries", "detail": "too many npm entries"}
-        for kept in (None, older, {"sha": "an ancestor", "extractor": EXTRACTOR}, "{", failed):
-            with self.subTest(kept=kept):
-                shutil.rmtree(self.artifact / "closed", ignore_errors=True)
-                saved.unlink(missing_ok=True)
-                if kept is not None:
-                    saved.write_text(kept if isinstance(kept, str) else json.dumps(kept))
-                service, printed = self.run_interface(_interface_answer)
-                evidence = {_sent(r)["sha"]: _evidence(r) for r in service.requests}
-                self.assertEqual(
-                    evidence[self.base]["manifests"], {"package.json": '{"version": "1"}'}, "at the merge base"
-                )
-                source = f"the baseline had no interface of {self.base[:7]} from {EXTRACTOR}"
-                self.assertEqual(printed[-1], f"Interface: saved closed/interface.base.json: {source}.")
-                self.assertEqual(evidence[self.base]["paths"], ["package.json"])
-                self.assertEqual(evidence[self.head]["manifests"], {"package.json": '{"version": "2"}'})
-                self.assertEqual(evidence[self.head]["statements"], {"a.py": [[1, "import os"]]})
-                self.assertEqual(self.closed(), ["interface.base.json", "interface.json"])
-                base = json.loads((self.artifact / "closed" / "interface.base.json").read_text())
-                self.assertEqual(base["sha"], self.base)
-        self.assertEqual(len(_git(self.checkout, "worktree", "list").splitlines()), 1, "the base worktree is removed")
 
     def test_the_merge_base_checkout_the_review_left_is_read_without_fetching(self):
         left = Path(self.env["RUNNER_TEMP"]) / "codeboarding-review" / "base"
         _git(left.parent.parent, "clone", "-q", str(self.remote), str(left))
         _git(left, "checkout", "-q", "--detach", self.base)
+        index = (left / ".git" / "index").read_bytes()
         self.env["GITHUB_SERVER_URL"] = str(left.parent / "nowhere")
         service, printed = self.run_interface(_interface_answer)
         evidence = {_sent(r)["sha"]: _evidence(r) for r in service.requests}
         self.assertEqual(evidence[self.base]["manifests"], {"package.json": '{"version": "1"}'}, printed)
         self.assertTrue(left.is_dir(), "not ours to remove")
+        self.assertEqual((left / ".git" / "index").read_bytes(), index, "not even its index is written")
 
-    def stored(self, name: str) -> dict:
-        return json.loads((self.artifact / "closed" / name).read_text())
-
-    def test_a_failed_head_is_stored_as_its_error_document_and_leaves_the_base_unasked(self):
-        # With no head there is no extractor to match and nothing to compare with, so the base is not
-        # read, nor copied from the baseline.
-        (self.base_dir / "interface.json").write_text(json.dumps({"sha": self.base, "extractor": EXTRACTOR}))
+    def test_a_failed_head_is_handed_on_as_its_error_document_and_leaves_the_base_unasked(self):
+        # With no head there is no extractor to match and nothing to compare with, so the base is not read.
         too_many = (422, {"error": "too_many_entries", "family": "maven"})
-        with mock.patch.object(remote_features, "_worktree") as worktree:
+        with mock.patch.object(remote_features, "_checkout") as checkout:
             service, printed = self.run_interface(lambda p, b: too_many)
-        worktree.assert_not_called()
-        self.assertEqual([_sent(r)["sha"] for r in service.requests], [self.head])
+        checkout.assert_not_called()
+        self.assertEqual(self.asked(service), [self.head])
         self.assertEqual(self.closed(), ["interface.json"])
         detail = "too many maven entries to read (the service answered 422)"
-        stored = self.stored("interface.json")
+        handed_on = self.handed_on("interface.json")
         self.assertEqual(
-            stored, {"repo": "o/r", "sha": self.head, "error": "too_many_entries", "family": "maven", "detail": detail}
+            handed_on,
+            {"repo": "o/r", "sha": self.head, "error": "too_many_entries", "family": "maven", "detail": detail},
         )
-        self.assertEqual(list(stored), ["repo", "sha", "error", "family", "detail"], "family after error")
+        self.assertEqual(list(handed_on), ["repo", "sha", "error", "family", "detail"], "family after error")
+        self.assertEqual(self.staged(), {"head": handed_on}, "a final error is stored like an interface")
         self.assertEqual(
             printed,
             [
@@ -1525,50 +1739,270 @@ class InterfaceReviewTests(unittest.TestCase):
             ],
         )
 
-    def test_a_failed_base_is_stored_as_its_error_document(self):
+    def test_a_failed_base_is_handed_on_as_its_error_document(self):
         def base_fails(path, body):
             return (500, {}) if _sent({"body": body})["sha"] == self.base else _interface_answer(path, body)
 
         _service, printed = self.run_interface(base_fails)
-        self.assertEqual(self.stored("interface.json")["sha"], self.head)
-        self.assertIn("extractor", self.stored("interface.json"))
-        self.assertEqual(self.stored("interface.base.json")["error"], "request_failed")
+        self.assertEqual(self.handed_on("interface.json")["sha"], self.head)
+        self.assertIn("extractor", self.handed_on("interface.json"))
+        self.assertEqual(self.handed_on("interface.base.json")["error"], "request_failed")
         self.assertEqual(
-            self.stored("interface.base.json")["detail"], "the service answered 500: Internal Server Error"
+            self.handed_on("interface.base.json")["detail"], "the service answered 500: Internal Server Error"
         )
+        self.assertEqual(list(self.staged()), ["head"], "a failure is not stored")
         self.assertTrue(printed[-1].startswith(f"::notice::Interface of {self.base[:7]} failed"), printed)
 
-    def test_no_credentials_store_the_heads_error_document_and_send_nothing(self):
-        service = _Server(_interface_answer)
-        self.addCleanup(service.close)
-        failure = RuntimeError("getting credentials failed: OSError: no token")
-        with mock.patch.object(remote_features, "_worktree") as worktree, mock.patch("builtins.print"):
-            remote_features.run_interface(service.url, failure, self.env, self.artifact, self.metadata)
-        worktree.assert_not_called()
+    def test_a_head_whose_bearer_cannot_be_had_is_its_error_document_and_sends_nothing(self):
+        with mock.patch.object(remote_features, "_bearer", side_effect=OSError("no token")):
+            service, _printed = self.run_interface(_interface_answer)
         self.assertEqual(service.requests, [])
-        detail = "RuntimeError: getting credentials failed: OSError: no token"
         self.assertEqual(self.closed(), ["interface.json"])
         self.assertEqual(
-            self.stored("interface.json"),
-            {"repo": "o/r", "sha": self.head, "error": "request_failed", "detail": detail},
+            self.handed_on("interface.json"),
+            {"repo": "o/r", "sha": self.head, "error": "request_failed", "detail": "OSError: no token"},
         )
 
-    def test_a_base_that_cannot_be_checked_out_is_stored_as_its_error_document(self):
-        with mock.patch.object(remote_features, "_worktree", side_effect=RuntimeError("could not fetch it")):
-            self.run_interface(_interface_answer)
+    def test_a_base_that_cannot_be_checked_out_is_handed_on_as_its_error_document(self):
+        self.env["GITHUB_SERVER_URL"] = str(Path(self.env["RUNNER_TEMP"]) / "nowhere")
+        self.run_interface(_interface_answer)
         self.assertEqual(
-            self.stored("interface.base.json"),
-            {"repo": "o/r", "sha": self.base, "error": "request_failed", "detail": "RuntimeError: could not fetch it"},
+            self.handed_on("interface.base.json"),
+            {
+                "repo": "o/r",
+                "sha": self.base,
+                "error": "request_failed",
+                "detail": f"RuntimeError: could not fetch {self.base[:7]}",
+            },
         )
 
+    def serve_stored(self, side: str, answer: dict):
+        """A review whose store holds `answer` for `side`, with the key this run's request has."""
+        service = _Server(_interface_answer)
+        self.addCleanup(service.close)
+        self.env["CLOSED_FUNCTIONS_URL"] = service.url
+        self.stored[f"codeboarding-interface-{side}"] = (answer, self.key(side))
+        Path(self.env["GITHUB_OUTPUT"]).write_text("")
+        with mock.patch("builtins.print"):
+            remote_features.review_interface(self.env)
+        return service
 
-class InterfaceWiringTests(_ServiceCase):
-    def test_the_review_sends_the_interface_its_bearer_and_no_model_key(self):
-        self.env.update(LLM="openai", OPENAI_API_KEY="sk-secret")
-        self.run_service()
-        (call,) = remote_features.run_interface.call_args_list
-        self.assertEqual(call.args[1], {"Authorization": "Bearer ghs_run"})
-        self.assertEqual(call.args[4]["merge_base_sha"], "B")
+    def test_a_stored_base_from_the_heads_extractor_is_reused(self):
+        stored = self.interface(self.base)
+        service = self.serve_stored("base", stored)
+        self.assertEqual(self.asked(service), [self.head])
+        self.assertEqual(self.handed_on("interface.base.json"), stored)
+        self.assertEqual(list(self.staged()), ["head"])
+
+    def test_a_stored_base_from_another_extractor_is_asked_again(self):
+        service = self.serve_stored("base", self.interface(self.base, "2025.1.1"))
+        self.assertEqual(self.asked(service), [self.head, self.base])
+        self.assertEqual(self.handed_on("interface.base.json")["extractor"], EXTRACTOR)
+        self.assertEqual(self.staged()["base"]["extractor"], EXTRACTOR, "the newer one replaces it in the store")
+
+    def serve_stored_head(self, respond):
+        """A review whose head the store holds from an older extractor, with an equal key, and whose base it
+        does not hold: the service reads the base with EXTRACTOR, so the head is asked again."""
+        service = _Server(respond)
+        self.addCleanup(service.close)
+        self.env["CLOSED_FUNCTIONS_URL"] = service.url
+        self.stored["codeboarding-interface-head"] = (self.interface(self.head, "2025.1.1"), self.key("head"))
+        Path(self.env["GITHUB_OUTPUT"]).write_text("")
+        with mock.patch("builtins.print") as printed:
+            remote_features.review_interface(self.env)
+        return service, [str(call.args[0]) for call in printed.call_args_list]
+
+    def test_a_stored_head_is_asked_again_when_the_service_read_the_base_with_another_extractor(self):
+        service, printed = self.serve_stored_head(_interface_answer)
+        self.assertEqual(self.asked(service), [self.base, self.head])
+        self.assertIn(f"Interface: asking again for {self.head[:7]}: the other side's is from {EXTRACTOR}.", printed)
+        self.assertEqual(self.handed_on("interface.json")["extractor"], EXTRACTOR)
+        self.assertEqual(self.handed_on("interface.base.json")["extractor"], EXTRACTOR)
+        self.assertEqual(
+            {role: answer["extractor"] for role, answer in self.staged().items()},
+            {"head": EXTRACTOR, "base": EXTRACTOR},
+        )
+
+    def test_a_failed_retry_keeps_the_good_head_and_never_hands_on_two_extractors(self):
+        # The retry of the head fails: the stored head stays this run's head, still in the store, and the base,
+        # from another extractor, is stored but not handed on beside it.
+        for failure in ((500, {"message": "broken"}), (200, b"{"), (403, {"error": "auth"})):
+            with self.subTest(failure[0]):
+                shutil.rmtree(self.work)
+                self.work.mkdir()
+
+                def respond(path, body):
+                    return failure if _sent({"body": body})["sha"] == self.head else _interface_answer(path, body)
+
+                service, printed = self.serve_stored_head(respond)
+                self.assertEqual(self.asked(service), [self.base, self.head])
+                self.assertEqual(self.handed_on("interface.json"), self.interface(self.head, "2025.1.1"))
+                self.assertEqual(self.closed(), ["interface.json"])
+                self.assertIn("Base interface left out: it is not from the head's extractor, 2025.1.1", printed)
+                staged = self.staged()
+                self.assertEqual(list(staged), ["base"], "the head is still the stored one, so it is not stored again")
+                self.assertEqual(staged["base"]["extractor"], EXTRACTOR)
+
+    def test_a_fork_stores_no_head(self):
+        self.env["INTERFACE_HEAD_NAME"] = ""
+        self.run_interface(_interface_answer)
+        self.assertEqual(list(self.staged()), ["base"])
+        self.assertEqual(self.closed(), ["interface.base.json", "interface.json"])
+
+    def test_the_bound_stops_the_base_and_keeps_the_head_with_no_checkout_left(self):
+        def slow_base(path, body):
+            if _sent({"body": body})["sha"] == self.base:
+                time.sleep(3)
+            return _interface_answer(path, body)
+
+        with mock.patch.object(remote_features, "INTERFACE_STEP_SECONDS", 1.5):
+            _service, printed = self.run_interface(slow_base)
+        self.assertEqual(self.handed_on("interface.json")["extractor"], EXTRACTOR)
+        self.assertEqual(
+            self.handed_on("interface.base.json")["detail"], "OutOfTime: no interface within the step's 1.5 seconds"
+        )
+        self.assertEqual(list(self.staged()), ["head"])
+        self.assertEqual([path.name for path in self.work.glob("checkout-*")], [])
+
+
+class InterfaceProcessTests(unittest.TestCase):
+    """The review step runs the interface in a process of its own beside the guide's request: nothing either
+    does reaches the other, and the step waits for it no longer than its bound."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.env = {**os.environ, **_workspace(self.root)}
+        checkout = Path(self.env["CHECKOUT_DIR"])
+        _git(checkout, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "head")
+        self.head = _git(checkout, "rev-parse", "HEAD")
+        (Path(self.env["ARTIFACT_DIR"]) / "metadata.json").write_text(json.dumps({"head_sha": self.head}))
+        # The interface process cannot see this process's stubs: a stand-in for the engine's parser, first on
+        # its path, reads any analysis as an empty component tree.
+        stub = self.root / "stub" / "diagram_analysis"
+        stub.mkdir(parents=True)
+        (stub / "__init__.py").write_text("")
+        (stub / "analysis_json.py").write_text(
+            "from types import SimpleNamespace\n\n\n"
+            "def parse_unified_analysis(document):\n"
+            "    return SimpleNamespace(components=[]), {}\n"
+        )
+        self.env.update(
+            INTERFACE_DIR=str(self.root / "interface"),
+            PYTHONPATH=str(stub.parent),
+            GITHUB_OUTPUT=str(self.root / "github-output"),
+            LICENSE_KEY="LIC",
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN="request-token",
+        )
+        for name in ("STAGE_DIR", "GUIDE_STATE", "LLM", "GITHUB_ACTIONS"):
+            self.env.pop(name, None)
+        for name, kwargs in (
+            ("_github_json", {"side_effect": _github_json}),
+            ("_contents", {"return_value": "base"}),
+            ("call_graph", {"return_value": {"nodes": {}, "edges": []}}),
+            ("read_analysis", {"return_value": (_analysis([]), {})}),
+        ):
+            patch = mock.patch.object(remote_features, name, **kwargs)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def serve(self, respond) -> _Server:
+        service = _Server(respond)
+        self.addCleanup(service.close)
+        self.env.update(
+            CLOSED_FUNCTIONS_URL=service.url,
+            ACTIONS_ID_TOKEN_REQUEST_URL=f"{service.url}/oidc",
+            GITHUB_GRAPHQL_URL=f"{service.url}/graphql",
+        )
+        return service
+
+    def run_main(self) -> list[str]:
+        Path(self.env["GITHUB_OUTPUT"]).write_text("")
+        with mock.patch("builtins.print") as printed:
+            self.assertEqual(remote_features.main(self.env), 0)
+        return [str(call.args[0]) for call in printed.call_args_list]
+
+    def test_the_guide_keeps_its_credentials_while_the_interface_mints_its_own_beside_it(self):
+        # Whoever mints first is held until the other has minted its token, read its license and sent its
+        # request: a credential file the two shared would be gone by then, and the first request would go
+        # without its license or not at all.
+        minted, sent = threading.Event(), threading.Event()
+        mints = []
+
+        def respond(path, body):
+            if path.startswith("/oidc"):
+                mints.append(path)
+                if len(mints) == 1:
+                    sent.wait(30)
+                else:
+                    minted.set()
+                return 200, {"value": "oidc"}
+            if path == "/graphql":
+                return 200, {"data": {"repository": {"refs": {"nodes": []}}}}
+            if minted.is_set():
+                sent.set()
+            return _interface_answer(path, body) if path == "/v1/interface" else (200, {"guide": GUIDE})
+
+        service = self.serve(respond)
+        self.run_main()
+        authorization = {
+            r["path"]: r["headers"]["Authorization"] for r in service.requests if r["path"].startswith("/v1/")
+        }
+        bearer = "Bearer oidc~codeboarding-license~LIC"
+        self.assertEqual(authorization, {"/v1/review-guide": bearer, "/v1/interface": bearer})
+        self.assertEqual(len(mints), 2, "each mints its own token")
+        self.assertEqual(_read(self.env, "review_guide.json"), SAVED_GUIDE)
+        self.assertEqual(_read(self.env, "closed/interface.json")["sha"], self.head)
+        self.assertEqual(list(self.root.glob("**/codeboarding-guide-license.txt")), [], "nothing on disk")
+
+    def test_its_log_files_and_outputs_reach_the_review_only_once_it_is_done(self):
+        # What the process left in its own directory, and nothing before it ended.
+        work = Path(self.env["INTERFACE_DIR"])
+        (work / "closed").mkdir(parents=True)
+        (work / "closed" / "interface.json").write_text('{"sha": "H",  "extractor": "x"}')
+        (work / "closed" / "interface.base.json").write_text('{"sha": "B",  "extractor": "x"}')
+        (work / "log").write_text("Interface: read the interface of H.\n")
+        (work / "outputs").write_text("head_store=codeboarding-interface-h-t\n")
+        done = subprocess.Popen([sys.executable, "-c", "pass"])
+        done.wait()
+        Path(self.env["GITHUB_OUTPUT"]).write_text("pointer=true\n")
+        with mock.patch("builtins.print") as printed:
+            remote_features.finish_interface((done, time.monotonic()), self.env, {"head": "H"})
+        self.assertEqual(printed.call_args_list, [mock.call("Interface: read the interface of H.\n", end="")])
+        closed = Path(self.env["ARTIFACT_DIR"]) / "closed"
+        for name in ("interface.json", "interface.base.json"):
+            self.assertEqual((closed / name).read_bytes(), (work / "closed" / name).read_bytes())
+        self.assertEqual(
+            Path(self.env["GITHUB_OUTPUT"]).read_text(), "pointer=true\nhead_store=codeboarding-interface-h-t\n"
+        )
+
+    def test_an_interface_past_its_bound_is_stopped_and_its_head_gets_an_error_document(self):
+        self.serve(lambda path, body: (200, {"value": "oidc"} if path.startswith("/oidc") else {"guide": GUIDE}))
+        sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+        real_popen = subprocess.Popen
+        with (
+            mock.patch.object(remote_features, "INTERFACE_STEP_SECONDS", 0.5),
+            mock.patch.object(remote_features, "INTERFACE_GRACE_SECONDS", 0.5),
+            mock.patch.object(
+                remote_features.subprocess, "Popen", lambda _argv, **kwargs: real_popen(sleeper, **kwargs)
+            ),
+        ):
+            started = time.monotonic()
+            printed = self.run_main()
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertIn("::notice::Interface stopped: still reading after its 0.5 seconds", printed)
+        document = _read(self.env, "closed/interface.json")
+        self.assertEqual((document["sha"], document["error"]), (self.head, "request_failed"))
+        self.assertIn("stopped (exit -9) before saving a result", document["detail"])
+        self.assertEqual(_read(self.env, "review_guide.json"), SAVED_GUIDE, "the guide is untouched")
+
+    def test_nothing_is_started_without_a_url(self):
+        self.env["CLOSED_FUNCTIONS_URL"] = ""
+        with mock.patch.object(remote_features.subprocess, "Popen") as popen:
+            self.run_main()
+        popen.assert_not_called()
+        self.assertFalse(Path(self.env["INTERFACE_DIR"]).exists())
 
 
 if __name__ == "__main__":

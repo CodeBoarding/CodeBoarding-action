@@ -3,7 +3,9 @@
 # expired artifact or a token without actions:read leave DEST absent, and the caller
 # looks elsewhere; an API error that persists fails, since looking elsewhere can end
 # in a paid analysis from scratch. Outputs artifact_id, and renew when
-# RENEW_WITHIN_DAYS is set.
+# RENEW_WITHIN_DAYS is set. OPTIONAL=true is for a fetch the run does as well
+# without (the interface store): a miss says nothing, and an API error is one plain
+# line rather than a failure.
 set -euo pipefail
 # shellcheck source=scripts/action/analysis-state.sh
 source "$(dirname "$0")/analysis-state.sh"
@@ -13,10 +15,18 @@ source "$(dirname "$0")/analysis-state.sh"
 rm -rf "${DEST:?}"
 [ -n "${ARTIFACT_NAME:-}" ] || exit 0
 
-listing="$(list_artifacts "$ARTIFACT_NAME" 10)" || fail "Could not list the stored analyses in $REPOSITORY. Re-run the job."
+optional="${OPTIONAL:-false}"
+# Fails, or for an optional fetch says why it goes on without the artifact.
+give_up() {
+  [ "$optional" = true ] || fail "$1 Re-run the job."
+  echo "Going on without $ARTIFACT_NAME: $1"
+  exit 0
+}
+
+listing="$(list_artifacts "$ARTIFACT_NAME" 10)" || give_up "Could not list the stored analyses in $REPOSITORY."
 read -r _ selected _ expires _ <<< "$listing" || true
 if [ -z "${selected:-}" ]; then
-  echo "::notice::No stored $ARTIFACT_NAME to reuse."
+  [ "$optional" = true ] || echo "::notice::No stored $ARTIFACT_NAME to reuse."
   exit 0
 fi
 
@@ -36,7 +46,7 @@ api_to "$archive" "repos/$REPOSITORY/actions/artifacts/$selected/zip" || status=
 if [ "$status" != 0 ]; then
   rm -f "$archive"
   # Listed a moment ago, so a denial is the artifact expiring or being deleted since.
-  [ "$status" = 3 ] || fail "Could not download $ARTIFACT_NAME from $REPOSITORY. Re-run the job."
+  [ "$status" = 3 ] || give_up "Could not download $ARTIFACT_NAME from $REPOSITORY."
   echo "::warning::$ARTIFACT_NAME is gone since it was listed."
   exit 0
 fi
