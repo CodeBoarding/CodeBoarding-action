@@ -114,7 +114,7 @@ The action requests 14-day retention for it; a repository or organisation policy
 
 Every analysis a run makes is stored as a workflow artifact named `codeboarding-base-<commit>-<tree>`, for the commit it describes and that commit's tree without the analysis files `sync` commits. A run hands Core the nearest stored analysis it may use, and Core brings it up to date: nothing to do when nothing changed, a replay when the depth changed, a regrouping when the CodeBoarding version or the model changed, otherwise an incremental update of the files that changed.
 
-Each review seeds the head analysis from this pull request's own previous run, so a run only covers the commits pushed since it; a small `codeboarding-warmstart-pr<N>` artifact points the next run at it. With nothing to continue, the head starts from the merge base's analysis: the one stored for that commit, the analysis branch's entry for it, or the analysis of the base branch fewest files away from it, older or newer. Only when there is none is the base built from scratch, once: a second review that needs the same base waits for the first one's job instead: it takes the base when that job has stored it, fails with a link to that run when it failed, and builds the base itself only when that run was cancelled or timed out. Sync continues from the analysis branch's latest entry, or from a stored analysis of the same files grown from it, such as a pull request's head after a squash merge. A run that fails keeps its static analysis briefly, so the next one starting from scratch does not redo it. `fresh_analysis: true` reuses nothing.
+Each review seeds the head analysis from this pull request's own previous run, so a run only covers the commits pushed since it; a small `codeboarding-warmstart-pr<N>` artifact points the next run at it and carries its latest review guide and latest usable Flow review. With nothing to continue, the head starts from the merge base's analysis: the one stored for that commit, the analysis branch's entry for it, or the analysis of the base branch fewest files away from it, older or newer. Only when there is none is the base built from scratch, once: a second review that needs the same base waits for the first one's job instead: it takes the base when that job has stored it, fails with a link to that run when it failed, and builds the base itself only when that run was cancelled or timed out. Sync continues from the analysis branch's latest entry, or from a stored analysis of the same files grown from it, such as a pull request's head after a squash merge. A run that fails keeps its static analysis briefly, so the next one starting from scratch does not redo it. `fresh_analysis: true` reuses nothing.
 
 A missing artifact, an expired one, or a token without `actions: read` all mean the run looks further, and at worst analyzes from scratch. Any other GitHub API error is retried once, and then fails the run rather than paying for an analysis from scratch. The token is `github_token`, even when the workflow also exports `GH_TOKEN`. Stored analyses are read only when the run that produced them worked on this repository's own code, so a fork cannot leave one behind for a later run to load. On GitHub Enterprise Server, where `actions/upload-artifact@v4` is unsupported, nothing is stored or reused and every review derives from the committed baseline.
 
@@ -179,54 +179,38 @@ the licence is recorded and reported but not spent, and nothing meters that comb
 today. The job summary says so on every run, rather than leaving you to infer it from the
 tier name.
 
-The review guide and architecture checks are the exception to "directly": their code
-runs on CodeBoarding's service, so your key travels with that request, is used for that run
-and is neither stored nor logged. A provider the service cannot call, such as a custom base
-URL, LiteLLM or a self-hosted Ollama, keeps its key on the runner: those features make no
-model call, and the run never falls back to CodeBoarding's model.
+The review guide is the exception to "directly": its code runs on CodeBoarding's service,
+so your key travels with that request, is used for that run and is neither stored nor logged.
+A provider the service cannot call, such as a custom base URL, LiteLLM, Anthropic, Bedrock or Ollama,
+keeps its key on the runner: no guide is requested, and the run never falls back to
+CodeBoarding's model.
 
-The action independently calls `POST /v1/review-guide` and `POST /v1/architecture` on the
-same `review_guide_url` base URL. There is no discovery request. Both receive the same
-required analysis inputs. The guide endpoint returns `{guide, usage, timingsMs}`; the action
-saves the bare guide as `review_guide.json`. Architecture returns `{envelope, usage}`; its
-envelope is saved unchanged as `closed/architecture.json`, including partial, skipped and
-failed results. Failure of either request does not prevent the other or fail the review.
-The guide's request body, the same xz-compressed bytes the service receives, is saved as
-`closed/bundle.json.xz`, so the guide can be generated again later from the same inputs. It
-never carries `source.json`, and it is left out when no guide request goes out.
+The action calls `POST /v1/review-guide` on the `review_guide_url` base URL with the
+analysis of both commits, the pull request and its changed files. The service answers with the
+review journeys and their Flow review, `guide.flowReview`: a `status` (`ok`, `partial` or
+`unchecked`), its `issues`, and the current `findings`, each a warning or a risk anchored to
+changed lines. The action saves two files in the review artifact: `review_guide.json`, the guide
+without `flowReview`, and `warnings.json`, that review as `{repo, pr, headSha, status, issues,
+findings}`, naming the repository, pull request and head commit it describes. Only `ok` is a
+complete review: `partial` checked less than the whole change, and `unchecked`, like a missing
+guide, means the change was not reviewed, which the run logs as a notice rather than as no
+findings. The request body, the same xz-compressed bytes the service receives, is saved as
+`closed/bundle.json.xz`, so the guide can be generated again later from the same inputs. A failed
+request does not fail the review.
 
-A third request, `POST /v1/merge-risk`, goes to the same base URL at the same time and sends
-no analysis: only the pull request's title, description and changed files with their patches, as
-GitHub lists them. The service counts size and tests itself, asks a fixed eight-question checklist
-about the diff (sign-in and access, billing, stored data, releases, dependency and platform versions,
-public interfaces), has a model decide each answer and a second pass drop the false alarms, with a
-sentence and the changed line behind each risk it keeps. With your own provider key it sends the
-same provider headers as the guide: your model makes the decision and the review, and the
-checklist's classifier, which only CodeBoarding's key can reach, is skipped. The request says
-`"version": 2`; the service lets no model read an earlier version's diff, since that Action sent no
-provider headers even for a run with its own key. With
-`closed_features_source: false` it sends neither patches nor the description, only each file's
-path, additions and deletions; a diff too large to send with its patches goes the same way.
-Without patches the checklist cannot run: the answer comes back `partial` with size and tests only,
-the run logs a notice, and the web platform shows the level as not assessed rather than reading the
-silence as clean. This input does not keep code from the review guide, whose request carries the
-changed files at both commits.
-The answer is saved as `closed/merge_risk.json` with the head it describes, and summed up in one
-hidden line of the review comment, `<!-- codeboarding:merge_risk {json} -->`, which the web
-platform's dashboard reads. When the request fails, or the pull request moved on to a newer head
-during the run, neither is written and the run logs one notice.
+The `codeboarding-warmstart-pr<N>` pointer keeps two things for the next push, each on its own:
+the latest valid guide and the latest usable Flow review. A nonempty `partial` review supplies
+verified findings for reassessment. Its pointer also carries up to six omitted findings from earlier
+reviews, newest first, until a complete review replaces the history. Only the pointer has `carried`;
+the published `warnings.json` never lists old findings as current. An empty `partial`, an `unchecked`
+review or a failed request preserves the earlier review. Only an `ok` review with no findings clears it.
 
-Only architecture receives optional `source.json`: tracked Python, JavaScript/TypeScript
-and C# files (`.py`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.cs`, `.csproj`), excluding
-dependency/build directories, docs/public/fixtures, minified JS and TypeScript declarations.
-Symlinks are not read. Individual files are capped at 300 KB and source at 16 MB. If adding
-source exceeds the 4.3 MB compressed request limit, it is omitted with a reason; architecture
-still runs with the required inputs. `closed_features_source: false` also omits source, and
-merge risk then sends its file list without patches and leaves out the pull request's description.
-An unsupported provider skips the guide, but architecture can still return measured findings, and
-merge risk returns size and tests only (`unchecked: no_model`).
+The next run sends `previous` and `previousWarnings` with the diff since each was generated,
+only for this repository and pull request. A fresh analysis ignores both inputs but keeps them
+available if generation fails. After a rebase, or if the previous commit cannot be confirmed as
+an ancestor within the fetched history, the service reviews the current change from scratch.
 
-A fourth request, `POST /v1/interface`, reads what one commit provides to and requires from other
+A second request, `POST /v1/interface`, sent beside the guide's, reads what one commit provides to and requires from other
 repositories: the packages it publishes and depends on, and the symbols it imports. The service parses
 and calls no model, so no provider headers are sent. The request carries the analysis's component tree
 (which component holds each file, nothing more), the repository's newest 100 tag names, and
@@ -265,7 +249,7 @@ service can tell a cut interface from a whole one, and the log names how many an
   so the sync job needs `id-token: write`.
 
 **Sync now sends this repository's manifests, import statements and file list to the service on every push** while
-`closed_features_source` is on, which is the default. Set it to `false` to keep them on the runner.
+`review_guide_url` is set, which is the default. Set it to `''` to keep them on the runner.
 
 When the service gives no interface, an error document is saved in its place, wherever the interface
 would have been, so a reader can tell a failed read from none:
@@ -286,8 +270,8 @@ ending in `...`. Each is one line in the log, a notice unless the service answer
 or the request was not sent; none fails the run or the step. A sync whose interface step crashed before
 saving anything stores a `request_failed` error document too, so `codeboarding/baseline` never keeps an
 older commit's interface.
-With `closed_features_source: false`, or an empty `review_guide_url`, it is not asked for and nothing is
-saved: a sync removes it from the baseline.
+With an empty `review_guide_url` it is not asked for and nothing is saved: a sync removes it from the
+baseline.
 
 ### Providers
 
@@ -474,10 +458,10 @@ What is sent to `POST /v1/briefing` on `review_guide_url`, authenticated with th
 - **Issues**, never pull requests. The first run reads the open issues and those closed in the last 90 days, at most 1000 of each; later runs read those updated since, at most 1000, plus up to 100 stored open issues whose linked pull request is still open, taking turns when there are more. Later runs pick up what a limit skipped. For each: number, title, the first 2000 characters of the body, URL, state, open, close and update times, the author's login, bot flag and association, labels, assignees, the closing pull request, and linked pull requests (number, title, URL, state, draft, review decision, checks, author, last update, whether it closes the issue).
 - **Every open issue's number** (up to 5000), by the first update of each day (UTC), so the service can drop one that was deleted, transferred or made a discussion.
 - **Merged pull requests** into the analysed branch: the last 56 days on the first run, then those merged since, scanning at most the 1000 most recently updated. At most 500 a run, oldest first, so later runs read the rest. For each: number, title, URL, author, merge time, approvers and up to 300 changed paths. No code and no diffs.
-- **Architecture findings**: the `closed/architecture.json` from each one's newest successful CodeBoarding review artifact, for at most 40 merges per run plus 10 merged in the last 14 days (the artifact's retention) whose findings were not found yet. Only a review of this repository's own branch counts, never a fork's, and only when the artifact's `metadata.json` names that pull request. Artifacts over 50 MB are not downloaded, and neither file is read past 1 MB. Findings that would take the request over the service's size limit wait for a later run.
+- **Flow reviews**: the `warnings.json` in each one's newest successful CodeBoarding review artifact, unchanged and keyed by pull request number, for at most 40 merges per run plus 10 merged in the last 14 days (the artifact's retention) whose review was not found yet. Only an `ok` or `partial` review counts: a missing or `unchecked` one is not sent, so the merge stays unread rather than reading as clean, and is looked for again. Only a review of this repository's own branch counts, never a fork's, and only when the artifact's `metadata.json` names that pull request and `warnings.json` names this repository, that pull request and its merged head commit. Artifacts over 50 MB are not downloaded, `metadata.json` is not read past 1 MB and `warnings.json` not past 6 MB. Reviews that would take the request over the service's size limit wait for a later run.
 - **The current problem list**, which the service updates and sends back. It keeps none of this.
 
-What is written: one file, `problems.json`, on `codeboarding/briefing`, one commit per update (`Update problem history (<n> problems, through #<pr>)`) through the git data API. Like `codeboarding/baseline`, that branch is an orphan that is never merged and holds no workflow, so writing it runs nothing. It holds the last 56 days of merged pull requests, the issues above without their body (only the first sentence, and a `Priority:` line or CodeBoarding marker), High and Medium architecture findings, and the problems derived from them with a short status and priority history. The CodeBoarding web platform reads it from there.
+What is written: one file, `problems.json`, on `codeboarding/briefing`, one commit per update (`Update problem history (<n> problems, through #<pr>)`) through the git data API. Like `codeboarding/baseline`, that branch is an orphan that is never merged and holds no workflow, so writing it runs nothing. It holds the last 56 days of merged pull requests, the issues above without their body (only the first sentence, and a `Priority:` line or CodeBoarding marker), the risks from those Flow reviews, and the problems derived from them with a short status and priority history. The CodeBoarding web platform reads it from there.
 
 The update runs after the baseline is saved, stops itself after 10 minutes and never fails the run: a missing permission, an unreachable service, a busy branch or a ruleset on `codeboarding/briefing` is a notice or warning in the log. Without `id-token: write` the update is skipped with a notice rather than sending the `GITHUB_TOKEN` in its place, since that token can write to this repository. `review_guide_url: ''` turns it off with the review features. Delete the branch to drop the history; the next sync starts it again.
 
@@ -499,8 +483,7 @@ The update runs after the baseline is saved, stops itself after 10 minutes and n
 | `github_token` | both | `${{ github.token }}` | Token for comments and sync delivery. |
 | `codeboarding_analysis_location` | both | `codeboarding_branch` | Where the synced branch's analysis is stored: `codeboarding_branch` (on `codeboarding/baseline`, for the default branch; the code is never written) or `in_place` (committed as `.codeboarding/` on the synced branch). Sync saves it there and review reads it from there. |
 | `warmstart_retention_days` | review | `5` | Days to keep a pull request head's analysis. Only the pull request's next runs read it; one idle for longer starts again from the base. |
-| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Shared base URL for `/v1/review-guide`, `/v1/architecture`, `/v1/merge-risk` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, `closed/architecture.json`, `closed/merge_risk.json`, `closed/interface.json` and `closed/interface.base.json` and the guide's request (`closed/bundle.json.xz`) in the review artifact; sync saves `interface.json` beside `analysis.json` on `codeboarding/baseline`. Set to `''` to disable them all. Never fails the run. |
-| `closed_features_source` | both | `true` | Whether architecture checks and the interface may read this repository's source. Only the architecture and interface requests carry it, capped in size, and the service keeps nothing. The model sees code around a finding, never the tree. With `false`, source-dependent checks and model review do not run, and the result says so; merge risk sends the changed files' paths and line counts without their patches, and not the pull request's description; the interface is not read, in review or sync. It does not change what the review guide's request carries. |
+| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Base URL for `/v1/review-guide` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, its Flow review as `warnings.json`, the guide's request (`closed/bundle.json.xz`), `closed/interface.json` and `closed/interface.base.json` in the review artifact; sync saves `interface.json` beside `analysis.json` on `codeboarding/baseline`. Set to `''` to disable them all. Never fails the run. |
 | `problem_history` | sync | `false` | Opt-in. With `'true'`, each sync sends this repository's issues and merged pull requests to `review_guide_url` and commits the returned problem list as `problems.json` on the orphan branch `codeboarding/briefing`. Needs `contents: write`, `issues: read`, `pull-requests: read`, `actions: read` and `id-token: write` on the sync job. See [Problem history](#problem-history). Never fails the run. |
 
 `target_branch` and `sync_strategy` are deprecated, and read as the `codeboarding_analysis_location` they stand for, with a warning: `sync_strategy: push` as `in_place`, `sync_strategy: pull_request` as `codeboarding_branch`. `target_branch` is accepted only when it names the branch the run is on: the push trigger picks the branch. `force_full: true` is ignored with a warning. Anything the new input cannot express fails, linking to [moving an existing setup](#moving-an-existing-setup).

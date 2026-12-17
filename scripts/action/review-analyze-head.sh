@@ -16,10 +16,12 @@ export BASE_DIGEST
 grown_from_base() { [ -n "$BASE_DIGEST" ] && [ "$(json_field "$1/metadata.json" base_digest)" = "$BASE_DIGEST" ]; }
 
 seed_source=base exact=false
+# Fresh analysis skips the graph seed but still needs the saved review if this request fails.
+fetch_stored "${WARMSTART_NAME:-}" "$pointer" || true
 if [ "${FRESH_ANALYSIS:-false}" != true ] && [ -n "${HEAD_NAME:-}" ]; then
   if fetch_stored "$HEAD_NAME" "$found" && grown_from_base "$found"; then
     exact=true
-  elif fetch_stored "${WARMSTART_NAME:-}" "$pointer" && grown_from_base "$pointer"; then
+  elif [ -d "$pointer" ] && grown_from_base "$pointer"; then
     fetch_stored "codeboarding-base-$(json_field "$pointer/metadata.json" commit)-$(json_field "$pointer/metadata.json" tree)" "$found" || true
   fi
   [ -f "$found/analysis.json" ] && grown_from_base "$found" && seed_source=pr-chain

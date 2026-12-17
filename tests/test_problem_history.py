@@ -34,7 +34,14 @@ ENV = {
     "ACTIONS_ID_TOKEN_REQUEST_URL": "https://oidc.test/token",
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "oidc",
 }
-ENVELOPE = {"feature": "architecture", "schema": 2, "status": "ok", "pr": 41, "data": {"findings": [{}]}}
+REVIEW = {
+    "repo": "o/r",
+    "pr": 41,
+    "headSha": "head41",
+    "status": "ok",
+    "issues": [],
+    "findings": [{"id": "charge-twice", "kind": "risk", "anchors": []}],
+}
 
 
 def ledger(**fields):
@@ -128,14 +135,13 @@ class FakeGitHub(problem_history.GitHub):
         self.races = []  # (head, ledger) another run writes just before our next ref update
         self.refusal = None  # the message of a 422 every ref update gets, like a ruleset's
 
-    def add_review(self, pr, run, envelope=ENVELOPE, **artifact):
-        """A successful CodeBoarding run on head{pr} whose review artifact holds `envelope`."""
+    def add_review(self, pr, run, review=REVIEW, **artifact):
+        """A successful CodeBoarding run on head{pr} whose review artifact's warnings.json holds `review`."""
         self.runs.setdefault(f"head{pr}", []).append(review_run(run))
         url = f"zip{run}"
         self.artifacts[run] = [{"name": f"codeboarding-review-{run}-1", "archive_download_url": url, **artifact}]
-        self.archives[url] = _zip(
-            {"metadata.json": {"pr_number": str(pr)}, "closed/architecture.json": {**envelope, "pr": pr}}
-        )
+        warnings = {**review, "pr": pr, "headSha": f"head{pr}"}
+        self.archives[url] = _zip({"metadata.json": {"pr_number": str(pr)}, "warnings.json": warnings})
 
     def calls(self, needle):
         """The variables of every GraphQL request whose query contains `needle`."""
@@ -679,34 +685,56 @@ class IssueFactsTests(unittest.TestCase):
 
 
 class ArtifactTests(_Patched):
-    def test_architecture_read_only_when_its_metadata_answers_for_this_pr(self):
-        skipped = {**ENVELOPE, "status": "skipped", "data": None}
+    def test_only_a_checked_flow_review_of_this_pr_is_read_unchanged(self):
         meta = {"metadata.json": {"pr_number": "41"}}
+        partial = {**REVIEW, "status": "partial", "issues": ["incomplete_diff"]}
+        empty = {**REVIEW, "findings": []}
         for files, want in (
-            ({**meta, "closed/architecture.json": ENVELOPE}, ENVELOPE),
-            (
-                {**meta, "closed/architecture.json": {**ENVELOPE, "status": "partial"}},
-                {**ENVELOPE, "status": "partial"},
-            ),
-            ({**meta, "closed/architecture.json": {**ENVELOPE, "status": "failed"}}, None),
-            ({**meta, "closed/architecture.json": skipped}, skipped),
-            ({"metadata.json": {"pr_number": "7"}, "closed/architecture.json": ENVELOPE}, None),
-            ({"metadata.json": {}, "closed/architecture.json": ENVELOPE}, None),
-            ({"closed/architecture.json": ENVELOPE}, None),
-            ({**meta, "analysis.json": "{}"}, None),
+            ({**meta, "warnings.json": REVIEW}, REVIEW),
+            ({**meta, "warnings.json": partial}, partial),
+            ({**meta, "warnings.json": empty}, empty),
+            # Unchecked or missing says nothing about the change: never read as a clean review.
+            ({**meta, "warnings.json": {**REVIEW, "status": "unchecked", "findings": []}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "status": None}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "findings": None}}, None),
+            # A review of another merge never imports its findings into this one.
+            ({**meta, "warnings.json": {**REVIEW, "pr": 7}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "pr": "41"}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "repo": "o/other"}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "repo": None}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "headSha": "head40"}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "headSha": None}}, None),
+            ({**meta, "warnings.json": {**REVIEW, "repo": "O/R"}}, {**REVIEW, "repo": "O/R"}),
+            ({**meta, "warnings.json": []}, None),
+            # The review lives in warnings.json only; a guide is not read for it.
+            ({**meta, "review_guide.json": {"flowReview": REVIEW}}, None),
+            ({"metadata.json": {"pr_number": "7"}, "warnings.json": REVIEW}, None),
+            ({"warnings.json": REVIEW}, None),
         ):
             with self.subTest(files=files):
-                self.assertEqual(problem_history.read_architecture(_zip(files), 41), want)
+                self.assertEqual(problem_history.read_flow_review(_zip(files), "o/r", 41, "head41"), want)
 
     def test_an_oversized_file_in_an_artifact_is_not_read(self):
-        big = {**ENVELOPE, "data": {"findings": ["x" * (1 << 20)]}}
-        for files in (
-            {"metadata.json": {"pr_number": "41", "pad": "x" * (1 << 20)}, "closed/architecture.json": ENVELOPE},
-            {"metadata.json": {"pr_number": "41"}, "closed/architecture.json": big},
+        big = {**REVIEW, "findings": ["x" * (6 << 20)]}
+        for files, limit in (
+            ({"metadata.json": {"pr_number": "41", "pad": "x" * (1 << 20)}, "warnings.json": {}}, "1 MB"),
+            ({"metadata.json": {"pr_number": "41"}, "warnings.json": big}, "6 MB"),
         ):
-            with self.subTest(file=next(k for k, v in files.items() if len(json.dumps(v)) > 1 << 20)):
-                with self.assertRaisesRegex(ValueError, "over 1 MB, not read"):
-                    problem_history.read_architecture(_zip(files), 41)
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, f"over {limit}, not read"):
+                problem_history.read_flow_review(_zip(files), "o/r", 41, "head41")
+        # Warnings past metadata's limit are still read.
+        large = {**REVIEW, "findings": ["x" * (2 << 20)]}
+        files = {"metadata.json": {"pr_number": "41"}, "warnings.json": large}
+        self.assertEqual(problem_history.read_flow_review(_zip(files), "o/r", 41, "head41"), large)
+
+    def test_an_unchecked_review_falls_back_to_an_older_run_of_the_same_head(self):
+        gh = FakeGitHub()
+        gh.add_review(41, 2, {**REVIEW, "status": "unchecked", "findings": []})
+        gh.add_review(41, 1)
+        self.assertEqual(problem_history.review_findings(gh, "o/r", 41, "head41"), REVIEW)
+        gh = FakeGitHub()
+        gh.add_review(41, 1, {**REVIEW, "status": "unchecked", "findings": []})
+        self.assertIsNone(problem_history.review_findings(gh, "o/r", 41, "head41"))
 
     def test_newest_codeboarding_run_of_this_repository_with_a_live_artifact(self):
         gh = FakeGitHub()
@@ -724,8 +752,8 @@ class ArtifactTests(_Patched):
             {"name": "codeboarding-review-3-1-extra", "archive_download_url": "nope"},
             {"name": "codeboarding-review-3-1", "archive_download_url": "z3"},
         ]
-        gh.archives["z3"] = _zip({"metadata.json": {"pr_number": "41"}, "closed/architecture.json": ENVELOPE})
-        self.assertEqual(problem_history.review_findings(gh, "o/r", 41, "h"), ENVELOPE)
+        gh.archives["z3"] = _zip({"metadata.json": {"pr_number": "41"}, "warnings.json": {**REVIEW, "headSha": "h"}})
+        self.assertEqual(problem_history.review_findings(gh, "o/r", 41, "h"), {**REVIEW, "headSha": "h"})
         self.assertEqual(gh.downloads, ["z3"])
         self.assertIn("&event=pull_request&status=success&", gh.listed[0])
 
@@ -734,7 +762,7 @@ class ArtifactTests(_Patched):
         gh.add_review(41, 2, size_in_bytes=50 * 2**20 + 1)
         gh.add_review(41, 1, size_in_bytes=900)
         del gh.runs["head41"][1]["run_attempt"]  # read as the first attempt
-        self.assertEqual(problem_history.review_findings(gh, "o/r", 41, "head41"), ENVELOPE)
+        self.assertEqual(problem_history.review_findings(gh, "o/r", 41, "head41"), REVIEW)
         self.assertEqual(gh.downloads, ["zip1"])
         gh.artifacts[1] = []
         with self.assertRaisesRegex(ValueError, "over 50 MB"):
@@ -801,7 +829,7 @@ class ArtifactTests(_Patched):
 
     def test_findings_over_the_services_json_limit_are_left_out_before_compressing(self):
         # xz takes these to almost nothing, so only their JSON is over the service's limit.
-        small, big = {**ENVELOPE, "data": {"findings": ["a"]}}, {**ENVELOPE, "data": {"findings": ["b" * 3000]}}
+        small, big = {**REVIEW, "findings": ["a"]}, {**REVIEW, "findings": ["b" * 3000]}
         body = {"issues": [], "findings": {"41": small, "42": big, "43": small}}
         limit = len(json.dumps({**body, "findings": {"41": small, "43": small}}))
         kept, dropped, compressions = self.pack_counting(body, MAX_BRIEFING_JSON_BYTES=limit)
@@ -809,9 +837,7 @@ class ArtifactTests(_Patched):
 
     def test_findings_over_the_compressed_limit_are_left_out_in_a_few_compressions(self):
         rnd = random.Random(1)
-        findings = {
-            str(pr): {**ENVELOPE, "data": {"findings": [rnd.randbytes(100 + 20 * pr).hex()]}} for pr in range(60)
-        }
+        findings = {str(pr): {**REVIEW, "findings": [rnd.randbytes(100 + 20 * pr).hex()]} for pr in range(60)}
         kept, dropped, compressions = self.pack_counting(
             {"issues": [], "findings": findings}, MAX_COMPRESSED_BYTES=20_000
         )
@@ -820,9 +846,9 @@ class ArtifactTests(_Patched):
         self.assertEqual(list(kept), [pr for pr in findings if pr not in dropped])
         self.assertLess(max(map(int, kept)), min(map(int, dropped)))
 
-        small, big = {**ENVELOPE, "data": {"findings": ["a"]}}, {
-            **ENVELOPE,
-            "data": {"findings": [random.Random(1).randbytes(3000).hex()]},
+        small, big = {**REVIEW, "findings": ["a"]}, {
+            **REVIEW,
+            "findings": [random.Random(1).randbytes(3000).hex()],
         }
         gh = FakeGitHub()
         gh.merged_pages = [[pr_node(41, "2026-11-06T00:00:00Z"), pr_node(42, "2026-11-05T00:00:00Z")]]

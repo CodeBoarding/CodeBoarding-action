@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.22.0](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.21.0...v1.22.0) (2026-12-17)
+
+
+### Features
+
+* use the unified Flow review and keep each PR's guide across pushes ([#202](https://github.com/CodeBoarding/CodeBoarding-action/issues/202)) ([fa6442e](https://github.com/CodeBoarding/CodeBoarding-action/commit/fa6442ec9e8ef63501d804dd55b455e8c0ab8223))
+
+
+### Bug Fixes
+
+* keep Git LFS files as pointers in the checkouts the action makes ([#205](https://github.com/CodeBoarding/CodeBoarding-action/issues/205)) ([dd4c787](https://github.com/CodeBoarding/CodeBoarding-action/commit/dd4c7877adde5f7c8737d4949d233686116f0aeb))
+
 ## [1.21.0](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.20.0...v1.21.0) (2026-12-16)
 
 

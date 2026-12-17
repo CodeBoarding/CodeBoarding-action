@@ -2,7 +2,7 @@
 """Keep this repository's problem history on codeboarding/briefing, when the workflow opts in.
 
 Collects facts only: the issues and merged pull requests since the last update, and each merged pull
-request's architecture findings from its review artifact. POST /v1/briefing folds them into the current
+request's Flow review (warnings.json) from its review artifact. POST /v1/briefing folds them into the current
 ledger and returns the new one, which is committed as problems.json on an orphan branch that is never
 merged. Every rule about what counts as a problem, how urgent it is and whether it is fixed lives in the
 service. Nothing here fails the run.
@@ -66,8 +66,10 @@ MAX_OPEN_NUMBERS = 5000
 # Successful runs on a head commit whose artifacts are listed before giving up on its review.
 MAX_RUNS_PER_PR = 6
 MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
-# metadata.json and closed/architecture.json are read from an artifact only up to this size each.
+# metadata.json is read from an artifact only up to this size, and warnings.json up to the service's
+# response limit (MAX_RESPONSE_BYTES in licensing-aws remote_analysis/handler.py), which bounds it.
 MAX_MEMBER_BYTES = 1024 * 1024
+MAX_WARNINGS_BYTES = 6 * 1024 * 1024
 # The review artifact's retention-days in action.yml; an unread merge older than this has nothing left to find.
 REVIEW_RETENTION_DAYS = 14
 MAX_BODY_CHARS = 2000
@@ -526,29 +528,34 @@ def collect_merged(
     return out, heads, notes
 
 
-def _member(z: zipfile.ZipFile, name: str):
+def _member(z: zipfile.ZipFile, name: str, limit: int = MAX_MEMBER_BYTES):
     """A JSON file in the archive, or None when it has none. A zip entry reads no further than the size
     it declares, so checking that size bounds what is read."""
     try:
         info = z.getinfo(name)
     except KeyError:
         return None
-    if info.file_size > MAX_MEMBER_BYTES:
-        raise ValueError(f"its {name} is over {MAX_MEMBER_BYTES >> 20} MB, not read")
+    if info.file_size > limit:
+        raise ValueError(f"its {name} is over {limit >> 20} MB, not read")
     return json.loads(z.read(info))
 
 
-def read_architecture(archive: bytes, pr: int) -> dict | None:
-    """closed/architecture.json from a review artifact, when its metadata.json says it answers for this
-    pull request. A skipped one carries no findings, and still tells the service the pull request was read."""
+def read_flow_review(archive: bytes, repo: str, pr: int, sha: str) -> dict | None:
+    """A review artifact's warnings.json, unchanged, when it names this repository, pull request and
+    merged head commit, the artifact's metadata.json names this pull request, and the review was checked
+    (`ok` or `partial`). A missing or
+    unchecked review is None: it says nothing about the change, so the pull request stays unread and is
+    looked for again."""
     with zipfile.ZipFile(io.BytesIO(archive)) as z:
         meta = _member(z, "metadata.json")
         if not isinstance(meta, dict) or str(meta.get("pr_number")) != str(pr):
             return None
-        envelope = _member(z, "closed/architecture.json")
-    if not isinstance(envelope, dict) or envelope.get("status") not in ("ok", "partial", "skipped"):
+        review = _member(z, "warnings.json", MAX_WARNINGS_BYTES)
+    if not isinstance(review, dict) or review.get("status") not in ("ok", "partial"):
         return None
-    return envelope
+    if (str(review.get("repo") or "").lower(), review.get("pr"), review.get("headSha")) != (repo.lower(), pr, sha):
+        return None
+    return review if isinstance(review.get("findings"), list) else None
 
 
 def _own_review(run: dict, repo: str) -> bool:
@@ -559,7 +566,7 @@ def _own_review(run: dict, repo: str) -> bool:
 
 
 def review_findings(gh: GitHub, repo: str, pr: int, sha: str) -> dict | None:
-    """The architecture envelope from the newest successful CodeBoarding review of this head commit."""
+    """The Flow review from the newest successful CodeBoarding review of this head commit that has one."""
     listed = gh.json(f"/repos/{repo}/actions/runs?head_sha={quote(sha)}&event=pull_request&status=success&per_page=30")
     runs = [r for r in listed.get("workflow_runs") or [] if _own_review(r, repo)]
     too_big = False
@@ -572,9 +579,9 @@ def review_findings(gh: GitHub, repo: str, pr: int, sha: str) -> dict | None:
             if (artifact.get("size_in_bytes") or 0) > MAX_ARTIFACT_BYTES:
                 too_big = True
                 continue
-            envelope = read_architecture(gh.download(artifact["archive_download_url"]), pr)
-            if envelope:
-                return envelope
+            review = read_flow_review(gh.download(artifact["archive_download_url"]), repo, pr, sha)
+            if review:
+                return review
     if too_big:
         raise ValueError(f"its review artifact is over {MAX_ARTIFACT_BYTES >> 20} MB, not downloaded")
     return None
@@ -618,12 +625,12 @@ def collect_findings(
             head = heads.get(m["number"])
             if not head:
                 continue
-            envelope = review_findings(gh, repo, m["number"], head)
+            review = review_findings(gh, repo, m["number"], head)
         except Exception as e:  # a missing or unreadable artifact only means no findings for it
             errors.append(f"#{m['number']}: {type(e).__name__}: {e}")
             continue
-        if envelope:
-            out[str(m["number"])] = envelope
+        if review:
+            out[str(m["number"])] = review
     return out, errors
 
 
@@ -689,7 +696,7 @@ def pack(body: dict) -> tuple[bytes, list[str]]:
     measured says fits, at most MAX_COMPRESSIONS times in all."""
     findings = body.get("findings") or {}
     # An entry's bytes in the request: `"pr": {...}` and its separator, exact while one entry is left.
-    cost = {pr: len(json.dumps({pr: envelope})) for pr, envelope in findings.items()}
+    cost = {pr: len(json.dumps({pr: review})) for pr, review in findings.items()}
     kept, dropped = sorted(findings, key=cost.get), []
     size, budget = len(json.dumps({**body, "findings": findings})), MAX_BRIEFING_JSON_BYTES
     for compressions in range(1, MAX_COMPRESSIONS + 1):
