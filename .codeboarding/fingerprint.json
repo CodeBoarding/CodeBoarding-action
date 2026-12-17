@@ -43,7 +43,7 @@
     "scripts/action/check-analysis-branch.sh": "bbc46fda1ccbc669",
     "scripts/action/review-preview-pr.sh": "a9ca20c6dc1f984e",
     "scripts/action/with-auth.sh": "49331f073132c0f8",
-    "scripts/action/analysis-state.sh": "230c59c74caa7286",
+    "scripts/action/analysis-state.sh": "1a2f68922e204f8c",
     "scripts/action/sync-summary.sh": "20554659d14787f0",
     "scripts/action/build-review-artifact.sh": "d19b4b3ac9a8acd8",
     "scripts/action/stage-analysis.sh": "b8f7ca2767e64195"
