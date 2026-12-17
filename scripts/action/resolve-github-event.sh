@@ -132,7 +132,6 @@ is_fork=false
   echo "analysis_branch=$analysis_branch"
   echo "head_sha=$head_sha"
   echo "base_repo=$base_repo"
-  echo "head_repo=$head_repo"
   echo "checkout_repo=$head_repo"
   echo "checkout_ref=$head_sha"
   echo "comment_id=$comment_id"

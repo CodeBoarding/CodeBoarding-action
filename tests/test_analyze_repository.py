@@ -14,14 +14,6 @@ import analyze_repository as ar
 
 
 class AnalyzeRepositoryTests(unittest.TestCase):
-    def _analysis_json(self, base: Path) -> Path:
-        path = base / "analysis.json"
-        path.write_text(
-            json.dumps({"metadata": {"commit_hash": "abc123", "depth_level": 2}}),
-            encoding="utf-8",
-        )
-        return path
-
     def test_parse_cli_response_accepts_contract_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
