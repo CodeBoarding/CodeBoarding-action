@@ -45,9 +45,9 @@ FINDING_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 REVIEW_RETENTION_DAYS = 14
 # A pull request merged moments before the last one read may have been missed by that run.
 MERGED_OVERLAP = timedelta(hours=1)
-# Pages of 50 merged pull requests scanned, newest update first, before the scan stops. A scan that
-# stops here leaves the watermark where it was, so it never moves past merges it did not see.
-MAX_MERGED_PAGES = 20
+# Merged pull requests listed per run at most. The scan reads windows of merge time oldest first, each
+# one whole, so a backlog larger than this is worked through over the next runs, never skipped.
+MAX_SCANNED = 1000
 # Reviews read per run: merges not read before, then earlier ones whose review was not found yet.
 MAX_ARTIFACTS = 40
 MAX_RETRIES = 10
@@ -76,11 +76,10 @@ query($owner:String!,$name:String!,$ref:String!,$path:String!){
   repository(owner:$owner, name:$name){ ref(qualifiedName:$ref){ target{ oid ... on Commit{
     file(path:$path){ oid } } } } } }"""
 MERGED_QUERY = """
-query($owner:String!,$name:String!,$base:String!,$c:String){
-  repository(owner:$owner, name:$name){
-    pullRequests(first:50, after:$c, states:[MERGED], baseRefName:$base, orderBy:{field:UPDATED_AT, direction:DESC}){
-      pageInfo{ hasNextPage endCursor }
-      nodes{ number title url mergedAt updatedAt headRefOid author{ login } } } } }"""
+query($q:String!,$c:String){
+  search(query:$q, type:ISSUE, first:100, after:$c){
+    issueCount pageInfo{ hasNextPage endCursor }
+    nodes{ ... on PullRequest{ number title url mergedAt headRefOid author{ login } } } } }"""
 
 
 class GraphQLError(RuntimeError):
@@ -174,41 +173,52 @@ def read_ledger(gh: GitHub, repo: str) -> tuple[str, dict | None]:
     return blob, ledger
 
 
-def collect_merged(gh: GitHub, repo: str, branch: str, since: datetime) -> tuple[list[dict], bool]:
-    """Pull requests merged into `branch` at or after `since`, oldest first, and whether the scan saw
-    them all (False when it stopped at MAX_MERGED_PAGES)."""
-    owner, name = repo.split("/", 1)
-    found, cursor, complete = [], None, False
-    for _ in range(MAX_MERGED_PAGES):
-        variables = {"owner": owner, "name": name, "base": branch, "c": cursor}
-        conn = gh.graphql(MERGED_QUERY, variables)["repository"]["pullRequests"]
-        stop = False
-        for n in conn.get("nodes") or []:
-            if not n:
-                continue
-            # Merging updates a pull request, so past this point everything merged earlier.
-            if (_parse(n.get("updatedAt")) or since) < since:
-                stop = True
-                break
-            merged_at = _parse(n.get("mergedAt"))
-            if merged_at and merged_at >= since and n.get("headRefOid"):
-                found.append(
-                    {
-                        "number": n["number"],
-                        "title": n.get("title") or "",
-                        "url": n.get("url"),
-                        "mergedAt": n["mergedAt"],
-                        "headSha": n["headRefOid"],
-                        **({"author": n["author"]["login"]} if (n.get("author") or {}).get("login") else {}),
-                        "reviewed": False,
-                    }
-                )
+def _search(gh: GitHub, repo: str, branch: str, lo: datetime, hi: datetime, read: bool) -> tuple[int, list[dict]]:
+    """How many pull requests merged into `branch` between `lo` and `hi`, both included, and with `read`
+    the pull requests themselves."""
+    stamp = lambda t: t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")  # noqa: E731
+    q = f"repo:{repo} is:pr is:merged base:{branch} merged:{stamp(lo)}..{stamp(hi)}"
+    nodes, cursor = [], None
+    while True:
+        conn = gh.graphql(MERGED_QUERY, {"q": q, "c": cursor})["search"]
+        if not read:
+            return int(conn.get("issueCount") or 0), []
+        nodes += [n for n in conn.get("nodes") or [] if n]
         page = conn.get("pageInfo") or {}
-        if stop or not page.get("hasNextPage"):
-            complete = True
-            break
+        if not page.get("hasNextPage"):
+            return int(conn.get("issueCount") or 0), nodes
         cursor = page.get("endCursor")
-    return sorted(found, key=lambda m: m["mergedAt"]), complete
+
+
+def collect_merged(gh: GitHub, repo: str, branch: str, since: datetime, now: datetime) -> tuple[list[dict], datetime]:
+    """Pull requests merged into `branch` from `since`, oldest first, and the time through which every
+    merge was listed. Windows of merge time are read oldest first, each halved until it fits what is
+    left of MAX_SCANNED, so a run that stops early has still listed everything before the time it
+    returns, and the next run carries on from there."""
+    found, lo, left = {}, since, MAX_SCANNED
+    while lo < now and left > 0:
+        hi = now
+        count, _ = _search(gh, repo, branch, lo, hi, read=False)
+        while count > left and hi - lo > timedelta(minutes=1):
+            hi = lo + (hi - lo) / 2
+            count, _ = _search(gh, repo, branch, lo, hi, read=False)
+        if count > left:
+            break
+        _, nodes = _search(gh, repo, branch, lo, hi, read=True)
+        for n in nodes:
+            if _parse(n.get("mergedAt")) and n.get("headRefOid"):
+                found[n["number"]] = {
+                    "number": n["number"],
+                    "title": n.get("title") or "",
+                    "url": n.get("url"),
+                    "mergedAt": n["mergedAt"],
+                    "headSha": n["headRefOid"],
+                    **({"author": n["author"]["login"]} if (n.get("author") or {}).get("login") else {}),
+                    "reviewed": False,
+                }
+        left -= count
+        lo = hi
+    return sorted(found.values(), key=lambda m: m["mergedAt"]), lo
 
 
 def _member(z: zipfile.ZipFile, name: str, limit: int = MAX_MEMBER_BYTES):
@@ -246,20 +256,24 @@ def _own_review(run: dict, repo: str) -> bool:
     return bool(re.search("codeboarding", run.get("name") or "", re.I)) and head_repo.lower() == repo.lower()
 
 
-def review_runs(gh: GitHub, repo: str, merge: dict, since: datetime):
-    """Successful CodeBoarding runs that may have reviewed this merge, newest first: the pull_request runs
-    on its head commit, then the /codeboarding and pull_request_target runs named after it before it
-    merged. Those run on the base branch's commit, so only the artifact says which head they reviewed."""
+def review_runs(gh: GitHub, repo: str, merge: dict, since: datetime) -> list[dict]:
+    """Successful CodeBoarding runs that may have reviewed this merge, newest first across triggers: the
+    pull_request runs on its head commit, and the /codeboarding and pull_request_target runs named after
+    it before it merged. Those run on the base branch's commit, so only the artifact says which head they
+    reviewed. Newest first, so a review refreshed by a command wins over the automatic one it replaced."""
     sha = quote(merge["headSha"])
     listed = gh.json(f"/repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&status=success&per_page=30")
-    yield from [r for r in listed.get("workflow_runs") or [] if _own_review(r, repo)][:MAX_RUNS_PER_PR]
+    runs = [r for r in listed.get("workflow_runs") or [] if _own_review(r, repo)]
     window = quote(f"{_iso(since)}..{merge['mergedAt']}")
     for event in COMMAND_EVENTS:
         listed = gh.json(f"/repos/{repo}/actions/runs?event={event}&status=success&created={window}&per_page=100")
-        runs = listed.get("workflow_runs") or []
-        yield from [r for r in runs if _own_review(r, repo) and r.get("display_title") == merge["title"]][
-            :MAX_RUNS_PER_PR
+        runs += [
+            r
+            for r in listed.get("workflow_runs") or []
+            if _own_review(r, repo) and r.get("display_title") == merge["title"]
         ]
+    runs.sort(key=lambda r: str(r.get("run_started_at") or r.get("created_at") or ""), reverse=True)
+    return runs[: MAX_RUNS_PER_PR * (1 + len(COMMAND_EVENTS))]
 
 
 def review_findings(gh: GitHub, repo: str, merge: dict, since: datetime) -> dict | None:
@@ -325,7 +339,7 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
     through = _parse(ledger.get("mergedThrough"))
     since = max(through - MERGED_OVERLAP, retained) if through else retained
     try:
-        listed, complete = collect_merged(gh, repo, branch, since)
+        listed, scanned = collect_merged(gh, repo, branch, since, now)
     except Exception as e:
         if _denied(e):
             raise MissingPermission("pull-requests: read") from e
@@ -360,12 +374,12 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
         else:
             m["tries"] = m.get("tries", 0) + 1
     merged.update((m["number"], m) for m in new)
-    if not complete:
-        notes.append(f"more than {MAX_MERGED_PAGES * 50} merged pull requests to scan; the oldest were not seen")
-    # A scan that stopped early keeps the last watermark, so later runs still look back for what it missed.
-    stamps = [m["mergedAt"] for m in merged.values()] + ([ledger["mergedThrough"]] if through else [])
-    if not complete:
-        stamps = [ledger["mergedThrough"]] if through else []
+    if scanned < now:
+        notes.append(f"more than {MAX_SCANNED} merged pull requests to list; merges after {_iso(scanned)} are next")
+    # A whole scan ends at the newest merge, so an unchanged replay keeps its watermark. A scan cut short
+    # ends where its last whole window did: every merge before it was listed, none after it is claimed.
+    stamps = [m["mergedAt"] for m in merged.values()] if scanned >= now else [_iso(scanned)]
+    stamps += [ledger["mergedThrough"]] if through else []
     # A merge outside the review's retention can no longer be read, so it is not kept to be retried.
     keep = [m for m in merged.values() if _parse(m["mergedAt"]) > retained - timedelta(days=1)]
     out = {

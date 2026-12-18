@@ -73,7 +73,9 @@ class FakeGitHub(ph.GitHub):
         self.api, self.graphql_url, self.token = "https://api.test", "https://api.test/graphql", "t"
         self.stored, self.merged, self.runs, self.archives, self.queries = stored, [], {}, {}, []
 
-    def add_review(self, pr, run, status="ok", head=None, findings=FINDINGS, event="pull_request"):
+    def add_review(
+        self, pr, run, status="ok", head=None, findings=FINDINGS, event="pull_request", at="2026-11-05T00:00:00Z"
+    ):
         # A /codeboarding or pull_request_target run is on the base branch's commit, named after the pull request.
         key = f"head{pr}" if event == "pull_request" else event
         self.runs.setdefault(key, []).append(
@@ -82,6 +84,7 @@ class FakeGitHub(ph.GitHub):
                 "name": "CodeBoarding review",
                 "display_title": f"Change {pr}",
                 "run_attempt": 1,
+                "run_started_at": at,
                 "head_repository": {"full_name": "o/r"},
             }
         )
@@ -100,10 +103,10 @@ class FakeGitHub(ph.GitHub):
         if query is ph.LEDGER_REF_QUERY:
             file = {"oid": "blob1"} if self.stored is not None else None
             return {"repository": {"ref": {"target": {"oid": "tip", "file": file}}}}
-        more = getattr(self, "more_pages", False)
-        return {
-            "repository": {"pullRequests": {"pageInfo": {"hasNextPage": more, "endCursor": "c"}, "nodes": self.merged}}
-        }
+        # The merged pull request search: `merged:lo..hi`, both ends included, all on one page.
+        lo, hi = (ph._parse(t) for t in re.search(r"merged:(\S+)\.\.(\S+)", variables["q"]).group(1, 2))
+        nodes = [n for n in self.merged if lo <= ph._parse(n["mergedAt"]) <= hi]
+        return {"search": {"issueCount": len(nodes), "pageInfo": {"hasNextPage": False}, "nodes": nodes}}
 
     def call(self, method, path, payload=None, accept=None):
         assert method == "GET" and path == "/repos/o/r/git/blobs/blob1", (method, path)
@@ -201,16 +204,33 @@ class FindingsTests(_Run):
         self.assertEqual({f["id"] for f in out["findings"]}, {"o/r#39:old", "o/r#40:charge-twice"})
         self.assertEqual(self.handed_over()["problems_base"], "blob1")
         # A later run starts from the last merge read, less the overlap, not from scratch.
-        self.assertEqual(gh.queries[-1]["base"], "main")
+        self.assertIn("base:main", gh.queries[-1]["q"])
 
-    def test_a_scan_cut_short_never_moves_the_watermark_past_merges_it_did_not_see(self):
-        stored = {"schema": 2, "mergedThrough": "2026-11-01T00:00:00Z", "merged": [], "findings": []}
-        gh = FakeGitHub(stored)
-        gh.merged, gh.more_pages = [pr_node(41, "2026-11-06T00:00:00Z")], True
-        gh.add_review(41, 1)
+    def test_a_sustained_backlog_larger_than_one_run_is_worked_through_oldest_first(self):
+        # Five merges listed per run, twelve waiting, and two more merging before every run.
+        gh = FakeGitHub()
+        stamp = lambda h: ph._iso(NOW - timedelta(days=10) + timedelta(hours=h))  # noqa: E731
+        gh.merged = [pr_node(n, stamp(n)) for n in range(1, 13)]
+        seen, now = set(), NOW
+        with mock.patch.object(ph, "MAX_SCANNED", 5):
+            for run in range(8):
+                gh.merged += [pr_node(100 + 2 * run + k, ph._iso(now - timedelta(minutes=30 - k))) for k in range(2)]
+                out = self.run_update(gh, now)
+                listed = {m["number"] for m in out["merged"]}
+                self.assertTrue(seen <= listed, "nothing listed is dropped again")
+                seen = listed
+                gh.stored = out
+                now += timedelta(hours=1)
+        self.assertEqual(seen, {n["number"] for n in gh.merged}, "every merge is listed in the end")
+        self.assertGreaterEqual(ph._parse(gh.stored["mergedThrough"]), now - timedelta(hours=2))
+
+    def test_the_newest_review_of_the_merged_head_wins_across_triggers(self):
+        gh = FakeGitHub()
+        gh.merged = [pr_node(41, "2026-11-06T00:00:00Z")]
+        gh.add_review(41, 1, findings=FINDINGS[:1], at="2026-11-05T00:00:00Z")
+        gh.add_review(41, 2, findings=FINDINGS[1:], event="issue_comment", at="2026-11-05T12:00:00Z")
         out = self.run_update(gh)
-        self.assertEqual(out["mergedThrough"], "2026-11-01T00:00:00Z")
-        self.assertEqual({f["pr"] for f in out["findings"]}, {41}, "what it did see is still read")
+        self.assertEqual([f["id"] for f in out["findings"]], ["o/r#41:new-owner"])
 
     def test_a_decision_saved_on_a_finding_survives_later_merges_and_rereads(self):
         decision = {"action": "discarded", "by": "ivan", "at": "2026-11-06T10:00:00Z"}
@@ -225,7 +245,7 @@ class FindingsTests(_Run):
         # A later merge, and #41 read again as though its review had not been read.
         first["merged"][0]["reviewed"] = False
         gh.stored = first
-        gh.merged = [pr_node(42, "2026-11-07T00:00:00Z")]
+        gh.merged = [pr_node(42, "2026-11-07T11:30:00Z")]
         gh.add_review(42, 2, findings=FINDINGS[1:])
         second = self.run_update(gh)
         by_id = {f["id"]: f for f in second["findings"]}
