@@ -12,6 +12,7 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parent.parent
 _SPEC = importlib.util.spec_from_file_location("problem_history", ROOT / "scripts" / "problem_history.py")
@@ -20,7 +21,7 @@ sys.modules[_SPEC.name] = problem_history
 _SPEC.loader.exec_module(problem_history)
 
 NOW = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
-ENV = {"REPOSITORY": "o/r", "BRANCH": "main", "GITHUB_TOKEN": "t"}
+ENV = {"REPOSITORY": "o/r", "BRANCH": "main", "ANALYSIS_BRANCH": "codeboarding/baseline", "GITHUB_TOKEN": "t"}
 FINDINGS = [
     {
         "id": "charge-twice",
@@ -253,6 +254,48 @@ class FindingsTests(_Run):
         self.assertTrue(out.call_args.args[0].startswith("::warning::Updating the Briefing failed"))
         self.assertEqual((self.problems.exists(), self.handed_over()), (False, {}))
 
+    def test_a_missing_permission_keeps_the_saved_list_and_says_which(self):
+        stored = {
+            "schema": 2,
+            "merged": [],
+            "findings": [{"id": "o/r#39:old", "pr": 39, "kind": "warning", "title": "Old"}],
+        }
+        denied_runs = HTTPError("https://api.test/repos/o/r/actions/runs?head_sha=head41", 403, "Forbidden", {}, None)
+        denied_prs = ph.GraphQLError([{"message": "Resource not accessible by integration"}])
+        for denied, permission in ((denied_runs, "actions: read"), (denied_prs, "pull-requests: read")):
+            with self.subTest(permission=permission):
+                gh = FakeGitHub(stored)
+                # main() reads the clock, so the merge is a recent one.
+                gh.merged = [pr_node(41, ph._iso(datetime.now(timezone.utc) - timedelta(days=1)))]
+                env = self.env()
+                if permission == "actions: read":
+                    patch = mock.patch.object(gh, "json", side_effect=denied)
+                else:
+                    real = gh.graphql
+                    patch = mock.patch.object(
+                        gh,
+                        "graphql",
+                        side_effect=lambda q, v: (
+                            real(q, v) if q is ph.LEDGER_REF_QUERY else (_ for _ in ()).throw(denied)
+                        ),
+                    )
+                with mock.patch.object(ph, "GitHub", return_value=gh), patch, mock.patch("builtins.print") as out:
+                    self.assertEqual(ph.main(env), 0)
+                said = out.call_args.args[0]
+                self.assertTrue(said.startswith("::warning::The Briefing was not updated"), said)
+                self.assertIn(permission, said)
+                self.assertIn("pull-requests: read", said)
+                # Nothing handed over, so Deliver baseline keeps the list already on the branch.
+                self.assertEqual((self.problems.exists(), self.handed_over()), (False, {}))
+
+    def test_in_place_analysis_keeps_no_briefing_and_says_so(self):
+        gh = FakeGitHub()
+        env = {**self.env(), "ANALYSIS_BRANCH": ""}
+        with mock.patch.object(ph, "GitHub", return_value=gh), mock.patch("builtins.print") as out:
+            self.assertEqual(ph.main(env), 0)
+        self.assertIn("in_place", out.call_args.args[0])
+        self.assertEqual((gh.queries, self.problems.exists(), self.handed_over()), ([], False, {}))
+
     def test_no_older_branch_is_read(self):
         gh = FakeGitHub()
         self.run_update(gh)
@@ -262,16 +305,18 @@ class FindingsTests(_Run):
 class WiringTests(unittest.TestCase):
     ACTION = (ROOT / "action.yml").read_text(encoding="utf-8")
 
-    def test_opt_in_sync_only_runs_before_delivery_and_never_fails_the_run(self):
+    def test_on_unless_false_runs_before_delivery_and_never_fails_the_run(self):
         start = self.ACTION.index("    - name: Update problem history\n")
         step = self.ACTION[start : self.ACTION.index("\n\n", start)]
         for wired in (
             "steps.guard.outputs.mode == 'sync'",
-            "inputs.problem_history == 'true'",
-            "steps.guard.outputs.analysis_branch != ''",
+            "inputs.problem_history != 'false'",
+            "ANALYSIS_BRANCH: ${{ steps.guard.outputs.analysis_branch }}",
             "continue-on-error: true",
         ):
             self.assertIn(wired, step)
+        start = self.ACTION.index("  problem_history:\n")
+        self.assertIn("default: 'true'", self.ACTION[start : self.ACTION.index("\n  github_token:", start)])
         order = [self.ACTION.index(f"- name: {n}\n") for n in ("Update problem history", "Deliver baseline")]
         self.assertEqual(order, sorted(order))
 

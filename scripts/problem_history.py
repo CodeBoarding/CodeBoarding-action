@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Keep this repository's Briefing beside its analysis on codeboarding/baseline, when the workflow opts in.
+"""Keep this repository's Briefing beside its analysis on codeboarding/baseline. On unless the workflow
+sets problem_history: 'false'.
 
 For each pull request merged into the synced branch, reads the Flow review of its merged head commit
 (warnings.json in its CodeBoarding review artifact) and lists every finding it holds, warnings and risks
 alike, as the review wrote them. Nothing is inferred, ranked or grouped here, and no issue is read. The
 list goes to PROBLEMS_FILE with the blob it was made from; the Deliver baseline step commits it as
 .codeboarding/problems.json in the same codeboarding/baseline commit as the analysis, or keeps the branch's
-own when that moved on. Nothing here fails the run.
+own when that moved on. Nothing here fails the run: a run that cannot update the list hands over
+nothing, so the list already saved stays, and says why in a warning.
 
-Environment: REPOSITORY, BRANCH, PROBLEMS_FILE, GITHUB_TOKEN, GITHUB_OUTPUT, GITHUB_API_URL, GITHUB_GRAPHQL_URL.
+Environment: REPOSITORY, BRANCH, ANALYSIS_BRANCH (empty with in_place), PROBLEMS_FILE, GITHUB_TOKEN, GITHUB_OUTPUT, GITHUB_API_URL, GITHUB_GRAPHQL_URL.
 Outputs problems_file and problems_base (the blob id of the list it started from, empty for none).
 """
 
@@ -62,6 +64,8 @@ MAX_WARNINGS_BYTES = 6 * 1024 * 1024
 # A composite action's step cannot set timeout-minutes, so the script stops itself at the step's budget.
 STEP_LIMIT_SECONDS = 600
 PERMISSIONS = "contents: write, actions: read and pull-requests: read"
+# A GitHub answer that means the token lacks a permission, not that a review is missing.
+DENIED = re.compile(r"not accessible by integration|resource not accessible|must have (push|read) access", re.I)
 
 # The baseline branch's head and the blob id of the list it holds.
 LEDGER_REF_QUERY = """
@@ -80,6 +84,17 @@ class GraphQLError(RuntimeError):
     def __init__(self, errors: list):
         errors = [e for e in errors if isinstance(e, dict)]
         super().__init__(f"GitHub GraphQL: {'; '.join(e.get('message', '') for e in errors) or 'no data'}")
+
+
+class MissingPermission(RuntimeError):
+    """The sync job's token cannot read what the update needs. Raised instead of skipping a merge, so
+    no merge is marked tried and the saved list stays as it is."""
+
+
+def _denied(e: Exception) -> bool:
+    if isinstance(e, HTTPError):
+        return e.code == 403 or (e.code == 404 and "/actions/" in str(e.filename or ""))
+    return isinstance(e, GraphQLError) and bool(DENIED.search(str(e)))
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -304,7 +319,13 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
     }
     through = _parse(ledger.get("mergedThrough"))
     since = max(through - MERGED_OVERLAP, retained) if through else retained
-    new = [m for m in collect_merged(gh, repo, branch, since) if m["number"] not in merged]
+    try:
+        listed = collect_merged(gh, repo, branch, since)
+    except Exception as e:
+        if _denied(e):
+            raise MissingPermission("pull-requests: read") from e
+        raise
+    new = [m for m in listed if m["number"] not in merged]
     newest = lambda items: sorted(items, key=lambda m: m["mergedAt"], reverse=True)  # noqa: E731
     # The least tried first, so merges whose review never turns up cannot keep the others waiting.
     retries = sorted(
@@ -320,6 +341,8 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
         try:
             review = review_findings(gh, repo, m, retained)
         except Exception as e:  # its review is looked for again on a later run
+            if _denied(e):
+                raise MissingPermission("actions: read") from e
             notes.append(f"#{m['number']}: {type(e).__name__}: {e}")
             review = None
         if review:
@@ -383,11 +406,23 @@ def _stop() -> None:
 
 def main(env: dict | None = None) -> int:
     env = dict(os.environ if env is None else env)
+    if not env.get("ANALYSIS_BRANCH"):
+        # in_place keeps the analysis on the code branch; the Briefing is never committed there.
+        print(
+            "::notice::The Briefing is not kept with codeboarding_analysis_location: in_place: its list would be"
+            f" committed to the code branch. Use the default location ({LEDGER_BRANCH}) to keep it."
+        )
+        return 0
     timer = threading.Timer(STEP_LIMIT_SECONDS, _stop)
     timer.daemon = True
     timer.start()
     try:
         print(f"::notice::{update(GitHub(env), env)}")
+    except MissingPermission as e:
+        print(
+            f"::warning::The Briefing was not updated: the sync job's token lacks {e}. Add these under the sync"
+            f" job's permissions: {PERMISSIONS}. The analysis is saved, and the Briefing saved before is kept."
+        )
     except Exception as e:  # never fail the sync over the Briefing
         hint = f" (the sync job needs {PERMISSIONS})" if isinstance(e, HTTPError) and e.code in (403, 404) else ""
         print(f"::warning::Updating the Briefing failed: {type(e).__name__}: {e}{hint}")

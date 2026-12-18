@@ -160,22 +160,23 @@ inputs:
       and answers with the review journeys and their Flow review. Defaults to production. The guide
       is stored as review_guide.json, its Flow review as warnings.json, and its request as sent as
       closed/bundle.json.xz. Set to an
-      empty string to disable it. Sync's opt-in problem_history reads these Flow reviews back
+      empty string to disable it. Sync's problem_history reads these Flow reviews back
       from merged pull requests' review artifacts.
     required: false
     default: 'https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/'
   problem_history:
     description: >-
-      Beta, off by default. When 'true', every sync run (a push to the analysed branch) reads the
-      Flow review of each pull request merged since the last run, from its CodeBoarding review
-      artifact, and saves every warning and risk of the review of its merged head commit as
+      Beta, on unless set to 'false'. Every sync run (a push to the analysed branch) reads the Flow
+      review of each pull request merged since the last run, from its CodeBoarding review artifact,
+      and saves every warning and risk of the review of its merged head commit as
       .codeboarding/problems.json in the same codeboarding/baseline commit as the analysis, for the
-      CodeBoarding Briefing. Nothing is sent anywhere. It needs the default
-      codeboarding_analysis_location; with in_place it does not run. The sync job then needs
-      contents: write, actions: read and pull-requests: read. It never fails the run, and a run
-      whose update fails keeps the last saved list.
+      CodeBoarding Briefing. Nothing is sent anywhere. The sync job needs contents: write, actions:
+      read and pull-requests: read; without them the run says so in a warning and keeps the list
+      saved before. With codeboarding_analysis_location: in_place nothing is kept, since the list
+      would be committed to the code branch. 'false' stops updating it and keeps what is saved. It
+      never fails the run.
     required: false
-    default: 'false'
+    default: 'true'
   github_token:
     description: 'Token used for comments and sync delivery.'
     required: false
@@ -642,18 +643,19 @@ runs:
         overwrite: false
         if-no-files-found: ignore
 
-    # Opt-in; never fails the run. A composite step cannot set timeout-minutes (the runner rejects
+    # On unless problem_history is 'false'; never fails the run. A composite step cannot set timeout-minutes (the runner rejects
     # the key), so the script stops itself after 10 minutes. Runs before Deliver baseline, which
-    # commits the ledger it hands over beside the analysis; in_place analysis has no baseline branch
-    # to hold it, so the step does not run there.
+    # commits the ledger it hands over beside the analysis. With in_place there is no baseline branch
+    # to hold it, so the script only says so: nothing is committed to the code branch.
     - name: Update problem history
       id: problem_history
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.problem_history == 'true' && steps.guard.outputs.analysis_branch != ''
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.problem_history != 'false'
       continue-on-error: true
       shell: bash
       env:
         REPOSITORY: ${{ github.repository }}
         BRANCH: ${{ steps.guard.outputs.synced_branch }}
+        ANALYSIS_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
         PROBLEMS_FILE: ${{ runner.temp }}/codeboarding-problems.json
         GITHUB_TOKEN: ${{ inputs.github_token }}
       run: python3 "$GITHUB_ACTION_PATH/scripts/problem_history.py"
