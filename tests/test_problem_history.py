@@ -100,7 +100,10 @@ class FakeGitHub(ph.GitHub):
         if query is ph.LEDGER_REF_QUERY:
             file = {"oid": "blob1"} if self.stored is not None else None
             return {"repository": {"ref": {"target": {"oid": "tip", "file": file}}}}
-        return {"repository": {"pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": self.merged}}}
+        more = getattr(self, "more_pages", False)
+        return {
+            "repository": {"pullRequests": {"pageInfo": {"hasNextPage": more, "endCursor": "c"}, "nodes": self.merged}}
+        }
 
     def call(self, method, path, payload=None, accept=None):
         assert method == "GET" and path == "/repos/o/r/git/blobs/blob1", (method, path)
@@ -160,7 +163,9 @@ class FindingsTests(_Run):
         )
         self.assertEqual([f["kind"] for f in out["findings"]], ["warning", "risk"])
         self.assertNotIn("priority", json.dumps(out))
-        self.assertEqual(self.handed_over(), {"problems_file": str(self.problems), "problems_base": "", "problems_base_at": ""})
+        self.assertEqual(
+            self.handed_over(), {"problems_file": str(self.problems), "problems_base": "", "problems_base_at": ""}
+        )
 
     def test_only_a_checked_review_of_the_merged_head_counts(self):
         for status, head in (("unchecked", None), ("ok", "headOLD")):
@@ -197,6 +202,15 @@ class FindingsTests(_Run):
         self.assertEqual(self.handed_over()["problems_base"], "blob1")
         # A later run starts from the last merge read, less the overlap, not from scratch.
         self.assertEqual(gh.queries[-1]["base"], "main")
+
+    def test_a_scan_cut_short_never_moves_the_watermark_past_merges_it_did_not_see(self):
+        stored = {"schema": 2, "mergedThrough": "2026-11-01T00:00:00Z", "merged": [], "findings": []}
+        gh = FakeGitHub(stored)
+        gh.merged, gh.more_pages = [pr_node(41, "2026-11-06T00:00:00Z")], True
+        gh.add_review(41, 1)
+        out = self.run_update(gh)
+        self.assertEqual(out["mergedThrough"], "2026-11-01T00:00:00Z")
+        self.assertEqual({f["pr"] for f in out["findings"]}, {41}, "what it did see is still read")
 
     def test_a_decision_saved_on_a_finding_survives_later_merges_and_rereads(self):
         decision = {"action": "discarded", "by": "ivan", "at": "2026-11-06T10:00:00Z"}

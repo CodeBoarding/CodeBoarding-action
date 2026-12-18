@@ -45,8 +45,9 @@ FINDING_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 REVIEW_RETENTION_DAYS = 14
 # A pull request merged moments before the last one read may have been missed by that run.
 MERGED_OVERLAP = timedelta(hours=1)
-# Pages of 50 merged pull requests scanned, newest update first, before the scan stops.
-MAX_MERGED_PAGES = 10
+# Pages of 50 merged pull requests scanned, newest update first, before the scan stops. A scan that
+# stops here leaves the watermark where it was, so it never moves past merges it did not see.
+MAX_MERGED_PAGES = 20
 # Reviews read per run: merges not read before, then earlier ones whose review was not found yet.
 MAX_ARTIFACTS = 40
 MAX_RETRIES = 10
@@ -173,10 +174,11 @@ def read_ledger(gh: GitHub, repo: str) -> tuple[str, dict | None]:
     return blob, ledger
 
 
-def collect_merged(gh: GitHub, repo: str, branch: str, since: datetime) -> list[dict]:
-    """Pull requests merged into `branch` at or after `since`, oldest first."""
+def collect_merged(gh: GitHub, repo: str, branch: str, since: datetime) -> tuple[list[dict], bool]:
+    """Pull requests merged into `branch` at or after `since`, oldest first, and whether the scan saw
+    them all (False when it stopped at MAX_MERGED_PAGES)."""
     owner, name = repo.split("/", 1)
-    found, cursor = [], None
+    found, cursor, complete = [], None, False
     for _ in range(MAX_MERGED_PAGES):
         variables = {"owner": owner, "name": name, "base": branch, "c": cursor}
         conn = gh.graphql(MERGED_QUERY, variables)["repository"]["pullRequests"]
@@ -203,9 +205,10 @@ def collect_merged(gh: GitHub, repo: str, branch: str, since: datetime) -> list[
                 )
         page = conn.get("pageInfo") or {}
         if stop or not page.get("hasNextPage"):
+            complete = True
             break
         cursor = page.get("endCursor")
-    return sorted(found, key=lambda m: m["mergedAt"])
+    return sorted(found, key=lambda m: m["mergedAt"]), complete
 
 
 def _member(z: zipfile.ZipFile, name: str, limit: int = MAX_MEMBER_BYTES):
@@ -322,7 +325,7 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
     through = _parse(ledger.get("mergedThrough"))
     since = max(through - MERGED_OVERLAP, retained) if through else retained
     try:
-        listed = collect_merged(gh, repo, branch, since)
+        listed, complete = collect_merged(gh, repo, branch, since)
     except Exception as e:
         if _denied(e):
             raise MissingPermission("pull-requests: read") from e
@@ -357,7 +360,12 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
         else:
             m["tries"] = m.get("tries", 0) + 1
     merged.update((m["number"], m) for m in new)
+    if not complete:
+        notes.append(f"more than {MAX_MERGED_PAGES * 50} merged pull requests to scan; the oldest were not seen")
+    # A scan that stopped early keeps the last watermark, so later runs still look back for what it missed.
     stamps = [m["mergedAt"] for m in merged.values()] + ([ledger["mergedThrough"]] if through else [])
+    if not complete:
+        stamps = [ledger["mergedThrough"]] if through else []
     # A merge outside the review's retention can no longer be read, so it is not kept to be retried.
     keep = [m for m in merged.values() if _parse(m["mergedAt"]) > retained - timedelta(days=1)]
     out = {
