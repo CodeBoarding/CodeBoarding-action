@@ -160,21 +160,20 @@ inputs:
       and answers with the review journeys and their Flow review. Defaults to production. The guide
       is stored as review_guide.json, its Flow review as warnings.json, and its request as sent as
       closed/bundle.json.xz. Set to an
-      empty string to disable it. Sync's opt-in problem_history calls POST /v1/briefing on the
-      same URL.
+      empty string to disable it. Sync's opt-in problem_history reads these Flow reviews back
+      from merged pull requests' review artifacts.
     required: false
     default: 'https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/'
   problem_history:
     description: >-
-      Off by default: nothing is sent or written. When 'true', every sync run (a push to the
-      analysed branch) sends this repository's issues and merged pull requests to the CodeBoarding
-      service at review_guide_url, and saves the problem list it returns as
-      .codeboarding/problems.json in the same codeboarding/baseline commit as the analysis. It needs
-      the default codeboarding_analysis_location; with in_place it does not run. A run whose update
-      fails keeps the last saved list. The sync job then needs contents: write, issues: read,
-      pull-requests: read, actions: read and id-token: write: the service is sent the run's OIDC
-      token, never its GITHUB_TOKEN, and without id-token: write the update is skipped. It never
-      fails the run.
+      Beta, off by default. When 'true', every sync run (a push to the analysed branch) reads the
+      Flow review of each pull request merged since the last run, from its CodeBoarding review
+      artifact, and saves every warning and risk of the review of its merged head commit as
+      .codeboarding/problems.json in the same codeboarding/baseline commit as the analysis, for the
+      CodeBoarding Briefing. Nothing is sent anywhere. It needs the default
+      codeboarding_analysis_location; with in_place it does not run. The sync job then needs
+      contents: write, actions: read and pull-requests: read. It never fails the run, and a run
+      whose update fails keeps the last saved list.
     required: false
     default: 'false'
   github_token:
@@ -649,18 +648,14 @@ runs:
     # to hold it, so the step does not run there.
     - name: Update problem history
       id: problem_history
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.problem_history == 'true' && inputs.review_guide_url != '' && steps.guard.outputs.analysis_branch != ''
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.problem_history == 'true' && steps.guard.outputs.analysis_branch != ''
       continue-on-error: true
       shell: bash
       env:
-        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
         REPOSITORY: ${{ github.repository }}
         BRANCH: ${{ steps.guard.outputs.synced_branch }}
         PROBLEMS_FILE: ${{ runner.temp }}/codeboarding-problems.json
-        PUSH_SHA: ${{ github.sha }}
-        PUSH_BEFORE: ${{ github.event.before }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
-        LICENSE_KEY: ${{ inputs.license_key }}
       run: python3 "$GITHUB_ACTION_PATH/scripts/problem_history.py"
 
     - name: Deliver baseline

@@ -369,7 +369,7 @@ The first sync after the merge creates `codeboarding/baseline`, catching up from
 
 ## Problem history
 
-Off by default. With `problem_history: 'true'` on the sync job, every sync (a push to the analysed branch) keeps a list of this repository's problems for the CodeBoarding Briefing: issues that report a bug, and merged changes that later needed a fix. Without it nothing is sent and nothing is written.
+Beta, off by default. With `problem_history: 'true'` on the sync job, every sync (a push to the analysed branch) keeps the list the CodeBoarding Briefing shows: every warning and risk from the Flow reviews of pull requests that merged. Without it nothing is written.
 
 ```yaml
   sync:
@@ -378,8 +378,7 @@ Off by default. With `problem_history: 'true'` on the sync job, every sync (a pu
     timeout-minutes: 180
     permissions:
       contents: write
-      actions: read          # also reads merged pull requests' review artifacts
-      issues: read
+      actions: read          # reads merged pull requests' review artifacts
       pull-requests: read
       id-token: write
     steps:
@@ -390,17 +389,11 @@ Off by default. With `problem_history: 'true'` on the sync job, every sync (a pu
           problem_history: 'true'
 ```
 
-What is sent to `POST /v1/briefing` on `review_guide_url`, authenticated with the run's OIDC token (plus `license_key`, when set) and never with its `GITHUB_TOKEN`:
+For each pull request merged into the analysed branch since the last sync, the update reads `warnings.json` from the newest successful CodeBoarding review of its merged head commit. A review of an earlier push, an `unchecked` review, a review of a fork's branch, or one whose `metadata.json` names another pull request does not count; that merge is looked for again on the next syncs while its artifact lasts (14 days). At most 40 new merges and 10 earlier ones are read per run. Nothing is sent to any service, and nothing is ranked, grouped or inferred.
 
-- **Issues**, never pull requests. The first run reads the open issues and those closed in the last 90 days, at most 1000 of each; later runs read those updated since, at most 1000, plus up to 100 stored open issues whose linked pull request is still open, taking turns when there are more. Later runs pick up what a limit skipped. For each: number, title, the first 2000 characters of the body, URL, state, open, close and update times, the author's login, bot flag and association, labels, assignees, the closing pull request, and linked pull requests (number, title, URL, state, draft, review decision, checks, author, last update, whether it closes the issue).
-- **Every open issue's number** (up to 5000), by the first update of each day (UTC), so the service can drop one that was deleted, transferred or made a discussion.
-- **Merged pull requests** into the analysed branch: the last 56 days on the first run, then those merged since, scanning at most the 1000 most recently updated. At most 500 a run, oldest first, so later runs read the rest. For each: number, title, URL, author, merge time, approvers and up to 300 changed paths. No code and no diffs.
-- **Flow reviews**: the `warnings.json` in each one's newest successful CodeBoarding review artifact, unchanged and keyed by pull request number, for at most 40 merges per run plus 10 merged in the last 14 days (the artifact's retention) whose review was not found yet. Only an `ok` or `partial` review counts: a missing or `unchecked` one is not sent, so the merge stays unread rather than reading as clean, and is looked for again. Only a review of this repository's own branch counts, never a fork's, and only when the artifact's `metadata.json` names that pull request and `warnings.json` names this repository, that pull request and its merged head commit. Artifacts over 50 MB are not downloaded, `metadata.json` is not read past 1 MB and `warnings.json` not past 6 MB. Reviews that would take the request over the service's size limit wait for a later run.
-- **The current problem list**, which the service updates and sends back. It keeps none of this.
+What is written: one file, `.codeboarding/problems.json`, in the same `codeboarding/baseline` commit as the analysis. It lists each finding as the review wrote it (kind `warning` or `risk`, category `product` or `architecture`, title, description and check) with the pull request it came from, and the merges of the last 14 days. The CodeBoarding web platform reads it from there, and only from there, and keeps the decisions people make on findings in `.codeboarding/decisions.json` on the same branch, which sync carries forward unchanged. It needs the default `codeboarding_analysis_location`; with `in_place` the update does not run.
 
-What is written: one file, `.codeboarding/problems.json`, in the same `codeboarding/baseline` commit as the analysis. It holds the last 56 days of merged pull requests, the issues above without their body (only the first sentence, and a `Priority:` line or CodeBoarding marker), the risks from those Flow reviews, and the problems derived from them with a short status and priority history. The CodeBoarding web platform reads it from there, and only from there. It needs the default `codeboarding_analysis_location`; with `in_place` the update does not run.
-
-The update starts from the list on the newest `codeboarding/baseline` commit, or from nothing when there is none. It stops itself after 10 minutes and never fails the run: a missing permission or an unreachable service is a notice or warning in the log, and the analysis is saved with the last list unchanged. When another sync saved a newer list first, this run keeps that one and the next sync carries on from it. Without `id-token: write` the update is skipped with a notice rather than sending the `GITHUB_TOKEN` in its place, since that token can write to this repository. `review_guide_url: ''` turns it off with the review features. An older `codeboarding/briefing` branch is neither read nor deleted.
+The update starts from the list on the newest `codeboarding/baseline` commit, or from nothing. It stops itself after 10 minutes and never fails the run: a missing permission or an unreadable artifact is a notice or warning in the log, and the analysis is saved with the last list unchanged. When another sync saved a newer list first, this run keeps that one and the next sync carries on from it. An older `codeboarding/briefing` branch is neither read nor deleted.
 
 ## Inputs
 
@@ -420,8 +413,8 @@ The update starts from the list on the newest `codeboarding/baseline` commit, or
 | `github_token` | both | `${{ github.token }}` | Token for comments and sync delivery. |
 | `codeboarding_analysis_location` | both | `codeboarding_branch` | Where the synced branch's analysis is stored: `codeboarding_branch` (on `codeboarding/baseline`, for the default branch; the code is never written) or `in_place` (committed as `.codeboarding/` on the synced branch). Sync saves it there and review reads it from there. |
 | `warmstart_retention_days` | review | `5` | Days to keep a pull request head's analysis. Only the pull request's next runs read it; one idle for longer starts again from the base. |
-| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Base URL for `/v1/review-guide`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, its Flow review as `warnings.json`, and the guide's request (`closed/bundle.json.xz`) in the review artifact. Set to `''` to disable both. Never fails the run. |
-| `problem_history` | sync | `false` | Opt-in. With `'true'`, each sync sends this repository's issues and merged pull requests to `review_guide_url` and saves the returned problem list as `.codeboarding/problems.json` beside the analysis on `codeboarding/baseline`. Needs `contents: write`, `issues: read`, `pull-requests: read`, `actions: read` and `id-token: write` on the sync job. See [Problem history](#problem-history). Never fails the run. |
+| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Base URL for `/v1/review-guide`. Saves `review_guide.json`, its Flow review as `warnings.json`, and the guide's request (`closed/bundle.json.xz`) in the review artifact. Set to `''` to disable both. Never fails the run. |
+| `problem_history` | sync | `false` | Beta, opt-in. With `'true'`, each sync saves every warning and risk from merged pull requests' Flow reviews as `.codeboarding/problems.json` beside the analysis on `codeboarding/baseline`. Needs `contents: write`, `actions: read` and `pull-requests: read` on the sync job. See [Problem history](#problem-history). Never fails the run. |
 
 `target_branch` and `sync_strategy` are deprecated, and read as the `codeboarding_analysis_location` they stand for, with a warning: `sync_strategy: push` as `in_place`, `sync_strategy: pull_request` as `codeboarding_branch`. `target_branch` is accepted only when it names the branch the run is on: the push trigger picks the branch. `force_full: true` is ignored with a warning. Anything the new input cannot express fails, linking to [moving an existing setup](#moving-an-existing-setup).
 

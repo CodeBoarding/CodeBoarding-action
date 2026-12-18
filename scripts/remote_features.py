@@ -39,8 +39,7 @@ crate's whole request is 1.4 MB.
 Size limits
 -----------
 - The service sets two limits on every request, and _encode checks both before anything is sent: the
-  JSON, measured first because that is cheap, against MAX_FEATURE_JSON_BYTES (MAX_BRIEFING_JSON_BYTES
-  for the problem history), then the xz once against MAX_COMPRESSED_BYTES. The JSON limit is 62 times
+  JSON, measured first because that is cheap, against MAX_FEATURE_JSON_BYTES, then the xz once against MAX_COMPRESSED_BYTES. The JSON limit is 62 times
   the compressed one, so the cheap check already turns away whatever could only fit at better than 62:1.
   These bundles compress about 10:1, but no tighter cut-off holds for every request.
 - xz at this preset takes about 700 MB and seconds per 10 MB, so the request is compressed once.
@@ -80,12 +79,10 @@ from urllib.request import Request, urlopen
 
 # The service's limits on a request, which move with it. A Function URL takes 6 MB, measured after
 # base64, and a compressed body goes through base64 on the way in: 4.5 MB of it arrives, and 5 MB is
-# refused with a 413. Decompressed, the service refuses a guide request over 256 MiB and a problem
-# history request over 32 MiB: MAX_BUNDLE_BYTES and MAX_BRIEFING_BYTES in licensing-aws
-# remote_analysis/handler.py.
+# refused with a 413. Decompressed, the service refuses a guide request over 256 MiB:
+# MAX_BUNDLE_BYTES in licensing-aws remote_analysis/handler.py.
 MAX_COMPRESSED_BYTES = 4_300_000
 MAX_FEATURE_JSON_BYTES = 256 * 1024 * 1024
-MAX_BRIEFING_JSON_BYTES = 32 * 1024 * 1024
 # Changed files whose contents are sent at both commits; past this the guide reads diffs only.
 MAX_FILES = 300
 # A changed file larger than this is not sent.
@@ -120,12 +117,7 @@ class Skip(Exception):
 
 
 class TooLarge(Skip):
-    """A request over one of the service's limits. Over the compressed one, `fits` is how much JSON the
-    compression ratio just measured would bring under it."""
-
-    def __init__(self, message: str, fits: int | None = None):
-        super().__init__(message)
-        self.fits = fits
+    """A request over one of the service's limits."""
 
 
 # --- GitHub ---------------------------------------------------------------------------------------
@@ -609,7 +601,7 @@ def _encode(body: dict, max_json_bytes: int, what: str = "bundle") -> bytes:
     data = lzma.compress(text, preset=9 | lzma.PRESET_EXTREME)
     if len(data) > MAX_COMPRESSED_BYTES:
         message = f"its {what} is {len(data) / 1e6:.1f} MB compressed, over the service's limit"
-        raise TooLarge(message, fits=len(text) * MAX_COMPRESSED_BYTES // len(data))
+        raise TooLarge(message)
     return data
 
 

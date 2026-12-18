@@ -220,6 +220,25 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(values["committed"], "false")
         self.assertEqual(len(self._branch_log()), 1)
 
+    def test_decisions_made_on_the_branch_survive_the_next_sync(self) -> None:
+        # The webview commits decisions.json on the branch itself; a sync built without it would bring
+        # every discarded finding back.
+        self._deliver(**self._ledger("first"))
+        other = self.root / "decide"
+        git(self.root, "clone", "-q", "-b", BRANCH, str(self.remote), str(other))
+        (other / ".codeboarding" / "decisions.json").write_text('{"schema":1,"decisions":{"x":"discarded"}}\n')
+        git(other, "add", "-A")
+        git(other, "commit", "-q", "-m", "Discard x", "--trailer", "CodeBoarding-Source: keep")
+        git(other, "push", "-q", "origin", f"HEAD:{BRANCH}")
+        self._push_code("feature")
+        self._analysis("second")
+
+        _result, values = self._deliver(**self._ledger("second"))
+
+        self.assertEqual(values["committed"], "true")
+        self.assertIn('"x":"discarded"', git(self.remote, "show", f"{BRANCH}:.codeboarding/decisions.json"))
+        self.assertEqual(self._problems(), "second")
+
     def test_a_rerun_on_the_same_commit_adds_nothing(self) -> None:
         self._deliver()
 

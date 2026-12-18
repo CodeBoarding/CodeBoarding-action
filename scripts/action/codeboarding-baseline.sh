@@ -75,17 +75,28 @@ from_codeboarding_baseline() {
   mkdir -p "$scratch"
   git -C "$CHECKOUT_DIR" archive "$entry" .codeboarding | tar -x -C "$scratch" ||
     fail "Could not extract the analysis ${entry:0:7} from $BASELINE_BRANCH."
-  # source.json is provenance and problems.json the Briefing's, not engine state.
-  rm -f "$scratch/.codeboarding/source.json" "$scratch/$PROBLEMS_PATH"
+  # source.json is provenance, and problems.json and decisions.json the Briefing's, not engine state.
+  rm -f "$scratch/.codeboarding/source.json" "$scratch/$PROBLEMS_PATH" "$scratch/$DECISIONS_PATH"
   replace_state "$scratch/.codeboarding" "$state" "$config_from"
   echo "::notice::Starting from the analysis of ${analysed:0:7} saved on $BASELINE_BRANCH."
 }
 
 # ---- Writing ----
 
-# Where the Briefing's problem history lives in each commit, beside the analysis.
-# The webview reads it from BASELINE_BRANCH, so the path is part of the contract.
+# Where the Briefing's findings live in each commit, beside the analysis, and the
+# decisions people made on them (Discard, Open issue), which the webview commits
+# on BASELINE_BRANCH itself. Both paths are part of the webview's contract.
 PROBLEMS_PATH=.codeboarding/problems.json
+DECISIONS_PATH=.codeboarding/decisions.json
+
+# Copies tip $2's decisions into $1 unchanged: sync never writes them, and a sync
+# commit that left them out would bring decided findings back.
+carry_decisions() {
+  local tree="$1" tip="$2" held=""
+  rm -f "$tree/$DECISIONS_PATH"
+  [ -z "$tip" ] || held="$(git rev-parse -q --verify "$tip:$DECISIONS_PATH" || true)"
+  [ -z "$held" ] || git cat-file blob "$held" > "$tree/$DECISIONS_PATH"
+}
 
 # Writes the problem history of the commit being built to $1/$PROBLEMS_PATH: this
 # run's, from PROBLEMS_FILE, when it was made from the history tip $2 holds
@@ -146,6 +157,7 @@ CodeBoarding-Branch: $SYNCED_BRANCH")
     fi
     # Built for each try: the problem history to keep depends on the tip.
     place_problem_history "$tree" "$tip"
+    carry_decisions "$tree" "$tip"
     rm -f "$index"
     GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$tree" -C "$tree" add -A -f .codeboarding
     new_tree="$(GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree)"
