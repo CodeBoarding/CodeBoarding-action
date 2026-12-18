@@ -125,7 +125,9 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
             BRANCH,
         ).split()
         self.assertEqual(trailers, [main_before, "main"])
-        self.assertEqual([metadata["source_sha"], metadata["synced_branch"]], trailers, "the file and the trailers agree")
+        self.assertEqual(
+            [metadata["source_sha"], metadata["synced_branch"]], trailers, "the file and the trailers agree"
+        )
         message = git(self.remote, "log", "-1", "--format=%B", BRANCH)
         self.assertEqual(
             message,
