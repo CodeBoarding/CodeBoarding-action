@@ -677,6 +677,7 @@ runs:
         # Set only when the problem history step handed over a ledger; otherwise the tip's is kept.
         PROBLEMS_FILE: ${{ steps.problem_history.outputs.problems_file }}
         PROBLEMS_BASE: ${{ steps.problem_history.outputs.problems_base }}
+        PROBLEMS_BASE_AT: ${{ steps.problem_history.outputs.problems_base_at }}
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
 
     - name: Write sync summary

@@ -5,13 +5,15 @@ sets problem_history: 'false'.
 For each pull request merged into the synced branch, reads the Flow review of its merged head commit
 (warnings.json in its CodeBoarding review artifact) and lists every finding it holds, warnings and risks
 alike, as the review wrote them. Nothing is inferred, ranked or grouped here, and no issue is read. The
-list goes to PROBLEMS_FILE with the blob it was made from; the Deliver baseline step commits it as
+list goes to PROBLEMS_FILE with the blob it was made from, each finding keeping the `decision` the
+webview saved on it (who discarded it or opened an issue, and when); the Deliver baseline step commits it as
 .codeboarding/problems.json in the same codeboarding/baseline commit as the analysis, or keeps the branch's
 own when that moved on. Nothing here fails the run: a run that cannot update the list hands over
 nothing, so the list already saved stays, and says why in a warning.
 
 Environment: REPOSITORY, BRANCH, ANALYSIS_BRANCH (empty with in_place), PROBLEMS_FILE, GITHUB_TOKEN, GITHUB_OUTPUT, GITHUB_API_URL, GITHUB_GRAPHQL_URL.
-Outputs problems_file and problems_base (the blob id of the list it started from, empty for none).
+Outputs problems_file, problems_base (the blob id of the list it started from, empty for none) and
+problems_base_at (that list's updatedAt, which a decision the webview saves leaves unchanged).
 """
 
 from __future__ import annotations
@@ -348,7 +350,10 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
         if review:
             m["reviewed"] = True
             m.pop("tries", None)
-            findings.update((f["id"], f) for f in findings_of(repo, m, review))
+            for f in findings_of(repo, m, review):
+                # A decision is the webview's, saved on the finding; reading the review again keeps it.
+                kept = (findings.get(f["id"]) or {}).get("decision")
+                findings[f["id"]] = {**f, "decision": kept} if kept else f
         else:
             m["tries"] = m.get("tries", 0) + 1
     merged.update((m["number"], m) for m in new)
@@ -372,7 +377,7 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
     return out, notes
 
 
-def hand_over(env: dict, ledger: dict, base: str) -> None:
+def hand_over(env: dict, ledger: dict, base: str, base_at: str = "") -> None:
     """Writes the list to PROBLEMS_FILE, then names it and its starting blob in the step's outputs, which
     is what the Deliver baseline step reads. Renamed into place, so a run stopped midway hands over nothing."""
     path = Path(env["PROBLEMS_FILE"])
@@ -380,7 +385,7 @@ def hand_over(env: dict, ledger: dict, base: str) -> None:
     partial.write_text(json.dumps(ledger, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     partial.replace(path)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-        out.write(f"problems_file={path}\nproblems_base={base}\n")
+        out.write(f"problems_file={path}\nproblems_base={base}\nproblems_base_at={base_at}\n")
 
 
 def update(gh: GitHub, env: dict, now: datetime | None = None) -> str:
@@ -389,7 +394,7 @@ def update(gh: GitHub, env: dict, now: datetime | None = None) -> str:
     blob, ledger = read_ledger(gh, env["REPOSITORY"])
     before = len((ledger or {}).get("findings") or [])
     new, notes = build(gh, env, ledger, now)
-    hand_over(env, new, blob)
+    hand_over(env, new, blob, str((ledger or {}).get("updatedAt") or ""))
     line = (
         f"Briefing: {len(new['findings'])} Flow findings on merged pull requests"
         f" ({len(new['findings']) - before} new); saved with the analysis on {LEDGER_BRANCH}"

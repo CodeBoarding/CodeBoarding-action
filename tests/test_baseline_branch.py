@@ -144,10 +144,12 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertIn(f"CodeBoarding-Source: {new_main}", message)
         self.assertIn("CodeBoarding-Branch: main", message, "the branch it keeps the analysis of")
 
-    def _ledger(self, name: str) -> dict[str, str]:
-        """The problem history step's hand-over: a ledger file, and the blob it started from."""
+    def _ledger(self, name: str, findings: list | None = None) -> dict[str, str]:
+        """The problem history step's hand-over: a ledger file, the blob it started from and that
+        list's updatedAt."""
         path = self.root / f"problems-{name}.json"
-        path.write_text(json.dumps({"schema": 1, "repo": "owner/repo", "run": name}), encoding="utf-8")
+        ledger = {"schema": 2, "repo": "owner/repo", "run": name, "updatedAt": name, "findings": findings or []}
+        path.write_text(json.dumps(ledger), encoding="utf-8")
         held = subprocess.run(
             ["git", "rev-parse", "-q", "--verify", f"{BRANCH}:.codeboarding/problems.json"],
             cwd=self.remote,
@@ -155,7 +157,8 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
             text=True,
             check=False,
         ).stdout.strip()
-        return {"PROBLEMS_FILE": str(path), "PROBLEMS_BASE": held}
+        base_at = json.loads(git(self.remote, "cat-file", "blob", held))["updatedAt"] if held else ""
+        return {"PROBLEMS_FILE": str(path), "PROBLEMS_BASE": held, "PROBLEMS_BASE_AT": base_at}
 
     def _problems(self, ref: str = BRANCH) -> str | None:
         shown = subprocess.run(
@@ -220,24 +223,50 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(values["committed"], "false")
         self.assertEqual(len(self._branch_log()), 1)
 
-    def test_decisions_made_on_the_branch_survive_the_next_sync(self) -> None:
-        # The webview commits decisions.json on the branch itself; a sync built without it would bring
-        # every discarded finding back.
-        self._deliver(**self._ledger("first"))
-        other = self.root / "decide"
+    def _decide(self, finding: str) -> None:
+        """What the webview does: a commit on the branch tip that saves a decision on one finding of
+        problems.json and leaves the rest of the list, its updatedAt included, as it was."""
+        other = self.root / f"decide-{finding}"
         git(self.root, "clone", "-q", "-b", BRANCH, str(self.remote), str(other))
-        (other / ".codeboarding" / "decisions.json").write_text('{"schema":1,"decisions":{"x":"discarded"}}\n')
-        git(other, "add", "-A")
-        git(other, "commit", "-q", "-m", "Discard x", "--trailer", "CodeBoarding-Source: keep")
+        path = other / ".codeboarding" / "problems.json"
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        for f in ledger["findings"]:
+            if f["id"] == finding:
+                f["decision"] = {"action": "discarded", "by": "ivan", "at": "2026-12-18T12:30:00Z"}
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+        git(other, "commit", "-q", "-am", "Discard", "--trailer", "CodeBoarding-Source: keep")
         git(other, "push", "-q", "origin", f"HEAD:{BRANCH}")
+
+    def _decisions(self) -> dict:
+        ledger = json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/problems.json"))
+        return {f["id"]: f.get("decision", {}).get("by") for f in ledger["findings"]}
+
+    def test_a_decision_saved_during_a_sync_is_kept_with_that_sync_s_list(self) -> None:
+        self._deliver(**self._ledger("first", [{"id": "a"}]))
+        # The sync reads the list, then the webview discards `a` before the sync delivers.
+        update = self._ledger("second", [{"id": "a"}, {"id": "b"}])
+        self._decide("a")
         self._push_code("feature")
         self._analysis("second")
 
-        _result, values = self._deliver(**self._ledger("second"))
+        result, values = self._deliver(**update)
 
         self.assertEqual(values["committed"], "true")
-        self.assertIn('"x":"discarded"', git(self.remote, "show", f"{BRANCH}:.codeboarding/decisions.json"))
-        self.assertEqual(self._problems(), "second")
+        self.assertEqual(self._problems(), "second", "the sync's update is not dropped")
+        self.assertEqual(self._decisions(), {"a": "ivan", "b": None}, "nor is the decision")
+        self.assertIn("A decision was saved", result.stdout)
+
+    def test_a_sync_that_keeps_no_history_keeps_the_decisions(self) -> None:
+        # problem_history: 'false', a missing permission or in_place hands over nothing.
+        self._deliver(**self._ledger("first", [{"id": "a"}]))
+        self._decide("a")
+        self._push_code("feature")
+        self._analysis("second")
+
+        _result, values = self._deliver()
+
+        self.assertEqual(values["committed"], "true")
+        self.assertEqual(self._decisions(), {"a": "ivan"})
 
     def test_a_rerun_on_the_same_commit_adds_nothing(self) -> None:
         self._deliver()

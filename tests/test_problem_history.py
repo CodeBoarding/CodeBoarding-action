@@ -160,7 +160,7 @@ class FindingsTests(_Run):
         )
         self.assertEqual([f["kind"] for f in out["findings"]], ["warning", "risk"])
         self.assertNotIn("priority", json.dumps(out))
-        self.assertEqual(self.handed_over(), {"problems_file": str(self.problems), "problems_base": ""})
+        self.assertEqual(self.handed_over(), {"problems_file": str(self.problems), "problems_base": "", "problems_base_at": ""})
 
     def test_only_a_checked_review_of_the_merged_head_counts(self):
         for status, head in (("unchecked", None), ("ok", "headOLD")):
@@ -197,6 +197,27 @@ class FindingsTests(_Run):
         self.assertEqual(self.handed_over()["problems_base"], "blob1")
         # A later run starts from the last merge read, less the overlap, not from scratch.
         self.assertEqual(gh.queries[-1]["base"], "main")
+
+    def test_a_decision_saved_on_a_finding_survives_later_merges_and_rereads(self):
+        decision = {"action": "discarded", "by": "ivan", "at": "2026-11-06T10:00:00Z"}
+        gh = FakeGitHub()
+        gh.merged = [pr_node(41, "2026-11-06T00:00:00Z")]
+        gh.add_review(41, 1)
+        first = self.run_update(gh)
+        # The webview saves the decision on the finding in the list on the branch.
+        for f in first["findings"]:
+            if f["id"] == "o/r#41:charge-twice":
+                f["decision"] = decision
+        # A later merge, and #41 read again as though its review had not been read.
+        first["merged"][0]["reviewed"] = False
+        gh.stored = first
+        gh.merged = [pr_node(42, "2026-11-07T00:00:00Z")]
+        gh.add_review(42, 2, findings=FINDINGS[1:])
+        second = self.run_update(gh)
+        by_id = {f["id"]: f for f in second["findings"]}
+        self.assertEqual(set(by_id), {"o/r#41:charge-twice", "o/r#41:new-owner", "o/r#42:new-owner"})
+        self.assertEqual(by_id["o/r#41:charge-twice"]["decision"], decision)
+        self.assertNotIn("decision", by_id["o/r#41:new-owner"])
 
     def test_a_replayed_run_lists_each_finding_once(self):
         gh = FakeGitHub()

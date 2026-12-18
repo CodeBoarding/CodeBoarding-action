@@ -75,34 +75,27 @@ from_codeboarding_baseline() {
   mkdir -p "$scratch"
   git -C "$CHECKOUT_DIR" archive "$entry" .codeboarding | tar -x -C "$scratch" ||
     fail "Could not extract the analysis ${entry:0:7} from $BASELINE_BRANCH."
-  # source.json is provenance, and problems.json and decisions.json the Briefing's, not engine state.
-  rm -f "$scratch/.codeboarding/source.json" "$scratch/$PROBLEMS_PATH" "$scratch/$DECISIONS_PATH"
+  # source.json is provenance, and problems.json the Briefing's, not engine state.
+  rm -f "$scratch/.codeboarding/source.json" "$scratch/$PROBLEMS_PATH"
   replace_state "$scratch/.codeboarding" "$state" "$config_from"
   echo "::notice::Starting from the analysis of ${analysed:0:7} saved on $BASELINE_BRANCH."
 }
 
 # ---- Writing ----
 
-# Where the Briefing's findings live in each commit, beside the analysis, and the
-# decisions people made on them (Discard, Open issue), which the webview commits
-# on BASELINE_BRANCH itself. Both paths are part of the webview's contract.
+# Where the Briefing's findings live in each commit, beside the analysis. The
+# webview also commits this file on BASELINE_BRANCH, to record a decision on a
+# finding (Discard, Open issue), so its path is part of the webview's contract.
 PROBLEMS_PATH=.codeboarding/problems.json
-DECISIONS_PATH=.codeboarding/decisions.json
-
-# Copies tip $2's decisions into $1 unchanged: sync never writes them, and a sync
-# commit that left them out would bring decided findings back.
-carry_decisions() {
-  local tree="$1" tip="$2" held=""
-  rm -f "$tree/$DECISIONS_PATH"
-  [ -z "$tip" ] || held="$(git rev-parse -q --verify "$tip:$DECISIONS_PATH" || true)"
-  [ -z "$held" ] || git cat-file blob "$held" > "$tree/$DECISIONS_PATH"
-}
 
 # Writes the problem history of the commit being built to $1/$PROBLEMS_PATH: this
 # run's, from PROBLEMS_FILE, when it was made from the history tip $2 holds
 # (PROBLEMS_BASE, the blob id it was read as, empty when there was none), and
 # otherwise tip $2's own, unchanged, so a run whose update failed, was off, or
-# started from an older history never drops or rewinds it.
+# started from an older history never drops or rewinds it. One exception: when
+# the tip moved only by a decision the webview saved on a finding (its updatedAt
+# is still PROBLEMS_BASE_AT), this run's list is kept with the tip's decisions on
+# it, so neither the update nor the decision is lost.
 place_problem_history() {
   local tree="$1" tip="$2" held=""
   [ -z "$tip" ] || held="$(git rev-parse -q --verify "$tip:$PROBLEMS_PATH" || true)"
@@ -110,6 +103,19 @@ place_problem_history() {
   if [ -n "${PROBLEMS_FILE:-}" ] && [ -f "$PROBLEMS_FILE" ]; then
     if [ "$held" = "${PROBLEMS_BASE:-}" ]; then
       cp "$PROBLEMS_FILE" "$tree/$PROBLEMS_PATH"
+      return 0
+    fi
+    if [ -n "$held" ] && [ -n "${PROBLEMS_BASE_AT:-}" ] &&
+      git cat-file blob "$held" | python3 -c 'import json,os,sys
+tip, ours = json.load(sys.stdin), json.load(open(sys.argv[1], encoding="utf-8"))
+if tip.get("updatedAt") != os.environ["PROBLEMS_BASE_AT"]:
+    sys.exit(1)
+decided = {f["id"]: f["decision"] for f in tip.get("findings") or [] if isinstance(f, dict) and f.get("decision")}
+for f in ours.get("findings") or []:
+    if f.get("id") in decided:
+        f["decision"] = decided[f["id"]]
+json.dump(ours, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))' "$PROBLEMS_FILE" "$tree/$PROBLEMS_PATH"; then
+      echo "::notice::A decision was saved on $BASELINE_BRANCH during this sync; keeping it with this run's list."
       return 0
     fi
     echo "::notice::Another sync updated the problem history on $BASELINE_BRANCH first; keeping that one."
@@ -157,7 +163,6 @@ CodeBoarding-Branch: $SYNCED_BRANCH")
     fi
     # Built for each try: the problem history to keep depends on the tip.
     place_problem_history "$tree" "$tip"
-    carry_decisions "$tree" "$tip"
     rm -f "$index"
     GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$tree" -C "$tree" add -A -f .codeboarding
     new_tree="$(GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree)"
