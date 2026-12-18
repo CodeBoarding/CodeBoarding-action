@@ -46,6 +46,10 @@ MAX_MERGED_PAGES = 10
 # Reviews read per run: merges not read before, then earlier ones whose review was not found yet.
 MAX_ARTIFACTS = 40
 MAX_RETRIES = 10
+# Runs a merge's review is looked for in before it is no longer retried, so the list stops changing.
+MAX_TRIES = 8
+# Events that review a pull request in a run on the base branch's commit, not on the pull request's head.
+COMMAND_EVENTS = ("issue_comment", "pull_request_target")
 # The list keeps the newest findings past this many.
 MAX_FINDINGS = 2000
 # Successful runs on a head commit whose artifacts are listed before giving up on its review.
@@ -222,12 +226,27 @@ def _own_review(run: dict, repo: str) -> bool:
     return bool(re.search("codeboarding", run.get("name") or "", re.I)) and head_repo.lower() == repo.lower()
 
 
-def review_findings(gh: GitHub, repo: str, pr: int, sha: str) -> dict | None:
-    """The Flow review from the newest successful CodeBoarding review of this head commit that has one."""
-    listed = gh.json(f"/repos/{repo}/actions/runs?head_sha={quote(sha)}&event=pull_request&status=success&per_page=30")
-    runs = [r for r in listed.get("workflow_runs") or [] if _own_review(r, repo)]
+def review_runs(gh: GitHub, repo: str, merge: dict, since: datetime):
+    """Successful CodeBoarding runs that may have reviewed this merge, newest first: the pull_request runs
+    on its head commit, then the /codeboarding and pull_request_target runs named after it before it
+    merged. Those run on the base branch's commit, so only the artifact says which head they reviewed."""
+    sha = quote(merge["headSha"])
+    listed = gh.json(f"/repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&status=success&per_page=30")
+    yield from [r for r in listed.get("workflow_runs") or [] if _own_review(r, repo)][:MAX_RUNS_PER_PR]
+    window = quote(f"{_iso(since)}..{merge['mergedAt']}")
+    for event in COMMAND_EVENTS:
+        listed = gh.json(f"/repos/{repo}/actions/runs?event={event}&status=success&created={window}&per_page=100")
+        runs = listed.get("workflow_runs") or []
+        yield from [r for r in runs if _own_review(r, repo) and r.get("display_title") == merge["title"]][
+            :MAX_RUNS_PER_PR
+        ]
+
+
+def review_findings(gh: GitHub, repo: str, merge: dict, since: datetime) -> dict | None:
+    """The Flow review of this merge's head commit from the first of its review runs that has one."""
+    pr, sha = merge["number"], merge["headSha"]
     too_big = False
-    for run in runs[:MAX_RUNS_PER_PR]:
+    for run in review_runs(gh, repo, merge, since):
         want = f"codeboarding-review-{run['id']}-{run.get('run_attempt') or 1}"
         listed = gh.json(f"/repos/{repo}/actions/runs/{run['id']}/artifacts?name={quote(want)}")
         for artifact in listed.get("artifacts") or []:
@@ -287,22 +306,33 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
     since = max(through - MERGED_OVERLAP, retained) if through else retained
     new = [m for m in collect_merged(gh, repo, branch, since) if m["number"] not in merged]
     newest = lambda items: sorted(items, key=lambda m: m["mergedAt"], reverse=True)  # noqa: E731
-    retries = newest(m for m in merged.values() if not m.get("reviewed") and _parse(m["mergedAt"]) > retained)
+    # The least tried first, so merges whose review never turns up cannot keep the others waiting.
+    retries = sorted(
+        newest(
+            m
+            for m in merged.values()
+            if not m.get("reviewed") and m.get("tries", 0) < MAX_TRIES and _parse(m["mergedAt"]) > retained
+        ),
+        key=lambda m: m.get("tries", 0),
+    )
     notes = []
     for m in newest(new)[:MAX_ARTIFACTS] + retries[:MAX_RETRIES]:
         try:
-            review = review_findings(gh, repo, m["number"], m["headSha"])
+            review = review_findings(gh, repo, m, retained)
         except Exception as e:  # its review is looked for again on a later run
             notes.append(f"#{m['number']}: {type(e).__name__}: {e}")
-            continue
+            review = None
         if review:
             m["reviewed"] = True
+            m.pop("tries", None)
             findings.update((f["id"], f) for f in findings_of(repo, m, review))
+        else:
+            m["tries"] = m.get("tries", 0) + 1
     merged.update((m["number"], m) for m in new)
     stamps = [m["mergedAt"] for m in merged.values()] + ([ledger["mergedThrough"]] if through else [])
     # A merge outside the review's retention can no longer be read, so it is not kept to be retried.
     keep = [m for m in merged.values() if _parse(m["mergedAt"]) > retained - timedelta(days=1)]
-    return {
+    out = {
         "schema": SCHEMA,
         "repo": repo,
         "branch": branch,
@@ -312,7 +342,11 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
         "findings": sorted(findings.values(), key=lambda f: (f.get("mergedAt", ""), f["id"]), reverse=True)[
             :MAX_FINDINGS
         ],
-    }, notes
+    }
+    # An unchanged list keeps its time, so a replayed sync adds no baseline commit for it.
+    if ledger.get("updatedAt") and {**ledger, "updatedAt": None} == {**out, "updatedAt": None}:
+        out["updatedAt"] = ledger["updatedAt"]
+    return out, notes
 
 
 def hand_over(env: dict, ledger: dict, base: str) -> None:

@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -72,9 +72,17 @@ class FakeGitHub(ph.GitHub):
         self.api, self.graphql_url, self.token = "https://api.test", "https://api.test/graphql", "t"
         self.stored, self.merged, self.runs, self.archives, self.queries = stored, [], {}, {}, []
 
-    def add_review(self, pr, run, status="ok", head=None, findings=FINDINGS):
-        self.runs.setdefault(f"head{pr}", []).append(
-            {"id": run, "name": "CodeBoarding review", "run_attempt": 1, "head_repository": {"full_name": "o/r"}}
+    def add_review(self, pr, run, status="ok", head=None, findings=FINDINGS, event="pull_request"):
+        # A /codeboarding or pull_request_target run is on the base branch's commit, named after the pull request.
+        key = f"head{pr}" if event == "pull_request" else event
+        self.runs.setdefault(key, []).append(
+            {
+                "id": run,
+                "name": "CodeBoarding review",
+                "display_title": f"Change {pr}",
+                "run_attempt": 1,
+                "head_repository": {"full_name": "o/r"},
+            }
         )
         review = {
             "repo": "o/r",
@@ -100,6 +108,8 @@ class FakeGitHub(ph.GitHub):
     def json(self, path):
         if "/actions/runs?head_sha=" in path:
             return {"workflow_runs": self.runs.get(re.search(r"head_sha=(\w+)", path).group(1), [])}
+        if "/actions/runs?event=" in path:
+            return {"workflow_runs": self.runs.get(re.search(r"event=(\w+)", path).group(1), [])}
         run = int(re.search(r"runs/(\d+)/", path).group(1))
         return {"artifacts": [{"name": f"codeboarding-review-{run}-1", "archive_download_url": str(run)}]}
 
@@ -115,8 +125,8 @@ class _Run(unittest.TestCase):
         self.output.write_text("", encoding="utf-8")
         return {**ENV, "PROBLEMS_FILE": str(self.problems), "GITHUB_OUTPUT": str(self.output)}
 
-    def run_update(self, gh):
-        ph.update(gh, self.env(), NOW)
+    def run_update(self, gh, now=NOW):
+        ph.update(gh, self.env(), now)
         return json.loads(self.problems.read_text(encoding="utf-8"))
 
     def handed_over(self):
@@ -193,8 +203,43 @@ class FindingsTests(_Run):
         gh.add_review(41, 1)
         first = self.run_update(gh)
         gh.stored = first
-        second = self.run_update(gh)
+        second = self.run_update(gh, NOW + timedelta(hours=1))
+        # Byte for byte, so the replay adds no baseline commit: the unchanged list keeps its time.
+        self.assertEqual(self.problems.read_text(encoding="utf-8"), json.dumps(first, separators=(",", ":")))
         self.assertEqual(second["findings"], first["findings"])
+
+    def test_a_review_refreshed_by_a_codeboarding_comment_counts(self):
+        for event in ph.COMMAND_EVENTS:
+            with self.subTest(event=event):
+                gh = FakeGitHub()
+                gh.merged = [pr_node(41, "2026-11-06T00:00:00Z")]
+                gh.add_review(41, 1, event=event)
+                out = self.run_update(gh)
+                self.assertEqual({f["id"] for f in out["findings"]}, {"o/r#41:charge-twice", "o/r#41:new-owner"})
+
+    def test_reviews_that_never_turn_up_do_not_keep_older_merges_unread(self):
+        unread = [
+            {
+                "number": n,
+                "title": f"Change {n}",
+                "url": "u",
+                "mergedAt": f"2026-11-06T{n:02d}:00:00Z",
+                "headSha": f"head{n}",
+                "reviewed": False,
+            }
+            for n in range(1, ph.MAX_RETRIES + 2)
+        ]
+        gh = FakeGitHub({"schema": 2, "mergedThrough": "2026-11-06T23:00:00Z", "merged": unread, "findings": []})
+        gh.add_review(1, 1)  # the oldest merge's review is there; the newer ones never get one
+        first = self.run_update(gh)
+        self.assertEqual(first["findings"], [])
+        gh.stored = first
+        second = self.run_update(gh)
+        self.assertEqual({f["pr"] for f in second["findings"]}, {1})
+        # A merge stops being retried after MAX_TRIES runs, so the list stops changing.
+        for _ in range(ph.MAX_TRIES):
+            gh.stored = self.run_update(gh)
+        self.assertEqual(self.run_update(gh), gh.stored)
 
     def test_a_failed_update_hands_over_nothing(self):
         gh = FakeGitHub()
