@@ -110,8 +110,22 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
                 ".codeboarding/analysis.json",
                 ".codeboarding/fingerprint.json",
                 ".codeboarding/static_analysis.pkl",
+                ".codeboarding/metadata.json",
             },
         )
+        metadata = json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/metadata.json"))
+        self.assertEqual(set(metadata), {"schema", "synced_branch", "source_sha", "generated_at"})
+        self.assertEqual(metadata["schema"], 1)
+        self.assertRegex(metadata["generated_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        trailers = git(
+            self.remote,
+            "log",
+            "-1",
+            "--format=%(trailers:key=CodeBoarding-Source,valueonly)%(trailers:key=CodeBoarding-Branch,valueonly)",
+            BRANCH,
+        ).split()
+        self.assertEqual(trailers, [main_before, "main"])
+        self.assertEqual([metadata["source_sha"], metadata["synced_branch"]], trailers, "the file and the trailers agree")
         message = git(self.remote, "log", "-1", "--format=%B", BRANCH)
         self.assertEqual(
             message,
@@ -305,6 +319,7 @@ class BaselineBranchReadTests(unittest.TestCase):
                 json.dumps({"id": source, "metadata": {"depth_cap": 2}}), encoding="utf-8"
             )
             (board / "static_analysis.pkl").write_text("pickle", encoding="utf-8")
+            (board / "metadata.json").write_text(json.dumps({"schema": 1, "source_sha": source}), encoding="utf-8")
             git(work, "add", "-A")
             git(
                 work,
@@ -371,10 +386,12 @@ class BaselineBranchReadTests(unittest.TestCase):
         return [json.loads(line)["seed"] for line in self.engine_log.read_text().splitlines()]
 
     def test_a_branch_entry_for_the_merge_base_is_reused(self) -> None:
-        self._analyze(REVIEW_BASE_SHA=self.shas[3])
+        values = self._analyze(REVIEW_BASE_SHA=self.shas[3])
 
         self.assertEqual(self._seeds(), [self.shas[3], "base analysis"])
         self.assertIn(f"Starting from the analysis of {self.shas[3][:7]} saved on {BRANCH}.", self.log)
+        # The branch's provenance must not become the stored analysis's label.
+        self.assertFalse(Path(values["base_analysis_path"]).with_name("metadata.json").exists())
 
     def test_a_branch_that_cannot_be_read_fails_and_the_review_comment_says_why(self) -> None:
         # A token without access looks like this too: it must not read as a missing branch.
@@ -455,6 +472,7 @@ class BaselineBranchReadTests(unittest.TestCase):
         call = json.loads(self.engine_log.read_text().splitlines()[0])
         self.assertEqual((call["seed"], call["static"]), (self.shas[3], "pickle"), "the tip's engine state")
         self.assertFalse((state / "static_analysis.sha").exists(), "a generated file from the old baseline")
+        self.assertFalse((state / "metadata.json").exists())
         self.assertEqual((state / ".codeboardingignore").read_text(), "docs/\n")
 
     def test_sync_refuses_to_run_on_the_analysis_branch(self) -> None:
