@@ -79,7 +79,8 @@ MERGED_QUERY = """
 query($q:String!,$c:String){
   search(query:$q, type:ISSUE, first:100, after:$c){
     issueCount pageInfo{ hasNextPage endCursor }
-    nodes{ ... on PullRequest{ number title url mergedAt headRefOid author{ login } } } } }"""
+    nodes{ ... on PullRequest{ number title url mergedAt headRefOid author{ login }
+      timelineItems(itemTypes:[RENAMED_TITLE_EVENT], first:20){ nodes{ ... on RenamedTitleEvent{ previousTitle } } } } } } }"""
 
 
 class GraphQLError(RuntimeError):
@@ -190,6 +191,11 @@ def _search(gh: GitHub, repo: str, branch: str, lo: datetime, hi: datetime, read
         cursor = page.get("endCursor")
 
 
+def _earlier_titles(n: dict) -> list[str]:
+    events = ((n.get("timelineItems") or {}).get("nodes")) or []
+    return sorted({e["previousTitle"] for e in events if isinstance(e, dict) and e.get("previousTitle")})
+
+
 def collect_merged(gh: GitHub, repo: str, branch: str, since: datetime, now: datetime) -> tuple[list[dict], datetime]:
     """Pull requests merged into `branch` from `since`, oldest first, and the time through which every
     merge was listed. Windows of merge time are read oldest first, each halved until it fits what is
@@ -214,6 +220,8 @@ def collect_merged(gh: GitHub, repo: str, branch: str, since: datetime, now: dat
                     "mergedAt": n["mergedAt"],
                     "headSha": n["headRefOid"],
                     **({"author": n["author"]["login"]} if (n.get("author") or {}).get("login") else {}),
+                    # Titles it had before: a /codeboarding run is named after the title of its day.
+                    **({"titles": earlier} if (earlier := _earlier_titles(n)) else {}),
                     "reviewed": False,
                 }
         left -= count
@@ -265,12 +273,11 @@ def review_runs(gh: GitHub, repo: str, merge: dict, since: datetime) -> list[dic
     listed = gh.json(f"/repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&status=success&per_page=30")
     runs = [r for r in listed.get("workflow_runs") or [] if _own_review(r, repo)]
     window = quote(f"{_iso(since)}..{merge['mergedAt']}")
+    titles = {merge["title"], *merge.get("titles", [])}
     for event in COMMAND_EVENTS:
         listed = gh.json(f"/repos/{repo}/actions/runs?event={event}&status=success&created={window}&per_page=100")
         runs += [
-            r
-            for r in listed.get("workflow_runs") or []
-            if _own_review(r, repo) and r.get("display_title") == merge["title"]
+            r for r in listed.get("workflow_runs") or [] if _own_review(r, repo) and r.get("display_title") in titles
         ]
     runs.sort(key=lambda r: str(r.get("run_started_at") or r.get("created_at") or ""), reverse=True)
     return runs[: MAX_RUNS_PER_PR * (1 + len(COMMAND_EVENTS))]

@@ -224,6 +224,17 @@ class FindingsTests(_Run):
         self.assertEqual(seen, {n["number"] for n in gh.merged}, "every merge is listed in the end")
         self.assertGreaterEqual(ph._parse(gh.stored["mergedThrough"]), now - timedelta(hours=2))
 
+    def test_a_command_review_counts_after_the_pull_request_was_renamed(self):
+        gh = FakeGitHub()
+        renamed = pr_node(41, "2026-11-06T00:00:00Z")
+        renamed["title"] = "Renamed before merge"
+        renamed["timelineItems"] = {"nodes": [{"previousTitle": "Change 41"}]}
+        gh.merged = [renamed]
+        gh.add_review(41, 1, event="issue_comment")  # the run is named "Change 41"
+        out = self.run_update(gh)
+        self.assertEqual(len(out["findings"]), 2)
+        self.assertEqual(out["merged"][0]["titles"], ["Change 41"])
+
     def test_the_newest_review_of_the_merged_head_wins_across_triggers(self):
         gh = FakeGitHub()
         gh.merged = [pr_node(41, "2026-11-06T00:00:00Z")]
