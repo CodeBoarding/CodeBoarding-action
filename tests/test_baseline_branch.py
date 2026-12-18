@@ -145,31 +145,31 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertIn("CodeBoarding-Branch: main", message, "the branch it keeps the analysis of")
 
     def _ledger(self, name: str, findings: list | None = None) -> dict[str, str]:
-        """The problem history step's hand-over: a ledger file, the blob it started from and that
+        """The findings history step's hand-over: a ledger file, the blob it started from and that
         list's updatedAt."""
-        path = self.root / f"problems-{name}.json"
+        path = self.root / f"findings-{name}.json"
         ledger = {"schema": 2, "repo": "owner/repo", "run": name, "updatedAt": name, "findings": findings or []}
         path.write_text(json.dumps(ledger), encoding="utf-8")
         held = subprocess.run(
-            ["git", "rev-parse", "-q", "--verify", f"{BRANCH}:.codeboarding/problems.json"],
+            ["git", "rev-parse", "-q", "--verify", f"{BRANCH}:.codeboarding/findings.json"],
             cwd=self.remote,
             capture_output=True,
             text=True,
             check=False,
         ).stdout.strip()
         base_at = json.loads(git(self.remote, "cat-file", "blob", held))["updatedAt"] if held else ""
-        return {"PROBLEMS_FILE": str(path), "PROBLEMS_BASE": held, "PROBLEMS_BASE_AT": base_at}
+        return {"FINDINGS_FILE": str(path), "FINDINGS_BASE": held, "FINDINGS_BASE_AT": base_at}
 
-    def _problems(self, ref: str = BRANCH) -> str | None:
+    def _findings(self, ref: str = BRANCH) -> str | None:
         shown = subprocess.run(
-            ["git", "show", f"{ref}:.codeboarding/problems.json"], cwd=self.remote, capture_output=True, text=True
+            ["git", "show", f"{ref}:.codeboarding/findings.json"], cwd=self.remote, capture_output=True, text=True
         )
         return json.loads(shown.stdout)["run"] if shown.returncode == 0 else None
 
-    def test_the_problem_history_is_saved_in_the_same_commit_as_the_analysis(self) -> None:
+    def test_the_findings_are_saved_in_the_same_commit_as_the_analysis(self) -> None:
         self._deliver(**self._ledger("first"))
         (only,) = self._branch_log()
-        self.assertEqual(self._problems(), "first")
+        self.assertEqual(self._findings(), "first")
         self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"), "first analysis.json")
 
         self._push_code("feature")
@@ -179,10 +179,10 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         log = self._branch_log()
         self.assertEqual(len(log), 2)
         self.assertEqual(log[0].split()[1:], [only.split()[0]], "a fast-forward on the last baseline")
-        self.assertEqual((self._problems(), self._problems(f"{BRANCH}~1")), ("second", "first"))
+        self.assertEqual((self._findings(), self._findings(f"{BRANCH}~1")), ("second", "first"))
         self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"), "second analysis.json")
 
-    def test_a_sync_without_an_update_keeps_the_last_problem_history(self) -> None:
+    def test_a_sync_without_an_update_keeps_the_last_findings(self) -> None:
         # The update failed, timed out or is off: the analysis is saved, the list stays.
         self._deliver(**self._ledger("first"))
         self._push_code("feature")
@@ -192,7 +192,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
 
         self.assertEqual(values["committed"], "true")
         self.assertEqual(len(self._branch_log()), 2)
-        self.assertEqual(self._problems(), "first")
+        self.assertEqual(self._findings(), "first")
         self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"), "second analysis.json")
 
     def test_a_ledger_made_from_an_older_history_never_replaces_a_newer_one(self) -> None:
@@ -208,14 +208,14 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result, values = self._deliver(**stale)
 
         self.assertEqual(values["committed"], "true", "the analysis is still saved")
-        self.assertEqual(self._problems(), "newer")
-        self.assertIn("Another sync updated the problem history", result.stdout)
+        self.assertEqual(self._findings(), "newer")
+        self.assertIn("Another sync updated the findings history", result.stdout)
 
     def test_a_replayed_sync_adds_no_commit_and_no_duplicate(self) -> None:
         self._deliver(**self._ledger("first"))
         replay = self._ledger("first")
         self.assertEqual(
-            replay["PROBLEMS_BASE"], git(self.remote, "rev-parse", f"{BRANCH}:.codeboarding/problems.json")
+            replay["FINDINGS_BASE"], git(self.remote, "rev-parse", f"{BRANCH}:.codeboarding/findings.json")
         )
 
         _result, values = self._deliver(**replay)
@@ -225,10 +225,10 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
 
     def _decide(self, finding: str) -> None:
         """What the webview does: a commit on the branch tip that saves a decision on one finding of
-        problems.json and leaves the rest of the list, its updatedAt included, as it was."""
+        findings.json and leaves the rest of the list, its updatedAt included, as it was."""
         other = self.root / f"decide-{finding}"
         git(self.root, "clone", "-q", "-b", BRANCH, str(self.remote), str(other))
-        path = other / ".codeboarding" / "problems.json"
+        path = other / ".codeboarding" / "findings.json"
         ledger = json.loads(path.read_text(encoding="utf-8"))
         for f in ledger["findings"]:
             if f["id"] == finding:
@@ -238,7 +238,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         git(other, "push", "-q", "origin", f"HEAD:{BRANCH}")
 
     def _decisions(self) -> dict:
-        ledger = json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/problems.json"))
+        ledger = json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/findings.json"))
         return {f["id"]: f.get("decision", {}).get("by") for f in ledger["findings"]}
 
     def test_a_decision_saved_during_a_sync_is_kept_with_that_sync_s_list(self) -> None:
@@ -252,7 +252,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         result, values = self._deliver(**update)
 
         self.assertEqual(values["committed"], "true")
-        self.assertEqual(self._problems(), "second", "the sync's update is not dropped")
+        self.assertEqual(self._findings(), "second", "the sync's update is not dropped")
         self.assertEqual(self._decisions(), {"a": "ivan", "b": None}, "nor is the decision")
         self.assertIn("A decision was saved", result.stdout)
 

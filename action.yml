@@ -158,7 +158,7 @@ inputs:
     description: >-
       Experimental. Service base URL for POST /v1/review-guide, which receives this run's analysis
       and answers with the review journeys and their Flow review. Defaults to production. The guide
-      is stored as review_guide.json, its Flow review as warnings.json, and its request as sent as
+      is stored as review_guide.json, its Flow review as findings.json, and its request as sent as
       closed/bundle.json.xz. Set to an
       empty string to disable it. Sync's problem_history reads these Flow reviews back
       from merged pull requests' review artifacts.
@@ -169,7 +169,7 @@ inputs:
       Beta, on unless set to 'false'. Every sync run (a push to the analysed branch) reads the Flow
       review of each pull request merged since the last run, from its CodeBoarding review artifact,
       and saves every warning and risk of the review of its merged head commit as
-      .codeboarding/problems.json in the same codeboarding/baseline commit as the analysis, for the
+      .codeboarding/findings.json in the same codeboarding/baseline commit as the analysis, for the
       CodeBoarding Briefing. Nothing is sent anywhere. The sync job needs contents: write, actions:
       read and pull-requests: read; without them the run says so in a warning and keeps the list
       saved before. With codeboarding_analysis_location: in_place nothing is kept, since the list
@@ -647,8 +647,8 @@ runs:
     # the key), so the script stops itself after 10 minutes. Runs before Deliver baseline, which
     # commits the ledger it hands over beside the analysis. With in_place there is no baseline branch
     # to hold it, so the script only says so: nothing is committed to the code branch.
-    - name: Update problem history
-      id: problem_history
+    - name: Update findings history
+      id: findings
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.problem_history != 'false'
       continue-on-error: true
       shell: bash
@@ -656,9 +656,9 @@ runs:
         REPOSITORY: ${{ github.repository }}
         BRANCH: ${{ steps.guard.outputs.synced_branch }}
         ANALYSIS_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
-        PROBLEMS_FILE: ${{ runner.temp }}/codeboarding-problems.json
+        FINDINGS_FILE: ${{ runner.temp }}/codeboarding-findings.json
         GITHUB_TOKEN: ${{ inputs.github_token }}
-      run: python3 "$GITHUB_ACTION_PATH/scripts/problem_history.py"
+      run: python3 "$GITHUB_ACTION_PATH/scripts/findings.py"
 
     - name: Deliver baseline
       id: sync_commit
@@ -674,10 +674,10 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github_token }}
         GITHUB_SERVER_URL: ${{ github.server_url }}
         REPOSITORY: ${{ github.repository }}
-        # Set only when the problem history step handed over a ledger; otherwise the tip's is kept.
-        PROBLEMS_FILE: ${{ steps.problem_history.outputs.problems_file }}
-        PROBLEMS_BASE: ${{ steps.problem_history.outputs.problems_base }}
-        PROBLEMS_BASE_AT: ${{ steps.problem_history.outputs.problems_base_at }}
+        # Set only when the findings history step handed over a ledger; otherwise the tip's is kept.
+        FINDINGS_FILE: ${{ steps.findings.outputs.findings_file }}
+        FINDINGS_BASE: ${{ steps.findings.outputs.findings_base }}
+        FINDINGS_BASE_AT: ${{ steps.findings.outputs.findings_base_at }}
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
 
     - name: Write sync summary
@@ -829,7 +829,7 @@ runs:
       run: |
         source "$GITHUB_ACTION_PATH/scripts/action/analysis-state.sh"
         # Deepen the shallow checkout before checking whether saved commits are ancestors.
-        if [[ "${FRESH_ANALYSIS:-false}" != true && -n "$CLOSED_FUNCTIONS_URL" && ( -f "$GUIDE_STATE/review_guide.json" || -f "$GUIDE_STATE/warnings.json" ) ]] &&
+        if [[ "${FRESH_ANALYSIS:-false}" != true && -n "$CLOSED_FUNCTIONS_URL" && ( -f "$GUIDE_STATE/review_guide.json" || -f "$GUIDE_STATE/findings.json" || -f "$GUIDE_STATE/warnings.json" ) ]] &&
            [[ "$(git -C "$CHECKOUT_DIR" rev-parse --is-shallow-repository)" == true ]]; then
           git -C "$CHECKOUT_DIR" -c "$(GIT_TOKEN="$GITHUB_TOKEN" git_auth)" fetch --depth=65 "${GITHUB_SERVER_URL%/}/${REPOSITORY}.git" "$HEAD_SHA" ||
             echo "::notice::Could not deepen history; only proven ancestors will be used"

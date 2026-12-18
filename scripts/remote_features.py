@@ -3,7 +3,7 @@
 
 Runs after the review analysis, and nothing here fails the run. POST /v1/review-guide answers with
 the guide, whose `flowReview` holds the review's status and findings. The review artifact gets two files
-from it: review_guide.json, the guide without `flowReview`, and warnings.json, that review with the
+from it: review_guide.json, the guide without `flowReview`, and findings.json, that review with the
 repository, pull request and head it describes (see save_guide). The request, exactly as sent, is stored
 as closed/bundle.json.xz, so a guide can be generated again from the same inputs.
 
@@ -103,9 +103,11 @@ PROVIDER_HOSTS = {
 }
 # The review guide's request as sent, kept in the review artifact's closed/ directory (see keep_bundle).
 BUNDLE_NAME = "bundle.json.xz"
-# The review artifact's guide, without its Flow review, and that review on its own.
+# The review artifact's guide, without its Flow review, and that review's findings on their own. An
+# artifact or saved state from before the rename holds them as LEGACY_FINDINGS_NAME, which is still read.
 GUIDE_NAME = "review_guide.json"
-WARNINGS_NAME = "warnings.json"
+FINDINGS_NAME = "findings.json"
+LEGACY_FINDINGS_NAME = "warnings.json"
 MAX_CARRIED_FINDINGS = 6
 # The most of the push since the previous guide that is sent; the service reads no more.
 MAX_DELTA_CHARS = 18_000
@@ -668,12 +670,13 @@ def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
     pointer = stage / "pointer"
     pointer.mkdir(exist_ok=True)
     shutil.copyfile(metadata, pointer / "metadata.json")
-    for name in (GUIDE_NAME, WARNINGS_NAME):
+    (pointer / LEGACY_FINDINGS_NAME).unlink(missing_ok=True)
+    for name in (GUIDE_NAME, FINDINGS_NAME):
         current = _usable(artifact / name, ctx)
         if not current or current["headSha"] != ctx["head"]:
-            current = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
-        elif name == WARNINGS_NAME and current["status"] == "partial" and env.get("FRESH_ANALYSIS") != "true":
-            saved = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+            current = _saved(env, name, ctx)
+        elif name == FINDINGS_NAME and current["status"] == "partial" and env.get("FRESH_ANALYSIS") != "true":
+            saved = _saved(env, name, ctx)
             if saved and _is_ancestor(env, saved["headSha"], ctx["head"]):
                 # Keep one review's worth of omitted IDs, newest first, outside the published findings.
                 seen = {f["id"] for f in current["findings"]}
@@ -688,6 +691,15 @@ def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
         print("pointer=true", file=output)
 
 
+def _saved(env: dict, name: str, ctx: dict) -> dict | None:
+    """The guide or findings this pull request's last run saved, under the name it used then."""
+    state = Path(env["GUIDE_STATE"])
+    saved = _usable(state / name, ctx)
+    if saved is None and name == FINDINGS_NAME:
+        saved = _usable(state / LEGACY_FINDINGS_NAME, ctx)
+    return saved
+
+
 def guide_request(ctx: dict, inputs: dict[str, str], env: dict) -> bytes:
     """The review guide's request, compressed once, with the previous guide and the previous
     warnings when each is usable, independently. Without both when they do not fit; TooLarge when even the
@@ -697,8 +709,9 @@ def guide_request(ctx: dict, inputs: dict[str, str], env: dict) -> bytes:
     if env.get("FRESH_ANALYSIS") == "true" or not env.get("GUIDE_STATE") or not SHA.fullmatch(ctx["head"] or ""):
         return _encode(body, MAX_FEATURE_JSON_BYTES)
     deltas = {}
-    for key, name, what in (("previous", GUIDE_NAME, "guide"), ("previousWarnings", WARNINGS_NAME, "warnings")):
-        saved = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+    # previousWarnings is the service's name for the previous findings (licensing-aws /v1/review-guide).
+    for key, name, what in (("previous", GUIDE_NAME, "guide"), ("previousWarnings", FINDINGS_NAME, "warnings")):
+        saved = _saved(env, name, ctx)
         if not saved:
             continue
         old, head = saved["headSha"], ctx["head"]
@@ -741,9 +754,9 @@ def keep_bundle(artifact: Path, data: bytes | None) -> None:
 
 def save_guide(artifact: Path, guide: dict) -> None:
     """The service's guide as two files in the review artifact: review_guide.json, the guide without its
-    Flow review, and warnings.json, that review with the repository, pull request and head it describes:
+    Flow review, and findings.json, that review with the repository, pull request and head it describes:
     `{repo, pr, headSha, status, issues, findings}`. A guide without a Flow review writes no
-    warnings.json: the change was not reviewed."""
+    findings.json: the change was not reviewed."""
     review = guide.get("flowReview")
     guide = {key: value for key, value in guide.items() if key != "flowReview"}
     (artifact / GUIDE_NAME).write_text(json.dumps(guide, ensure_ascii=False, indent=1))
@@ -762,7 +775,7 @@ def save_guide(artifact: Path, guide: dict) -> None:
         "issues": review.get("issues"),
         "findings": review.get("findings"),
     }
-    (artifact / WARNINGS_NAME).write_text(json.dumps(warnings, ensure_ascii=False, indent=1))
+    (artifact / FINDINGS_NAME).write_text(json.dumps(warnings, ensure_ascii=False, indent=1))
     findings = warnings["findings"] if isinstance(warnings["findings"], list) else []
     if warnings["status"] == "ok":
         print(f"Flow review: {len(findings)} findings.")

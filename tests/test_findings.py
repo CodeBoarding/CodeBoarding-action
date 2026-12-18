@@ -15,10 +15,10 @@ from unittest import mock
 from urllib.error import HTTPError
 
 ROOT = Path(__file__).resolve().parent.parent
-_SPEC = importlib.util.spec_from_file_location("problem_history", ROOT / "scripts" / "problem_history.py")
-problem_history = ph = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = problem_history
-_SPEC.loader.exec_module(problem_history)
+_SPEC = importlib.util.spec_from_file_location("findings", ROOT / "scripts" / "findings.py")
+ph = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = ph
+_SPEC.loader.exec_module(ph)
 
 NOW = datetime(2026, 11, 7, 12, 0, tzinfo=timezone.utc)
 ENV = {"REPOSITORY": "o/r", "BRANCH": "main", "ANALYSIS_BRANCH": "codeboarding/baseline", "GITHUB_TOKEN": "t"}
@@ -83,6 +83,7 @@ class FakeGitHub(ph.GitHub):
         event="pull_request",
         at="2026-11-05T00:00:00Z",
         title=None,
+        file="findings.json",
     ):
         # A /codeboarding or pull_request_target run is on the base branch's commit, named after the pull request.
         key = f"head{pr}" if event == "pull_request" else event
@@ -104,7 +105,7 @@ class FakeGitHub(ph.GitHub):
             "issues": [],
             "findings": findings,
         }
-        self.archives[run] = _zip({"metadata.json": {"pr_number": str(pr)}, "warnings.json": review})
+        self.archives[run] = _zip({"metadata.json": {"pr_number": str(pr)}, file: review})
 
     def graphql(self, query, variables):
         self.queries.append(variables)
@@ -140,13 +141,13 @@ class _Run(unittest.TestCase):
     def env(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.problems, self.output = Path(tmp.name, "problems.json"), Path(tmp.name, "output")
+        self.findings_file, self.output = Path(tmp.name, "findings.json"), Path(tmp.name, "output")
         self.output.write_text("", encoding="utf-8")
-        return {**ENV, "PROBLEMS_FILE": str(self.problems), "GITHUB_OUTPUT": str(self.output)}
+        return {**ENV, "FINDINGS_FILE": str(self.findings_file), "GITHUB_OUTPUT": str(self.output)}
 
     def run_update(self, gh, now=NOW):
         ph.update(gh, self.env(), now)
-        return json.loads(self.problems.read_text(encoding="utf-8"))
+        return json.loads(self.findings_file.read_text(encoding="utf-8"))
 
     def handed_over(self):
         return dict(line.split("=", 1) for line in self.output.read_text(encoding="utf-8").splitlines())
@@ -179,7 +180,7 @@ class FindingsTests(_Run):
         self.assertEqual([f["kind"] for f in out["findings"]], ["warning", "risk"])
         self.assertNotIn("priority", json.dumps(out))
         self.assertEqual(
-            self.handed_over(), {"problems_file": str(self.problems), "problems_base": "", "problems_base_at": ""}
+            self.handed_over(), {"findings_file": str(self.findings_file), "findings_base": "", "findings_base_at": ""}
         )
 
     def test_only_a_checked_review_of_the_merged_head_counts(self):
@@ -214,7 +215,7 @@ class FindingsTests(_Run):
         gh.add_review(40, 2, findings=FINDINGS[:1])
         out = self.run_update(gh)
         self.assertEqual({f["id"] for f in out["findings"]}, {"o/r#39:old", "o/r#40:charge-twice"})
-        self.assertEqual(self.handed_over()["problems_base"], "blob1")
+        self.assertEqual(self.handed_over()["findings_base"], "blob1")
         # A later run starts from the last merge read, less the overlap, not from scratch.
         self.assertIn("base:main", gh.queries[-1]["q"])
 
@@ -275,6 +276,12 @@ class FindingsTests(_Run):
         self.assertNotEqual(first["findings"], second["findings"])
         self.assertLess(ph._parse(first["updatedAt"]), ph._parse(second["updatedAt"]))
         self.assertLess(ph._parse(second["updatedAt"]), ph._parse(third["updatedAt"]))
+
+    def test_a_review_artifact_made_before_the_rename_is_read(self):
+        gh = FakeGitHub()
+        gh.merged = [pr_node(41, "2026-11-06T00:00:00Z")]
+        gh.add_review(41, 1, file="warnings.json")
+        self.assertEqual(len(self.run_update(gh)["findings"]), 2)
 
     def test_a_command_review_counts_whatever_its_run_is_named(self):
         gh = FakeGitHub()
@@ -340,7 +347,7 @@ class FindingsTests(_Run):
         gh.stored = first
         second = self.run_update(gh, NOW + timedelta(hours=1))
         # Byte for byte, so the replay adds no baseline commit: the unchanged list keeps its time.
-        self.assertEqual(self.problems.read_text(encoding="utf-8"), json.dumps(first, separators=(",", ":")))
+        self.assertEqual(self.findings_file.read_text(encoding="utf-8"), json.dumps(first, separators=(",", ":")))
         self.assertEqual(second["findings"], first["findings"])
 
     def test_a_review_refreshed_by_a_codeboarding_comment_counts(self):
@@ -386,7 +393,7 @@ class FindingsTests(_Run):
         ):
             self.assertEqual(ph.main(env), 0)
         self.assertTrue(out.call_args.args[0].startswith("::warning::Updating the Briefing failed"))
-        self.assertEqual((self.problems.exists(), self.handed_over()), (False, {}))
+        self.assertEqual((self.findings_file.exists(), self.handed_over()), (False, {}))
 
     def test_a_missing_permission_keeps_the_saved_list_and_says_which(self):
         stored = {
@@ -420,7 +427,7 @@ class FindingsTests(_Run):
                 self.assertIn(permission, said)
                 self.assertIn("pull-requests: read", said)
                 # Nothing handed over, so Deliver baseline keeps the list already on the branch.
-                self.assertEqual((self.problems.exists(), self.handed_over()), (False, {}))
+                self.assertEqual((self.findings_file.exists(), self.handed_over()), (False, {}))
 
     def test_in_place_analysis_keeps_no_briefing_and_says_so(self):
         gh = FakeGitHub()
@@ -428,7 +435,7 @@ class FindingsTests(_Run):
         with mock.patch.object(ph, "GitHub", return_value=gh), mock.patch("builtins.print") as out:
             self.assertEqual(ph.main(env), 0)
         self.assertIn("in_place", out.call_args.args[0])
-        self.assertEqual((gh.queries, self.problems.exists(), self.handed_over()), ([], False, {}))
+        self.assertEqual((gh.queries, self.findings_file.exists(), self.handed_over()), ([], False, {}))
 
     def test_no_older_branch_is_read(self):
         gh = FakeGitHub()
@@ -440,7 +447,7 @@ class WiringTests(unittest.TestCase):
     ACTION = (ROOT / "action.yml").read_text(encoding="utf-8")
 
     def test_on_unless_false_runs_before_delivery_and_never_fails_the_run(self):
-        start = self.ACTION.index("    - name: Update problem history\n")
+        start = self.ACTION.index("    - name: Update findings history\n")
         step = self.ACTION[start : self.ACTION.index("\n\n", start)]
         for wired in (
             "steps.guard.outputs.mode == 'sync'",
@@ -451,7 +458,7 @@ class WiringTests(unittest.TestCase):
             self.assertIn(wired, step)
         start = self.ACTION.index("  problem_history:\n")
         self.assertIn("default: 'true'", self.ACTION[start : self.ACTION.index("\n  github_token:", start)])
-        order = [self.ACTION.index(f"- name: {n}\n") for n in ("Update problem history", "Deliver baseline")]
+        order = [self.ACTION.index(f"- name: {n}\n") for n in ("Update findings history", "Deliver baseline")]
         self.assertEqual(order, sorted(order))
 
 

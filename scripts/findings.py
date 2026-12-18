@@ -3,17 +3,17 @@
 sets problem_history: 'false'.
 
 For each pull request merged into the synced branch, reads the Flow review of its merged head commit
-(warnings.json in its CodeBoarding review artifact) and lists every finding it holds, warnings and risks
+(findings.json in its CodeBoarding review artifact, warnings.json in one made before the rename) and lists every finding it holds, warnings and risks
 alike, as the review wrote them. Nothing is inferred, ranked or grouped here, and no issue is read. The
-list goes to PROBLEMS_FILE with the blob it was made from, each finding keeping the `decision` the
+list goes to FINDINGS_FILE with the blob it was made from, each finding keeping the `decision` the
 webview saved on it (who discarded it or opened an issue, and when); the Deliver baseline step commits it as
-.codeboarding/problems.json in the same codeboarding/baseline commit as the analysis, or keeps the branch's
+.codeboarding/findings.json in the same codeboarding/baseline commit as the analysis, or keeps the branch's
 own when that moved on. Nothing here fails the run: a run that cannot update the list hands over
 nothing, so the list already saved stays, and says why in a warning.
 
-Environment: REPOSITORY, BRANCH, ANALYSIS_BRANCH (empty with in_place), PROBLEMS_FILE, GITHUB_TOKEN, GITHUB_OUTPUT, GITHUB_API_URL, GITHUB_GRAPHQL_URL.
-Outputs problems_file, problems_base (the blob id of the list it started from, empty for none) and
-problems_base_at (that list's updatedAt, which a decision the webview saves leaves unchanged).
+Environment: REPOSITORY, BRANCH, ANALYSIS_BRANCH (empty with in_place), FINDINGS_FILE, GITHUB_TOKEN, GITHUB_OUTPUT, GITHUB_API_URL, GITHUB_GRAPHQL_URL.
+Outputs findings_file, findings_base (the blob id of the list it started from, empty for none) and
+findings_base_at (that list's updatedAt, which a decision the webview saves leaves unchanged).
 """
 
 from __future__ import annotations
@@ -34,9 +34,9 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from remote_features import _github  # noqa: E402
 
-# The webview reads the list from here; codeboarding-baseline.sh PROBLEMS_PATH names the same file.
+# The webview reads the list from here; codeboarding-baseline.sh FINDINGS_PATH names the same file.
 LEDGER_BRANCH = "codeboarding/baseline"
-LEDGER_PATH = ".codeboarding/problems.json"
+LEDGER_PATH = ".codeboarding/findings.json"
 SCHEMA = 2
 KINDS = ("warning", "risk")
 CATEGORIES = ("product", "architecture")
@@ -60,7 +60,7 @@ MAX_FINDINGS = 2000
 # Successful runs on a head commit whose artifacts are listed before giving up on its review.
 MAX_RUNS_PER_PR = 6
 MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
-# metadata.json is read from an artifact only up to this size, and warnings.json up to the service's
+# metadata.json is read from an artifact only up to this size, and findings.json up to the service's
 # response limit (MAX_RESPONSE_BYTES in licensing-aws remote_analysis/handler.py), which bounds it.
 MAX_MEMBER_BYTES = 1024 * 1024
 MAX_WARNINGS_BYTES = 6 * 1024 * 1024
@@ -252,14 +252,16 @@ def _member(z: zipfile.ZipFile, name: str, limit: int = MAX_MEMBER_BYTES):
 
 
 def read_flow_review(archive: bytes, repo: str, pr: int, sha: str) -> dict | None:
-    """A review artifact's warnings.json, unchanged, when it names this repository, pull request and
+    """A review artifact's findings.json (warnings.json before the rename), unchanged, when it names this repository, pull request and
     merged head commit, the artifact's metadata.json names this pull request, and the review was checked
     (`ok` or `partial`). A review of an earlier push, or an unchecked one, says nothing about what merged."""
     with zipfile.ZipFile(io.BytesIO(archive)) as z:
         meta = _member(z, "metadata.json")
         if not isinstance(meta, dict) or str(meta.get("pr_number")) != str(pr):
             return None
-        review = _member(z, "warnings.json", MAX_WARNINGS_BYTES)
+        review = _member(z, "findings.json", MAX_WARNINGS_BYTES)
+        if review is None:
+            review = _member(z, "warnings.json", MAX_WARNINGS_BYTES)
     if not isinstance(review, dict) or review.get("status") not in ("ok", "partial"):
         return None
     if (str(review.get("repo") or "").lower(), review.get("pr"), review.get("headSha")) != (repo.lower(), pr, sha):
@@ -436,14 +438,14 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
 
 
 def hand_over(env: dict, ledger: dict, base: str, base_at: str = "") -> None:
-    """Writes the list to PROBLEMS_FILE, then names it and its starting blob in the step's outputs, which
+    """Writes the list to FINDINGS_FILE, then names it and its starting blob in the step's outputs, which
     is what the Deliver baseline step reads. Renamed into place, so a run stopped midway hands over nothing."""
-    path = Path(env["PROBLEMS_FILE"])
+    path = Path(env["FINDINGS_FILE"])
     partial = path.with_name(path.name + ".partial")
     partial.write_text(json.dumps(ledger, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     partial.replace(path)
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-        out.write(f"problems_file={path}\nproblems_base={base}\nproblems_base_at={base_at}\n")
+        out.write(f"findings_file={path}\nfindings_base={base}\nfindings_base_at={base_at}\n")
 
 
 def update(gh: GitHub, env: dict, now: datetime | None = None) -> str:
