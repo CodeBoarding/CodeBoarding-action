@@ -92,20 +92,12 @@ save_to_codeboarding_baseline() {
   mkdir -p "$tree"
   CHECKOUT_DIR="$tree" "$ACTION_PATH/scripts/action/install-sync.sh" > /dev/null
   files="$(find "$tree/.codeboarding" -maxdepth 1 -type f | wc -l | tr -d ' ')"
-  # Engine output is never edited; which commit it describes lives here and in the
-  # commit's trailers, both from BASE_SHA and SYNCED_BRANCH. Restoring drops this
-  # file with every other metadata.json (replace_state).
-  python3 -c 'import datetime,json,os,sys
-json.dump({
-    "schema": 1,
-    "synced_branch": os.environ["SYNCED_BRANCH"],
-    "source_sha": sys.argv[2],
-    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-}, open(sys.argv[1], "w"), indent=2)' "$tree/.codeboarding/metadata.json" "$BASE_SHA"
   GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$tree" -C "$tree" add -A -f .codeboarding
   new_tree="$(GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree)"
   git config user.name 'codeboarding-review[bot]'
   git config user.email 'codeboarding-review[bot]@users.noreply.github.com'
+  # Engine output is never edited; which commit it describes lives in these
+  # trailers only.
   local trailers=(-m "CodeBoarding-Source: $BASE_SHA
 CodeBoarding-Branch: $SYNCED_BRANCH")
 
