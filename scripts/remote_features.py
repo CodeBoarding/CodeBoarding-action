@@ -3,7 +3,7 @@
 
 Runs after the review analysis, and nothing here fails the run. POST /v1/review-guide answers with
 the guide, whose `flowReview` holds the review's status and findings. The review artifact gets two files
-from it: review_guide.json, the guide without `flowReview`, and warnings.json, that review with the
+from it: review_guide.json, the guide without `flowReview`, and findings.json, that review with the
 repository, pull request and head it describes (see save_guide). The request, exactly as sent, is stored
 as closed/bundle.json.xz, so a guide can be generated again from the same inputs.
 
@@ -39,8 +39,7 @@ crate's whole request is 1.4 MB.
 Size limits
 -----------
 - The service sets two limits on every request, and _encode checks both before anything is sent: the
-  JSON, measured first because that is cheap, against MAX_FEATURE_JSON_BYTES (MAX_BRIEFING_JSON_BYTES
-  for the problem history), then the xz once against MAX_COMPRESSED_BYTES. The JSON limit is 62 times
+  JSON, measured first because that is cheap, against MAX_FEATURE_JSON_BYTES, then the xz once against MAX_COMPRESSED_BYTES. The JSON limit is 62 times
   the compressed one, so the cheap check already turns away whatever could only fit at better than 62:1.
   These bundles compress about 10:1, but no tighter cut-off holds for every request.
 - xz at this preset takes about 700 MB and seconds per 10 MB, so the request is compressed once.
@@ -80,12 +79,10 @@ from urllib.request import Request, urlopen
 
 # The service's limits on a request, which move with it. A Function URL takes 6 MB, measured after
 # base64, and a compressed body goes through base64 on the way in: 4.5 MB of it arrives, and 5 MB is
-# refused with a 413. Decompressed, the service refuses a guide request over 256 MiB and a problem
-# history request over 32 MiB: MAX_BUNDLE_BYTES and MAX_BRIEFING_BYTES in licensing-aws
-# remote_analysis/handler.py.
+# refused with a 413. Decompressed, the service refuses a guide request over 256 MiB:
+# MAX_BUNDLE_BYTES in licensing-aws remote_analysis/handler.py.
 MAX_COMPRESSED_BYTES = 4_300_000
 MAX_FEATURE_JSON_BYTES = 256 * 1024 * 1024
-MAX_BRIEFING_JSON_BYTES = 32 * 1024 * 1024
 # Changed files whose contents are sent at both commits; past this the guide reads diffs only.
 MAX_FILES = 300
 # A changed file larger than this is not sent.
@@ -106,9 +103,11 @@ PROVIDER_HOSTS = {
 }
 # The review guide's request as sent, kept in the review artifact's closed/ directory (see keep_bundle).
 BUNDLE_NAME = "bundle.json.xz"
-# The review artifact's guide, without its Flow review, and that review on its own.
+# The review artifact's guide, without its Flow review, and that review's findings on their own. An
+# artifact or saved state from before the rename holds them as LEGACY_FINDINGS_NAME, which is still read.
 GUIDE_NAME = "review_guide.json"
-WARNINGS_NAME = "warnings.json"
+FINDINGS_NAME = "findings.json"
+LEGACY_FINDINGS_NAME = "warnings.json"
 MAX_CARRIED_FINDINGS = 6
 # The most of the push since the previous guide that is sent; the service reads no more.
 MAX_DELTA_CHARS = 18_000
@@ -120,12 +119,7 @@ class Skip(Exception):
 
 
 class TooLarge(Skip):
-    """A request over one of the service's limits. Over the compressed one, `fits` is how much JSON the
-    compression ratio just measured would bring under it."""
-
-    def __init__(self, message: str, fits: int | None = None):
-        super().__init__(message)
-        self.fits = fits
+    """A request over one of the service's limits."""
 
 
 # --- GitHub ---------------------------------------------------------------------------------------
@@ -609,7 +603,7 @@ def _encode(body: dict, max_json_bytes: int, what: str = "bundle") -> bytes:
     data = lzma.compress(text, preset=9 | lzma.PRESET_EXTREME)
     if len(data) > MAX_COMPRESSED_BYTES:
         message = f"its {what} is {len(data) / 1e6:.1f} MB compressed, over the service's limit"
-        raise TooLarge(message, fits=len(text) * MAX_COMPRESSED_BYTES // len(data))
+        raise TooLarge(message)
     return data
 
 
@@ -676,12 +670,13 @@ def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
     pointer = stage / "pointer"
     pointer.mkdir(exist_ok=True)
     shutil.copyfile(metadata, pointer / "metadata.json")
-    for name in (GUIDE_NAME, WARNINGS_NAME):
+    (pointer / LEGACY_FINDINGS_NAME).unlink(missing_ok=True)
+    for name in (GUIDE_NAME, FINDINGS_NAME):
         current = _usable(artifact / name, ctx)
         if not current or current["headSha"] != ctx["head"]:
-            current = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
-        elif name == WARNINGS_NAME and current["status"] == "partial" and env.get("FRESH_ANALYSIS") != "true":
-            saved = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+            current = _saved(env, name, ctx)
+        elif name == FINDINGS_NAME and current["status"] == "partial" and env.get("FRESH_ANALYSIS") != "true":
+            saved = _saved(env, name, ctx)
             if saved and _is_ancestor(env, saved["headSha"], ctx["head"]):
                 # Keep one review's worth of omitted IDs, newest first, outside the published findings.
                 seen = {f["id"] for f in current["findings"]}
@@ -696,6 +691,15 @@ def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
         print("pointer=true", file=output)
 
 
+def _saved(env: dict, name: str, ctx: dict) -> dict | None:
+    """The guide or findings this pull request's last run saved, under the name it used then."""
+    state = Path(env["GUIDE_STATE"])
+    saved = _usable(state / name, ctx)
+    if saved is None and name == FINDINGS_NAME:
+        saved = _usable(state / LEGACY_FINDINGS_NAME, ctx)
+    return saved
+
+
 def guide_request(ctx: dict, inputs: dict[str, str], env: dict) -> bytes:
     """The review guide's request, compressed once, with the previous guide and the previous
     warnings when each is usable, independently. Without both when they do not fit; TooLarge when even the
@@ -705,8 +709,9 @@ def guide_request(ctx: dict, inputs: dict[str, str], env: dict) -> bytes:
     if env.get("FRESH_ANALYSIS") == "true" or not env.get("GUIDE_STATE") or not SHA.fullmatch(ctx["head"] or ""):
         return _encode(body, MAX_FEATURE_JSON_BYTES)
     deltas = {}
-    for key, name, what in (("previous", GUIDE_NAME, "guide"), ("previousWarnings", WARNINGS_NAME, "warnings")):
-        saved = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
+    # previousWarnings is the service's name for the previous findings (licensing-aws /v1/review-guide).
+    for key, name, what in (("previous", GUIDE_NAME, "guide"), ("previousWarnings", FINDINGS_NAME, "warnings")):
+        saved = _saved(env, name, ctx)
         if not saved:
             continue
         old, head = saved["headSha"], ctx["head"]
@@ -749,9 +754,9 @@ def keep_bundle(artifact: Path, data: bytes | None) -> None:
 
 def save_guide(artifact: Path, guide: dict) -> None:
     """The service's guide as two files in the review artifact: review_guide.json, the guide without its
-    Flow review, and warnings.json, that review with the repository, pull request and head it describes:
+    Flow review, and findings.json, that review with the repository, pull request and head it describes:
     `{repo, pr, headSha, status, issues, findings}`. A guide without a Flow review writes no
-    warnings.json: the change was not reviewed."""
+    findings.json: the change was not reviewed."""
     review = guide.get("flowReview")
     guide = {key: value for key, value in guide.items() if key != "flowReview"}
     (artifact / GUIDE_NAME).write_text(json.dumps(guide, ensure_ascii=False, indent=1))
@@ -770,7 +775,7 @@ def save_guide(artifact: Path, guide: dict) -> None:
         "issues": review.get("issues"),
         "findings": review.get("findings"),
     }
-    (artifact / WARNINGS_NAME).write_text(json.dumps(warnings, ensure_ascii=False, indent=1))
+    (artifact / FINDINGS_NAME).write_text(json.dumps(warnings, ensure_ascii=False, indent=1))
     findings = warnings["findings"] if isinstance(warnings["findings"], list) else []
     if warnings["status"] == "ok":
         print(f"Flow review: {len(findings)} findings.")

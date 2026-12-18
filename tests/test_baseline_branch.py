@@ -63,7 +63,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         for name in ("analysis.json", "fingerprint.json", "static_analysis.pkl"):
             (self.analysis / name).write_text(f"{content} {name}\n", encoding="utf-8")
 
-    def _deliver(self, expect_ok: bool = True) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
+    def _deliver(self, expect_ok: bool = True, **extra: str) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
         output = self.root / "github-output"
         output.write_text("", encoding="utf-8")
         result = subprocess.run(
@@ -82,6 +82,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
                 "REPOSITORY": "owner/repo",
                 "SYNCED_BRANCH": "main",
                 "BASELINE_BRANCH": BRANCH,
+                **extra,
             },
             capture_output=True,
             text=True,
@@ -142,6 +143,130 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         message = git(self.remote, "log", "-1", "--format=%B", BRANCH)
         self.assertIn(f"CodeBoarding-Source: {new_main}", message)
         self.assertIn("CodeBoarding-Branch: main", message, "the branch it keeps the analysis of")
+
+    def _ledger(self, name: str, findings: list | None = None) -> dict[str, str]:
+        """The findings history step's hand-over: a ledger file, the blob it started from and that
+        list's updatedAt."""
+        path = self.root / f"findings-{name}.json"
+        ledger = {"schema": 2, "repo": "owner/repo", "run": name, "updatedAt": name, "findings": findings or []}
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+        held = subprocess.run(
+            ["git", "rev-parse", "-q", "--verify", f"{BRANCH}:.codeboarding/findings.json"],
+            cwd=self.remote,
+            capture_output=True,
+            text=True,
+            check=False,
+        ).stdout.strip()
+        base_at = json.loads(git(self.remote, "cat-file", "blob", held))["updatedAt"] if held else ""
+        return {"FINDINGS_FILE": str(path), "FINDINGS_BASE": held, "FINDINGS_BASE_AT": base_at}
+
+    def _findings(self, ref: str = BRANCH) -> str | None:
+        shown = subprocess.run(
+            ["git", "show", f"{ref}:.codeboarding/findings.json"], cwd=self.remote, capture_output=True, text=True
+        )
+        return json.loads(shown.stdout)["run"] if shown.returncode == 0 else None
+
+    def test_the_findings_are_saved_in_the_same_commit_as_the_analysis(self) -> None:
+        self._deliver(**self._ledger("first"))
+        (only,) = self._branch_log()
+        self.assertEqual(self._findings(), "first")
+        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"), "first analysis.json")
+
+        self._push_code("feature")
+        self._analysis("second")
+        self._deliver(**self._ledger("second"))
+
+        log = self._branch_log()
+        self.assertEqual(len(log), 2)
+        self.assertEqual(log[0].split()[1:], [only.split()[0]], "a fast-forward on the last baseline")
+        self.assertEqual((self._findings(), self._findings(f"{BRANCH}~1")), ("second", "first"))
+        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"), "second analysis.json")
+
+    def test_a_sync_without_an_update_keeps_the_last_findings(self) -> None:
+        # The update failed, timed out or is off: the analysis is saved, the list stays.
+        self._deliver(**self._ledger("first"))
+        self._push_code("feature")
+        self._analysis("second")
+
+        _result, values = self._deliver()
+
+        self.assertEqual(values["committed"], "true")
+        self.assertEqual(len(self._branch_log()), 2)
+        self.assertEqual(self._findings(), "first")
+        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"), "second analysis.json")
+
+    def test_a_ledger_made_from_an_older_history_never_replaces_a_newer_one(self) -> None:
+        # Two syncs read the same history; the other saved its update first.
+        self._deliver(**self._ledger("first"))
+        stale = self._ledger("stale")
+        self._push_code("other")
+        self._analysis("other")
+        self._deliver(**self._ledger("newer"))
+        self._push_code("mine")
+        self._analysis("mine")
+
+        result, values = self._deliver(**stale)
+
+        self.assertEqual(values["committed"], "true", "the analysis is still saved")
+        self.assertEqual(self._findings(), "newer")
+        self.assertIn("Another sync updated the findings history", result.stdout)
+
+    def test_a_replayed_sync_adds_no_commit_and_no_duplicate(self) -> None:
+        self._deliver(**self._ledger("first"))
+        replay = self._ledger("first")
+        self.assertEqual(
+            replay["FINDINGS_BASE"], git(self.remote, "rev-parse", f"{BRANCH}:.codeboarding/findings.json")
+        )
+
+        _result, values = self._deliver(**replay)
+
+        self.assertEqual(values["committed"], "false")
+        self.assertEqual(len(self._branch_log()), 1)
+
+    def _decide(self, finding: str) -> None:
+        """What the webview does: a commit on the branch tip that saves a decision on one finding of
+        findings.json and leaves the rest of the list, its updatedAt included, as it was."""
+        other = self.root / f"decide-{finding}"
+        git(self.root, "clone", "-q", "-b", BRANCH, str(self.remote), str(other))
+        path = other / ".codeboarding" / "findings.json"
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+        for f in ledger["findings"]:
+            if f["id"] == finding:
+                f["decision"] = {"action": "discarded", "by": "ivan", "at": "2026-12-18T12:30:00Z"}
+        path.write_text(json.dumps(ledger), encoding="utf-8")
+        git(other, "commit", "-q", "-am", "Discard", "--trailer", "CodeBoarding-Source: keep")
+        git(other, "push", "-q", "origin", f"HEAD:{BRANCH}")
+
+    def _decisions(self) -> dict:
+        ledger = json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/findings.json"))
+        return {f["id"]: f.get("decision", {}).get("by") for f in ledger["findings"]}
+
+    def test_a_decision_saved_during_a_sync_is_kept_with_that_sync_s_list(self) -> None:
+        self._deliver(**self._ledger("first", [{"id": "a"}]))
+        # The sync reads the list, then the webview discards `a` before the sync delivers.
+        update = self._ledger("second", [{"id": "a"}, {"id": "b"}])
+        self._decide("a")
+        self._push_code("feature")
+        self._analysis("second")
+
+        result, values = self._deliver(**update)
+
+        self.assertEqual(values["committed"], "true")
+        self.assertEqual(self._findings(), "second", "the sync's update is not dropped")
+        self.assertEqual(self._decisions(), {"a": "ivan", "b": None}, "nor is the decision")
+        self.assertIn("A decision was saved", result.stdout)
+
+    def test_a_sync_that_keeps_no_history_keeps_the_decisions(self) -> None:
+        # problem_history: 'false', a missing permission or in_place hands over nothing.
+        self._deliver(**self._ledger("first", [{"id": "a"}]))
+        self._decide("a")
+        self._push_code("feature")
+        self._analysis("second")
+
+        _result, values = self._deliver()
+
+        self.assertEqual(values["committed"], "true")
+        self.assertEqual(self._decisions(), {"a": "ivan"})
 
     def test_a_rerun_on_the_same_commit_adds_nothing(self) -> None:
         self._deliver()
