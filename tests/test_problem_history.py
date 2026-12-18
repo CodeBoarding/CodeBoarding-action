@@ -74,7 +74,15 @@ class FakeGitHub(ph.GitHub):
         self.stored, self.merged, self.runs, self.archives, self.queries = stored, [], {}, {}, []
 
     def add_review(
-        self, pr, run, status="ok", head=None, findings=FINDINGS, event="pull_request", at="2026-11-05T00:00:00Z"
+        self,
+        pr,
+        run,
+        status="ok",
+        head=None,
+        findings=FINDINGS,
+        event="pull_request",
+        at="2026-11-05T00:00:00Z",
+        title=None,
     ):
         # A /codeboarding or pull_request_target run is on the base branch's commit, named after the pull request.
         key = f"head{pr}" if event == "pull_request" else event
@@ -82,7 +90,7 @@ class FakeGitHub(ph.GitHub):
             {
                 "id": run,
                 "name": "CodeBoarding review",
-                "display_title": f"Change {pr}",
+                "display_title": title or f"Change {pr}",
                 "run_attempt": 1,
                 "run_started_at": at,
                 "head_repository": {"full_name": "o/r"},
@@ -116,7 +124,11 @@ class FakeGitHub(ph.GitHub):
         if "/actions/runs?head_sha=" in path:
             return {"workflow_runs": self.runs.get(re.search(r"head_sha=(\w+)", path).group(1), [])}
         if "/actions/runs?event=" in path:
-            return {"workflow_runs": self.runs.get(re.search(r"event=(\w+)", path).group(1), [])}
+            # Pages of per_page runs, in the order they were added.
+            runs = self.runs.get(re.search(r"event=(\w+)", path).group(1), [])
+            per = int(re.search(r"per_page=(\d+)", path).group(1))
+            page = int((re.search(r"[?&]page=(\d+)", path) or [None, "1"])[1])
+            return {"workflow_runs": runs[(page - 1) * per : page * per]}
         run = int(re.search(r"runs/(\d+)/", path).group(1))
         return {"artifacts": [{"name": f"codeboarding-review-{run}-1", "archive_download_url": str(run)}]}
 
@@ -223,6 +235,62 @@ class FindingsTests(_Run):
                 now += timedelta(hours=1)
         self.assertEqual(seen, {n["number"] for n in gh.merged}, "every merge is listed in the end")
         self.assertGreaterEqual(ph._parse(gh.stored["mergedThrough"]), now - timedelta(hours=2))
+
+    def test_a_burst_of_merges_larger_than_one_run_is_listed_with_no_new_merges(self):
+        # Twelve merges in half an hour and five listed per run: the overlap re-read after a cut-short scan
+        # must not take every later run's budget.
+        gh = FakeGitHub()
+        gh.merged = [pr_node(n, ph._iso(NOW - timedelta(days=2, minutes=60 - 2 * n))) for n in range(1, 13)]
+        now = NOW
+        with mock.patch.object(ph, "MAX_SCANNED", 5):
+            for _ in range(6):
+                gh.stored = self.run_update(gh, now)
+                now += timedelta(hours=1)
+        self.assertEqual({m["number"] for m in gh.stored["merged"]}, set(range(1, 13)))
+        self.assertEqual(gh.stored["mergedThrough"], gh.merged[-1]["mergedAt"])
+
+    def test_a_merge_the_last_search_did_not_show_yet_is_listed_later(self):
+        gh = FakeGitHub()
+        gh.merged = [pr_node(41, "2026-11-07T11:00:00Z")]
+        gh.stored = self.run_update(gh)
+        # #40 merged before #41 but reached the search index only after the last run.
+        gh.merged.append(pr_node(40, "2026-11-07T10:30:00Z"))
+        out = self.run_update(gh, NOW + timedelta(hours=1))
+        self.assertEqual({m["number"] for m in out["merged"]}, {40, 41})
+
+    def test_every_changed_list_is_later_than_the_one_it_replaces(self):
+        # Two syncs within one second, or a clock behind the last list: a changed list's updatedAt still
+        # differs, so a sync never takes another sync's list for a decision.
+        gh = FakeGitHub()
+        gh.merged = [pr_node(41, "2026-11-06T00:00:00Z")]
+        gh.add_review(41, 1, findings=FINDINGS[:1])
+        first = self.run_update(gh)
+        gh.stored = first
+        gh.merged.append(pr_node(42, "2026-11-07T11:30:00Z"))
+        gh.add_review(42, 2, findings=FINDINGS[1:])
+        second = self.run_update(gh, NOW + timedelta(milliseconds=500))
+        third_gh = FakeGitHub({**second, "merged": second["merged"][:1]})
+        third_gh.merged, third_gh.runs, third_gh.archives = gh.merged, gh.runs, gh.archives
+        third = self.run_update(third_gh, NOW)  # the clock is behind the list it read
+        self.assertNotEqual(first["findings"], second["findings"])
+        self.assertLess(ph._parse(first["updatedAt"]), ph._parse(second["updatedAt"]))
+        self.assertLess(ph._parse(second["updatedAt"]), ph._parse(third["updatedAt"]))
+
+    def test_a_command_review_counts_whatever_its_run_is_named(self):
+        gh = FakeGitHub()
+        gh.merged = [pr_node(3, "2026-11-06T00:00:00Z")]
+        gh.add_review(3, 1, event="issue_comment", title="Review PR #3")  # a workflow's own run-name
+        out = self.run_update(gh)
+        self.assertEqual(len(out["findings"]), 2)
+
+    def test_a_command_review_behind_a_page_of_other_runs_counts(self):
+        gh = FakeGitHub()
+        gh.merged = [pr_node(41, "2026-11-06T00:00:00Z")]
+        for n in range(101):  # newer /codeboarding runs on other pull requests, listed first
+            gh.add_review(500 + n, 1000 + n, event="issue_comment", at="2026-11-05T12:00:00Z")
+        gh.add_review(41, 1, event="issue_comment")
+        out = self.run_update(gh)
+        self.assertEqual(len(out["findings"]), 2)
 
     def test_a_command_review_counts_after_the_pull_request_was_renamed(self):
         gh = FakeGitHub()

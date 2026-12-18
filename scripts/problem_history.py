@@ -144,6 +144,14 @@ def _iso(t: datetime) -> str:
     return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _stamp(now: datetime, previous) -> str:
+    """The list's updatedAt, to the millisecond and always later than the list it replaces: a sync that
+    finds the tip still at its input's updatedAt takes the tip to differ only by decisions."""
+    last = _parse(previous)
+    t = max(now, last + timedelta(milliseconds=1)) if last else now
+    return t.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
 def _parse(s) -> datetime | None:
     if not isinstance(s, str) or not s:
         return None
@@ -196,12 +204,14 @@ def _earlier_titles(n: dict) -> list[str]:
     return sorted({e["previousTitle"] for e in events if isinstance(e, dict) and e.get("previousTitle")})
 
 
-def collect_merged(gh: GitHub, repo: str, branch: str, since: datetime, now: datetime) -> tuple[list[dict], datetime]:
-    """Pull requests merged into `branch` from `since`, oldest first, and the time through which every
-    merge was listed. Windows of merge time are read oldest first, each halved until it fits what is
-    left of MAX_SCANNED, so a run that stops early has still listed everything before the time it
-    returns, and the next run carries on from there."""
-    found, lo, left = {}, since, MAX_SCANNED
+def collect_merged(
+    gh: GitHub, repo: str, branch: str, since: datetime, now: datetime, budget: int = MAX_SCANNED
+) -> tuple[list[dict], datetime, int]:
+    """Pull requests merged into `branch` from `since` to `now`, oldest first, the time through which every
+    merge was listed, and how many were read. Windows of merge time are read oldest first, each halved
+    until it fits what is left of `budget`, so a run that stops early has still listed everything before
+    the time it returns, and the next run carries on from there."""
+    found, lo, left = {}, since, budget
     while lo < now and left > 0:
         hi = now
         count, _ = _search(gh, repo, branch, lo, hi, read=False)
@@ -226,7 +236,7 @@ def collect_merged(gh: GitHub, repo: str, branch: str, since: datetime, now: dat
                 }
         left -= count
         lo = hi
-    return sorted(found.values(), key=lambda m: m["mergedAt"]), lo
+    return sorted(found.values(), key=lambda m: m["mergedAt"]), lo, budget - left
 
 
 def _member(z: zipfile.ZipFile, name: str, limit: int = MAX_MEMBER_BYTES):
@@ -265,22 +275,36 @@ def _own_review(run: dict, repo: str) -> bool:
 
 
 def review_runs(gh: GitHub, repo: str, merge: dict, since: datetime) -> list[dict]:
-    """Successful CodeBoarding runs that may have reviewed this merge, newest first across triggers: the
-    pull_request runs on its head commit, and the /codeboarding and pull_request_target runs named after
-    it before it merged. Those run on the base branch's commit, so only the artifact says which head they
-    reviewed. Newest first, so a review refreshed by a command wins over the automatic one it replaced."""
+    """Successful CodeBoarding runs that may have reviewed this merge: the pull_request runs on its head
+    commit and the /codeboarding and pull_request_target runs named after it before it merged, newest first
+    across triggers, so a review refreshed by a command wins over the automatic one it replaced; then the
+    newest command runs named otherwise, as a workflow's run-name can. A command run is on the base
+    branch's commit, so only its artifact says which pull request and head it reviewed."""
     sha = quote(merge["headSha"])
     listed = gh.json(f"/repos/{repo}/actions/runs?head_sha={sha}&event=pull_request&status=success&per_page=30")
     runs = [r for r in listed.get("workflow_runs") or [] if _own_review(r, repo)]
     window = quote(f"{_iso(since)}..{merge['mergedAt']}")
     titles = {merge["title"], *merge.get("titles", [])}
+    other = []
     for event in COMMAND_EVENTS:
-        listed = gh.json(f"/repos/{repo}/actions/runs?event={event}&status=success&created={window}&per_page=100")
-        runs += [
-            r for r in listed.get("workflow_runs") or [] if _own_review(r, repo) and r.get("display_title") in titles
-        ]
-    runs.sort(key=lambda r: str(r.get("run_started_at") or r.get("created_at") or ""), reverse=True)
-    return runs[: MAX_RUNS_PER_PR * (1 + len(COMMAND_EVENTS))]
+        for r in _all_runs(gh, f"/repos/{repo}/actions/runs?event={event}&status=success&created={window}"):
+            if _own_review(r, repo):
+                (runs if r.get("display_title") in titles else other).append(r)
+    newest = lambda rs: sorted(
+        rs, key=lambda r: str(r.get("run_started_at") or r.get("created_at") or ""), reverse=True
+    )  # noqa: E731
+    return newest(runs)[: MAX_RUNS_PER_PR * (1 + len(COMMAND_EVENTS))] + newest(other)[:MAX_RUNS_PER_PR]
+
+
+def _all_runs(gh: GitHub, path: str) -> list[dict]:
+    """Every run a listing has, page by page. GitHub lists no more than 1,000 runs for one query."""
+    out = []
+    for page in range(1, 11):
+        got = (gh.json(f"{path}&per_page=100&page={page}") or {}).get("workflow_runs") or []
+        out += got
+        if len(got) < 100:
+            break
+    return out
 
 
 def review_findings(gh: GitHub, repo: str, merge: dict, since: datetime) -> dict | None:
@@ -344,14 +368,19 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
         f["id"]: f for f in ledger.get("findings") or [] if isinstance(f, dict) and isinstance(f.get("id"), str)
     }
     through = _parse(ledger.get("mergedThrough"))
-    since = max(through - MERGED_OVERLAP, retained) if through else retained
+    start = max(through, retained) if through else retained
     try:
-        listed, scanned = collect_merged(gh, repo, branch, since, now)
+        # From the watermark first, so merges already listed never take the budget a backlog needs; then
+        # the overlap before it, for a merge the last run's search did not show yet, with what is left.
+        listed, scanned, spent = collect_merged(gh, repo, branch, start, now)
+        if start > retained and spent < MAX_SCANNED:
+            late = collect_merged(gh, repo, branch, max(start - MERGED_OVERLAP, retained), start, MAX_SCANNED - spent)
+            listed += late[0]
     except Exception as e:
         if _denied(e):
             raise MissingPermission("pull-requests: read") from e
         raise
-    new = [m for m in listed if m["number"] not in merged]
+    new = list({m["number"]: m for m in listed if m["number"] not in merged}.values())
     newest = lambda items: sorted(items, key=lambda m: m["mergedAt"], reverse=True)  # noqa: E731
     # The least tried first, so merges whose review never turns up cannot keep the others waiting.
     retries = sorted(
@@ -393,7 +422,7 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
         "schema": SCHEMA,
         "repo": repo,
         "branch": branch,
-        "updatedAt": _iso(now),
+        "updatedAt": _stamp(now, ledger.get("updatedAt")),
         **({"mergedThrough": max(stamps, key=lambda s: _parse(s))} if stamps else {}),
         "merged": sorted(keep, key=lambda m: m["mergedAt"]),
         "findings": sorted(findings.values(), key=lambda f: (f.get("mergedAt", ""), f["id"]), reverse=True)[
