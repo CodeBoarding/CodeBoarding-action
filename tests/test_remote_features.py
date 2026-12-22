@@ -473,13 +473,13 @@ class EndpointTests(_ServiceCase):
         body = json.loads(lzma.decompress(service.requests[0]["body"]))
         self.assertEqual(set(body), {"version", "repo", "pr", "files"})
         self.assertEqual((body["version"], body["repo"], body["pr"], set(body["files"])), (1, "o/r", 7, INPUTS))
-        # The Flow review moves out of the guide into warnings.json, with what it describes.
+        # The Flow review moves out of the guide into findings.json, with what it describes.
         self.assertEqual(_read(self.env, "review_guide.json"), SAVED_GUIDE)
-        self.assertEqual(_read(self.env, "warnings.json"), WARNINGS)
+        self.assertEqual(_read(self.env, "findings.json"), WARNINGS)
         artifact = Path(self.env["ARTIFACT_DIR"])
         self.assertEqual(
             sorted(p.relative_to(artifact).as_posix() for p in artifact.rglob("*") if p.is_file()),
-            ["closed/bundle.json.xz", "metadata.json", "review_guide.json", "warnings.json"],
+            ["closed/bundle.json.xz", "findings.json", "metadata.json", "review_guide.json"],
         )
 
     def test_a_failed_refused_or_malformed_answer_writes_no_guide(self):
@@ -513,10 +513,10 @@ class EndpointTests(_ServiceCase):
                 _, printed = self.run_logged(lambda p, b: (200, {"guide": guide}))
                 self.assertIn(said, printed)
                 self.assertEqual(_read(self.env, "review_guide.json"), SAVED_GUIDE)
-                warnings = Path(self.env["ARTIFACT_DIR"]) / "warnings.json"
+                warnings = Path(self.env["ARTIFACT_DIR"]) / "findings.json"
                 if review:
                     self.assertEqual(
-                        _read(self.env, "warnings.json"), {"repo": "o/r", "pr": 7, "headSha": "H", **review}
+                        _read(self.env, "findings.json"), {"repo": "o/r", "pr": 7, "headSha": "H", **review}
                     )
                 else:
                     self.assertFalse(warnings.exists())
@@ -592,12 +592,15 @@ class WarmstartTests(unittest.TestCase):
         self.inputs = {"metadata.json": "{}"}
 
     def sent(self, guide=None, warnings=None, pointer=None, ctx=None):
-        for name, value in (("review_guide.json", guide), ("warnings.json", warnings)):
+        for name, value, default in (
+            ("review_guide.json", guide, self.guide),
+            ("findings.json", warnings, self.warnings),
+        ):
             path = self.state / name
             if value is False:
                 path.unlink(missing_ok=True)
             else:
-                path.write_text(json.dumps(value or getattr(self, name.split(".")[0].replace("review_", ""))))
+                path.write_text(json.dumps(value or default))
         (self.state / "metadata.json").write_text(json.dumps(pointer or self.pointer))
         with mock.patch("builtins.print"):
             return json.loads(lzma.decompress(remote_features.guide_request(ctx or self.ctx, self.inputs, self.env)))
@@ -658,6 +661,11 @@ class WarmstartTests(unittest.TestCase):
                 self.assertNotIn("previousWarnings", body)
                 if ctx is None:
                     self.assertIn("previous", body, "the guide does not depend on the warnings")
+
+    def test_findings_saved_before_the_rename_still_go_back(self):
+        # A pull request's last run saved them as warnings.json; its next run, after the upgrade, sends them.
+        (self.state / "warnings.json").write_text(json.dumps(self.warnings))
+        self.assertEqual(self.sent(warnings=False)["previousWarnings"]["warnings"], self.warnings)
 
     def test_fresh_analysis_reads_no_previous_context(self):
         self.env["FRESH_ANALYSIS"] = "true"
@@ -825,16 +833,16 @@ class PushChainTests(unittest.TestCase):
         self.push(0, {"status": "ok", "issues": [], "findings": [a, b, c]})
         latest = {**a, "title": "Updated"}
         _, files, _ = self.push(1, {**partial, "findings": [latest, d]})
-        self.assertEqual(files["warnings.json"]["findings"], [latest, d])
-        self.assertNotIn("carried", files["warnings.json"])
+        self.assertEqual(files["findings.json"]["findings"], [latest, d])
+        self.assertNotIn("carried", files["findings.json"])
         body, _, pointer = self.push(2, {**partial, "findings": [b]})
         previous = body["previousWarnings"]
         self.assertEqual(previous["from"], self.shas[1])
         self.assertEqual(previous["warnings"]["findings"], [latest, d])
         self.assertEqual(previous["warnings"]["carried"], [b, c])
-        self.assertEqual(pointer["warnings.json"]["carried"], [latest, d, c])
+        self.assertEqual(pointer["findings.json"]["carried"], [latest, d, c])
         _, files, pointer = self.push(3, {"status": "ok", "issues": [], "findings": [a]})
-        self.assertEqual(pointer["warnings.json"], files["warnings.json"])
+        self.assertEqual(pointer["findings.json"], files["findings.json"])
 
     def test_delta_keeps_non_ascii_paths_readable(self):
         (self.checkout / "café.py").write_text("pass\n")
@@ -846,12 +854,12 @@ class PushChainTests(unittest.TestCase):
     def test_partial_findings_survive_an_empty_partial_review(self):
         partial = {**FLOW_REVIEW, "status": "partial", "issues": ["incomplete_diff"]}
         _, files, pointer = self.push(0, partial)
-        saved = files["warnings.json"]
-        self.assertEqual(pointer["warnings.json"], saved)
+        saved = files["findings.json"]
+        self.assertEqual(pointer["findings.json"], saved)
         body, files, pointer = self.push(1, {**partial, "findings": []})
         self.assertEqual(body["previousWarnings"]["warnings"], saved)
-        self.assertEqual(files["warnings.json"]["findings"], [])
-        self.assertEqual(pointer["warnings.json"], saved)
+        self.assertEqual(files["findings.json"]["findings"], [])
+        self.assertEqual(pointer["findings.json"], saved)
         body, _, _ = self.push(2, FLOW_REVIEW)
         self.assertEqual(body["previousWarnings"]["from"], self.shas[0])
         self.assertEqual(body["previous"]["from"], self.shas[1])
@@ -866,15 +874,15 @@ class PushChainTests(unittest.TestCase):
         self.assertNotIn("previous", body)
         self.assertNotIn("previousWarnings", body)
         self.assertNotIn("flowReview", files["review_guide.json"])
-        self.assertEqual(files["warnings.json"], {"repo": "o/r", "pr": 7, "headSha": A, **good})
-        self.assertEqual(pointer["warnings.json"], files["warnings.json"])
+        self.assertEqual(files["findings.json"], {"repo": "o/r", "pr": 7, "headSha": A, **good})
+        self.assertEqual(pointer["findings.json"], files["findings.json"])
 
         body, files, pointer = self.push(1, unchecked)
         self.assertEqual((body["previous"]["from"], body["previousWarnings"]["from"]), (A, A))
-        self.assertEqual(files["warnings.json"]["status"], "unchecked", "the artifact says what this push got")
+        self.assertEqual(files["findings.json"]["status"], "unchecked", "the artifact says what this push got")
         # B's guide is the latest; A's complete review stays on the pointer.
         self.assertEqual(pointer["review_guide.json"]["headSha"], B)
-        self.assertEqual(pointer["warnings.json"], {"repo": "o/r", "pr": 7, "headSha": A, **good})
+        self.assertEqual(pointer["findings.json"], {"repo": "o/r", "pr": 7, "headSha": A, **good})
 
         body, files, pointer = self.push(2, empty)
         self.assertEqual(body["previous"]["from"], B)
@@ -885,7 +893,7 @@ class PushChainTests(unittest.TestCase):
         self.assertIn("-A\n+C", body["previousWarnings"]["delta"])
         self.assertIn("-B\n+C", body["previous"]["delta"])
         # A successful empty review is complete: it replaces A's findings.
-        self.assertEqual(pointer["warnings.json"], {"repo": "o/r", "pr": 7, "headSha": C, **empty})
+        self.assertEqual(pointer["findings.json"], {"repo": "o/r", "pr": 7, "headSha": C, **empty})
 
         body, _, _ = self.push(3, empty)
         self.assertEqual((body["previousWarnings"]["from"], body["previousWarnings"]["warnings"]["findings"]), (C, []))
@@ -943,16 +951,16 @@ class KeptBundleTests(_ServiceCase):
         self.assertEqual(_read(self.env, "review_guide.json"), SAVED_GUIDE)
 
     def test_never_in_sync_mode(self):
-        # Only the review-mode step runs this script; sync's one remote call is the problem history, which
+        # Only the review-mode step runs this script; sync's one remote call is the findings history, which
         # writes no artifact at all.
         action = (_SCRIPT.parent.parent / "action.yml").read_text(encoding="utf-8")
         steps = [step for step in action.split("\n    - name: ") if "scripts/remote_features.py" in step]
         self.assertEqual(len(steps), 1)
         self.assertIn("steps.guard.outputs.mode == 'review'", steps[0])
         self.assertNotIn("'sync'", steps[0])
-        problem_history = (_SCRIPT.parent / "problem_history.py").read_text(encoding="utf-8")
+        briefing = (_SCRIPT.parent / "findings.py").read_text(encoding="utf-8")
         for writes in ("bundle.json", "keep_bundle", "run_review_guide", "write_bytes"):
-            self.assertNotIn(writes, problem_history)
+            self.assertNotIn(writes, briefing)
 
 
 class CheckoutTests(unittest.TestCase):
