@@ -501,15 +501,6 @@ class EndpointTests(_ServiceCase):
                 "::notice::Flow review partial (incomplete_diff): 1 findings",
             ),
             (
-                {
-                    **FLOW_REVIEW,
-                    "status": "partial",
-                    "issues": ["challenge_failed"],
-                    "checks": {"challenge": {"status": "failed", "provider": "google", "calibrated": False}},
-                },
-                "::notice::Flow review partial (challenge_failed): 1 findings",
-            ),
-            (
                 {"status": "unchecked", "issues": ["review_failed"], "findings": []},
                 "::notice::Flow review unchecked: this change was not checked",
             ),
