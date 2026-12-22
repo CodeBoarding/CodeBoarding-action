@@ -305,6 +305,9 @@ class BaselineBranchReadTests(unittest.TestCase):
                 json.dumps({"id": source, "metadata": {"depth_cap": 2}}), encoding="utf-8"
             )
             (board / "static_analysis.pkl").write_text("pickle", encoding="utf-8")
+            if source == self.shas[3]:
+                # Written by an older action version; the entry for shas[1] has none.
+                (board / "source.json").write_text(json.dumps({"schema": 1, "source_sha": source}), encoding="utf-8")
             git(work, "add", "-A")
             git(
                 work,
@@ -371,10 +374,18 @@ class BaselineBranchReadTests(unittest.TestCase):
         return [json.loads(line)["seed"] for line in self.engine_log.read_text().splitlines()]
 
     def test_a_branch_entry_for_the_merge_base_is_reused(self) -> None:
-        self._analyze(REVIEW_BASE_SHA=self.shas[3])
+        values = self._analyze(REVIEW_BASE_SHA=self.shas[3])
 
         self.assertEqual(self._seeds(), [self.shas[3], "base analysis"])
         self.assertIn(f"Starting from the analysis of {self.shas[3][:7]} saved on {BRANCH}.", self.log)
+        self.assertFalse(Path(values["base_analysis_path"]).with_name("source.json").exists())
+
+    def test_an_entry_without_source_json_is_restored(self) -> None:
+        values = self._analyze(REVIEW_BASE_SHA=self.shas[1])
+
+        self.assertEqual(self._seeds()[0], self.shas[1])
+        self.assertIn(f"Starting from the analysis of {self.shas[1][:7]} saved on {BRANCH}.", self.log)
+        self.assertFalse(Path(values["base_analysis_path"]).with_name("source.json").exists())
 
     def test_a_branch_that_cannot_be_read_fails_and_the_review_comment_says_why(self) -> None:
         # A token without access looks like this too: it must not read as a missing branch.
@@ -455,6 +466,7 @@ class BaselineBranchReadTests(unittest.TestCase):
         call = json.loads(self.engine_log.read_text().splitlines()[0])
         self.assertEqual((call["seed"], call["static"]), (self.shas[3], "pickle"), "the tip's engine state")
         self.assertFalse((state / "static_analysis.sha").exists(), "a generated file from the old baseline")
+        self.assertFalse((state / "source.json").exists())
         self.assertEqual((state / ".codeboardingignore").read_text(), "docs/\n")
 
     def test_sync_refuses_to_run_on_the_analysis_branch(self) -> None:

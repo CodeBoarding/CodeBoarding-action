@@ -75,6 +75,8 @@ from_codeboarding_baseline() {
   mkdir -p "$scratch"
   git -C "$CHECKOUT_DIR" archive "$entry" .codeboarding | tar -x -C "$scratch" ||
     fail "Could not extract the analysis ${entry:0:7} from $BASELINE_BRANCH."
+  # Entries written by older action versions carry source.json: provenance, not engine state.
+  rm -f "$scratch/.codeboarding/source.json"
   replace_state "$scratch/.codeboarding" "$state" "$config_from"
   echo "::notice::Starting from the analysis of ${analysed:0:7} saved on $BASELINE_BRANCH."
 }
