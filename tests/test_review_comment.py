@@ -1,7 +1,3 @@
-"""The review comment: the lines the web platform reads, the Flow review's findings and flows, and the
-history it carries from push to push."""
-
-import io
 import json
 import os
 import re
@@ -10,7 +6,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -73,14 +68,14 @@ JOURNEYS = [
 ]
 
 
-def build(tmp: Path, *, findings=None, status="ok", journeys=JOURNEYS, history=None, head="b" * 40, **env):
+def build(tmp: Path, *, findings=None, status="ok", journeys=JOURNEYS, head="b" * 40, **env):
     artifact = tmp / "artifact"
     artifact.mkdir(exist_ok=True)
     if findings is not None:
         (artifact / "warnings.json").write_text(json.dumps({"status": status, "issues": [], "findings": findings}))
-    (artifact / "review_guide.json").write_text(json.dumps({"version": 3, "journeys": journeys}))
+    if journeys is not None:
+        (artifact / "review_guide.json").write_text(json.dumps({"version": 3, "journeys": journeys}))
     (tmp / "diff.json").write_text(json.dumps(DIFF))
-    (tmp / "history.json").write_text(json.dumps(history or {}))
     return rc.build(
         {
             "GITHUB_REPOSITORY": "owner/repo",
@@ -91,14 +86,9 @@ def build(tmp: Path, *, findings=None, status="ok", journeys=JOURNEYS, history=N
             "N_CHANGED": "3",
             "ARTIFACT_DIR": str(artifact),
             "DIFF": str(tmp / "diff.json"),
-            "HISTORY": str(tmp / "history.json"),
             **env,
         }
     )
-
-
-def history_of(body: str) -> dict:
-    return rc.read_history(body)
 
 
 class WebPlatformContractTests(unittest.TestCase):
@@ -112,7 +102,7 @@ class WebPlatformContractTests(unittest.TestCase):
         self.assertEqual(
             body.rstrip("\n").splitlines()[-1],
             "<!-- codeboarding: platform_url=https://app.codeboarding.org/owner/repo/pull/605 changed=3"
-            f" analysed_files_changed=unknown head={'b' * 40} flow_review=ok risks=0 warnings=0 flows=1 push=1 -->",
+            f" analysed_files_changed=unknown head={'b' * 40} flow_review=ok risks=0 warnings=0 flows=1 -->",
         )
         self.assertIn("```mermaid", body)
         self.assertIn("no risks found", body)
@@ -149,6 +139,23 @@ class WebPlatformContractTests(unittest.TestCase):
             body = build(Path(tmp), findings=None)
         self.assertIn("not checked for risks", body)
         self.assertIn("flow_review=missing", body)
+
+    def test_unavailable_guide_is_distinct_from_an_empty_or_disabled_guide(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = build(Path(tmp), journeys=None, GUIDE_ENABLED="true")
+            disabled = build(Path(tmp), journeys=None, GUIDE_ENABLED="false")
+            empty = build(Path(tmp), journeys=[], GUIDE_ENABLED="true")
+        self.assertIn("flows unavailable", missing)
+        self.assertNotIn("flows unavailable", disabled)
+        self.assertIn("0 flows", empty)
+
+    def test_partial_review_shows_the_diagram_then_only_the_current_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            body = build(Path(tmp), status="partial", findings=[finding("a"), finding("b", kind="risk")])
+        self.assertIn("partly reviewed", body)
+        order = ["```mermaid", "[!CAUTION]", "Confirm before merge", "Flows this PR changes", "Reviewed [`bbbbbbb`]"]
+        self.assertEqual(sorted(order, key=body.index), order)
+        self.assertNotRegex(body, r"codeboarding-history|push=|Since |Resolved|🆕|Not rechecked")
 
 
 class FindingsTests(unittest.TestCase):
@@ -187,6 +194,18 @@ class FindingsTests(unittest.TestCase):
         )
         self.assertIn("Failed refunds are retried.\n", body)
 
+    def test_deleted_subtrees_stay_in_the_diagram_but_do_not_name_current_flow_steps(self):
+        deleted = {
+            "name": "Legacy",
+            "component_id": "1",
+            "diff_status": "deleted",
+            "components": [{"name": "Old Scheduler", "component_id": "1.2"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(DIFF, components=[*DIFF["components"], deleted]):
+            body = build(Path(tmp), findings=[])
+        self.assertIn("Payments → Ledger → Retry Scheduler", body)
+        self.assertIn("class del_Legacy deleted;", body)
+
     def test_a_flow_that_is_not_a_call_path_says_its_kind_in_words(self):
         config = {
             "id": "J2",
@@ -205,57 +224,6 @@ class FindingsTests(unittest.TestCase):
         # A flow, the default, says nothing.
         self.assertNotRegex(body, r"\[\*\*Refund retries\*\*\]\([^)]*\) · flow")
 
-
-class HistoryTests(unittest.TestCase):
-    def test_the_next_push_tags_what_is_new_and_folds_what_was_resolved(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            first = build(Path(tmp), findings=[finding("rounding")], head="a" * 40)
-            second = build(
-                Path(tmp),
-                findings=[finding("double-refund", kind="risk")],
-                history=history_of(first),
-                head="b" * 40,
-                journeys=[
-                    {**JOURNEYS[0], "title": "Refund retries, reworded"},
-                    {**JOURNEYS[0], "id": "J2", "title": "Refund settlement"},
-                ],
-            )
-        self.assertIn(f"Reviewed [`bbbbbbb`](https://github.com/owner/repo/pull/605/commits/{'b' * 40})", second)
-        self.assertIn("🆕 [**Title of double-refund**]", second)
-        self.assertIn("<details><summary>✓ Resolved (1)</summary>", second)
-        self.assertIn(
-            f"~~Title of rounding~~ · warning · fixed in [`bbbbbbb`](https://github.com/owner/repo/pull/605/commits/{'b' * 40})",
-            second,
-        )
-        self.assertIn("🆕 [**Refund settlement**]", second)
-        # Matched by id: a reworded flow is neither new nor gone.
-        self.assertIn("- [**Refund retries, reworded**]", second)
-        self.assertNotIn("no longer changed", second)
-        self.assertIn(
-            f"Since [`aaaaaaa`](https://github.com/owner/repo/pull/605/commits/{'a' * 40}): 1 new risk · 1 resolved · 1 new flow · [see only these changes]",
-            second,
-        )
-        self.assertIn(f"range={'a' * 40}..{'b' * 40}", second)
-
-    def test_a_flow_whose_id_is_retired_is_no_longer_touched_for_one_push(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            first = build(Path(tmp), findings=[], head="a" * 40)
-            second = build(
-                Path(tmp),
-                findings=[],
-                history=history_of(first),
-                journeys=[{**JOURNEYS[0], "id": "J2", "title": "Other"}],
-            )
-            third = build(
-                Path(tmp),
-                findings=[],
-                history=history_of(second),
-                head="c" * 40,
-                journeys=[{**JOURNEYS[0], "id": "J2", "title": "Other"}],
-            )
-        self.assertIn("1 flow no longer changed", second)
-        self.assertNotIn("no longer changed", third)
-
     def test_three_flows_in_full_the_riskiest_first_and_the_rest_folded(self):
         journeys = [
             {**JOURNEYS[0], "id": f"J{n}", "title": f"Flow {n}", "kind": "tests" if n == 1 else "flow"}
@@ -269,44 +237,6 @@ class HistoryTests(unittest.TestCase):
         self.assertIn("Flow 3", shown)
         self.assertIn("Flow 1", folded.split("</details>")[0])
         self.assertIn("Flow 5", folded.split("</details>")[0])
-
-    def test_an_incomplete_review_resolves_nothing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            first = build(
-                Path(tmp), findings=[finding("rounding"), finding("double-refund", kind="risk")], head="a" * 40
-            )
-            second = build(Path(tmp), findings=[finding("rounding")], status="partial", history=history_of(first))
-        self.assertNotIn("Resolved", second)
-        self.assertIn("**Not rechecked on this push**", second)
-        self.assertIn("risk · Title of double-refund · first seen in [`aaaaaaa`]", second)
-        self.assertIn("partly reviewed", second)
-
-    def test_a_rerun_of_the_same_head_keeps_its_push_and_its_tags(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            first = build(Path(tmp), findings=[finding("rounding")], head="a" * 40)
-            second = build(Path(tmp), findings=[finding("double-refund", kind="risk")], history=history_of(first))
-            again = build(Path(tmp), findings=[finding("double-refund", kind="risk")], history=history_of(second))
-        self.assertEqual(history_of(again)["push"], 2)
-        self.assertIn("🆕 [**Title of double-refund**]", again)
-        self.assertIn("fixed in [`bbbbbbb`]", again)
-        self.assertIn(f"range={'a' * 40}..{'b' * 40}", again)
-
-    def test_the_history_line_survives_titles_that_would_end_an_html_comment(self):
-        history = {"push": 3, "head": "c", "findings": [{"id": "x", "title": "a --> b", "first": 1}], "flows": []}
-        line = rc.history_line(history)
-        self.assertEqual(line.count("-->"), 1)
-        self.assertEqual(rc.read_history(f"text\n{line}\n"), history)
-
-    def test_without_access_to_the_comment_history_starts_again(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "out"
-            rc.history_command({"RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)})
-            self.assertEqual(output.read_text(), "block=\nstale=false\nunreadable=false\nkeep=false\n")
-            self.assertEqual(json.loads((Path(tmp) / rc.HISTORY_FILE).read_text()), {})
-
-    def test_a_body_edited_on_github_with_crlf_line_ends_keeps_its_history(self):
-        line = rc.history_line({"push": 2, "head": "c", "findings": [], "flows": []})
-        self.assertEqual(rc.read_history(f"text\r\n{line}\r\n<!-- marker -->")["push"], 2)
 
 
 class ModelTextTests(unittest.TestCase):
@@ -328,11 +258,7 @@ class ModelTextTests(unittest.TestCase):
         # Every mention left is inside a code span, or in the hidden lines GitHub does not render.
         prose = re.sub(r"`[^`]*`|<!--.*?-->", "", body, flags=re.S)
         self.assertNotRegex(prose, r"(?<![\w/])@[A-Za-z]")
-        # The machine-read lines are whole.
-        self.assertEqual(history_of(body)["findings"][0]["id"], "x")
-        self.assertRegex(
-            body, r"<!-- codeboarding: platform_url=\S+ changed=3 .* risks=1 warnings=0 flows=1 push=1 -->\n$"
-        )
+        self.assertRegex(body, r"<!-- codeboarding: platform_url=\S+ changed=3 .* risks=1 warnings=0 flows=1 -->\n$")
 
     def test_a_sentence_cut_inside_a_code_span_shows_its_backtick(self):
         self.assertEqual(rc.first_sentence("Calls `foo(bar) and goes on. Next."), "Calls \\`foo(bar) and goes on.")
@@ -350,44 +276,34 @@ class ModelTextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             body = build(Path(tmp), findings=findings, journeys=journeys)
         self.assertIn("1 warning to confirm · 2 flows", body)
-        self.assertEqual([f["id"] for f in history_of(body)["findings"]], ["good"])
-        self.assertEqual(
-            rc.advance({}, "a" * 40, {"status": "ok", "findings": [{"title": "no id"}]}, [])["findings"], []
-        )
 
 
 class LengthTests(unittest.TestCase):
     """GitHub refuses a body over 65,536 characters, which would fail the run."""
 
-    def _long(self, tmp, diagram=None, **kw):
+    def test_a_long_review_is_shortened_to_fit_and_says_where_the_rest_is(self):
         findings = [finding(f"r{i}", kind="risk") for i in range(40)] + [finding(f"w{i}") for i in range(40)]
         for f in findings:
             f["description"] = "Long words. " * 120
         journeys = [{**JOURNEYS[0], "id": f"J{i}", "title": f"Flow {i} " + "x" * 300} for i in range(60)]
-        if diagram is None:
-            return build(Path(tmp), findings=findings, journeys=journeys, **kw)
-        with mock.patch.object(rc, "render_mermaid", return_value=(diagram, {})):
-            return build(Path(tmp), findings=findings, journeys=journeys, **kw)
-
-    def test_a_long_review_is_shortened_to_fit_and_says_where_the_rest_is(self):
         with tempfile.TemporaryDirectory() as tmp:
-            body = self._long(tmp)
+            body = build(Path(tmp), findings=findings, journeys=journeys)
         self.assertLessEqual(len(body), rc.MAX_BODY)
         self.assertIn("**40 risks to resolve** · 40 warnings to confirm · 60 flows", body)
-        self.assertIn("…and 30 more risks [in CodeBoarding](", body)
-        self.assertIn("utm_content=more_risks", body)
-        self.assertIn("[57 more flows in CodeBoarding](", body)
+        self.assertIn("[Read more in CodeBoarding →](https://app.codeboarding.org/owner/repo/pull/605?utm_", body)
+        self.assertGreater(body.count("[!CAUTION]"), 0)
+        self.assertEqual(body.count("[!CAUTION]"), body.count("**Ask:**"))
         self.assertIn("```mermaid", body)
-        self.assertEqual(len(history_of(body)["findings"]), 80)
-        self.assertIn(" risks=40 warnings=40 flows=60 push=1 -->", body)
+        self.assertIn(" risks=40 warnings=40 flows=60 -->", body)
 
-    def test_a_diagram_too_large_to_fit_beside_the_findings_gives_way_to_a_link(self):
-        diagram = "```mermaid\ngraph LR\n" + "    A --> B\n" * 4000 + "```"
+    def test_a_single_oversized_finding_is_omitted_without_cutting_the_footer(self):
+        risk = {**finding("large", kind="risk"), "description": "x" * 70000}
         with tempfile.TemporaryDirectory() as tmp:
-            body = self._long(tmp, diagram=diagram)
+            body = build(Path(tmp), findings=[risk])
         self.assertLessEqual(len(body), rc.MAX_BODY)
-        self.assertNotIn("```mermaid", body)
-        self.assertIn("The diagram is too large for this comment: [see it in CodeBoarding](", body)
+        self.assertNotIn("[!CAUTION]", body)
+        self.assertIn("Read more in CodeBoarding", body)
+        self.assertIn(" risks=1 warnings=0 flows=1 -->", body)
 
     def test_a_diagram_the_risk_marks_push_past_the_limit_is_drawn_without_them(self):
         def render(diff, direction, render_depth, risky=frozenset()):
@@ -397,71 +313,6 @@ class LengthTests(unittest.TestCase):
             body = build(Path(tmp), findings=[finding("r", kind="risk", component="1")])
         self.assertIn("A --> B", body)
         self.assertNotIn("⚠ marks where a risk starts", body)
-
-
-class _Response(io.BytesIO):
-    def __init__(self, payload, link=""):
-        super().__init__(json.dumps(payload).encode())
-        self.headers = {"Link": link}
-
-
-ENV = {"GITHUB_REPOSITORY": "owner/repo", "PR_NUMBER": "605", "COMMENT_HEADER": "cb", "GITHUB_TOKEN": "t"}
-MARKER = "<!-- Sticky Pull Request Commentcb -->"
-
-
-class CommentReadTests(unittest.TestCase):
-    def test_the_bots_first_comment_is_read_across_pages(self):
-        line = rc.history_line({"push": 4, "head": "a", "findings": [], "flows": []})
-        pages = {
-            "first": ([{"user": {"type": "User"}, "body": f"quoting {MARKER}"}], '<https://api/next>; rel="next"'),
-            "https://api/next": (
-                [
-                    {"user": {"type": "Bot"}, "body": f"{line}\n{MARKER}"},
-                    {"user": {"type": "Bot"}, "body": f"duplicate {MARKER}"},
-                ],
-                "",
-            ),
-        }
-        with mock.patch.object(rc, "_get", side_effect=lambda env, url: pages[url if url in pages else "first"]):
-            self.assertEqual(rc.read_comment_history(ENV)["push"], 4)
-
-    def test_a_passing_api_error_is_retried(self):
-        error = urllib.error.HTTPError("u", 502, "bad gateway", {}, None)
-        calls = [error, error, _Response([])]
-
-        def urlopen(request, timeout):
-            item = calls.pop(0)
-            if isinstance(item, Exception):
-                raise item
-            return item
-
-        with mock.patch("urllib.request.urlopen", side_effect=urlopen), mock.patch("time.sleep") as sleep:
-            self.assertEqual(rc._get(ENV, "https://api/x"), ([], ""))
-        self.assertEqual([c.args[0] for c in sleep.call_args_list], [2, 5])
-
-    def test_an_unreadable_comment_is_left_alone_until_the_final_comment_reads_it_again(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "out"
-            env = {**ENV, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
-            with mock.patch.object(rc, "_get", side_effect=urllib.error.URLError("down")), mock.patch("time.sleep"):
-                rc.history_command(env)
-            self.assertIn("unreadable=true\nkeep=true\n", output.read_text())
-            earlier = rc.history_line({"push": 2, "head": "a" * 40, "findings": [], "flows": []})
-            with mock.patch.object(rc, "_sticky_body", return_value=f"{earlier}\n{MARKER}"):
-                body = build(Path(tmp), findings=[], HISTORY_UNREADABLE="true", **ENV)
-        self.assertEqual(history_of(body)["push"], 3)
-
-    def test_a_rerun_of_a_commit_the_pull_request_moved_past_writes_nothing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "out"
-            env = {**ENV, "HEAD_SHA": "a" * 40, "RUNNER_TEMP": tmp, "GITHUB_OUTPUT": str(output)}
-            with mock.patch.object(rc, "_get", return_value=({"head": {"sha": "b" * 40}}, "")):
-                rc.history_command(env)
-            self.assertEqual(output.read_text(), "block=\nstale=true\nunreadable=false\nkeep=true\n")
-            with mock.patch.object(rc, "_get", return_value=({"head": {"sha": "a" * 40}}, "")):
-                self.assertFalse(rc.is_stale(env))
-            with mock.patch.object(rc, "_get", side_effect=urllib.error.URLError("down")):
-                self.assertFalse(rc.is_stale(env))
 
 
 class ProgressScriptTests(unittest.TestCase):
@@ -494,11 +345,11 @@ class ProgressScriptTests(unittest.TestCase):
         )
         return log.read_text() if log.exists() else ""
 
-    def test_it_edits_the_bots_first_comment_and_carries_the_history(self):
+    def test_it_edits_the_bots_first_comment_and_keeps_the_marker(self):
         with tempfile.TemporaryDirectory() as tmp:
-            log = self._run(tmp, HISTORY_BLOCK="<!-- codeboarding-history: {} -->")
+            log = self._run(tmp)
         self.assertIn("-X PATCH repos/owner/repo/issues/comments/7 -f body=", log)
-        self.assertIn("<!-- codeboarding-history: {} -->\n<!-- Sticky Pull Request Commentcb -->", log)
+        self.assertIn("<!-- Sticky Pull Request Commentcb -->", log)
 
     def test_it_leaves_the_comment_alone_when_asked_to_keep_it(self):
         with tempfile.TemporaryDirectory() as tmp:
