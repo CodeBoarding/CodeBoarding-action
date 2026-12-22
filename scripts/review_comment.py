@@ -136,14 +136,14 @@ def commit_ref(env: dict, sha: str) -> str:
     return f"[`{sha[:7]}`]({server}/{env['GITHUB_REPOSITORY']}/pull/{env['PR_NUMBER']}/commits/{sha})"
 
 
-def finding_block(env: dict, finding: dict) -> str:
+def finding_block(env: dict, finding: dict, new: bool = False) -> str:
     risk = finding.get("kind") == "risk"
     link = finding_link(env, finding, "risk" if risk else "warning")
     title = f"[**{one_line(finding.get('title'))}**]({link})"
     check = one_line(finding.get("check")) + line_ref(env, finding)
     if risk:
         return f"> [!CAUTION]\n> {title}\n> {one_line(finding.get('description'))}\n>\n> **Ask:** {check}"
-    return f"- {title}  \n  {check}"
+    return f"- {'🆕 ' if new else ''}{title}  \n  {check}"
 
 
 def flow_path(journey: dict, names: dict) -> str:
@@ -327,10 +327,18 @@ def build(env: dict) -> str:
             caption += " · ⚠ marks where a risk starts"
         blocks.append(f"<sub>{caption}</sub>\n\n{diagram}")
     blocks.extend(finding_block(env, risk) for risk in risks)
+    previous = _load(env.get("PREVIOUS_WARNINGS", ""))
     for index, warning in enumerate(warnings):
         heading = "**Confirm before merge**\n\n" if index == 0 else ""
-        blocks.append(heading + finding_block(env, warning))
+        new = isinstance(previous, dict) and warning["id"] not in previous
+        blocks.append(heading + finding_block(env, warning, new))
     blocks.extend(flow_section(env, journeys, findings, component_names(diff.get("components"))))
+    if previous and isinstance(previous, dict) and review and review["status"] == "ok":
+        active = {f["id"] for f in findings}
+        gone = [f"- ~~{one_line(title)}~~" for fid, title in previous.items() if fid not in active]
+        if gone:
+            summary = f"<details><summary>Resolved warnings ({len(gone)})</summary>"
+            blocks.append(summary + "\n\n" + "\n".join(gone) + "\n\n</details>")
 
     footer = [f"Reviewed {commit_ref(env, head)}"] if head else []
     footer.append("React 👍 or 👎 to tell us if this helped")

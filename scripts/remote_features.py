@@ -7,8 +7,8 @@ from it: review_guide.json, the guide without `flowReview`, and warnings.json, t
 repository, pull request and head it describes (see save_guide). The request, exactly as sent, is stored
 as closed/bundle.json.xz, so a guide can be generated again from the same inputs.
 
-This pull request's warmstart pointer (GUIDE_STATE) keeps two things from earlier pushes, each on its
-own: the latest guide and the latest complete review or nonempty partial review.
+This pull request's warmstart pointer (GUIDE_STATE) keeps the latest guide and the latest complete
+review or nonempty partial review. Only the sticky comment uses the separate map of warning titles.
 The request sends them independently, each with the diff
 from the commit it was made for: the guide as `previous`, so the service can repair the journeys, and
 the review as `previousWarnings`, so findings keep their IDs. Each is sent only when it answers for this
@@ -666,6 +666,25 @@ def _usable(path: Path, ctx: dict) -> dict | None:
     return data if (source.get("repo"), source["pr"]) == (ctx["repo"], ctx["pr"]) else None
 
 
+def _warning_titles(review: dict) -> dict:
+    return {
+        f["id"]: f["title"]
+        for f in review["findings"] + review.get("carried", [])
+        if f.get("kind") != "risk" and isinstance(f.get("title"), str) and f["title"]
+    }
+
+
+def _seen_warnings(state: Path, saved: dict) -> dict:
+    try:
+        seen = json.loads((state / "seen-warnings.json").read_text())
+        if isinstance(seen, dict) and all(isinstance(title, str) for title in seen.values()):
+            return seen
+    except (OSError, ValueError):
+        pass
+    # Older pointers contain only the last review.
+    return _warning_titles(saved)
+
+
 def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
     stage = Path(env["STAGE_DIR"])
     metadata = stage / "head/metadata.json"
@@ -676,18 +695,26 @@ def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
     pointer = stage / "pointer"
     pointer.mkdir(exist_ok=True)
     shutil.copyfile(metadata, pointer / "metadata.json")
+    state = Path(env["GUIDE_STATE"])
     for name in (GUIDE_NAME, WARNINGS_NAME):
         current = _usable(artifact / name, ctx)
+        saved = _usable(state / name, ctx)
         if not current or current["headSha"] != ctx["head"]:
-            current = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
-        elif name == WARNINGS_NAME and current["status"] == "partial" and env.get("FRESH_ANALYSIS") != "true":
-            saved = _usable(Path(env["GUIDE_STATE"]) / name, ctx)
-            if saved and _is_ancestor(env, saved["headSha"], ctx["head"]):
-                # Keep one review's worth of omitted IDs, newest first, outside the published findings.
-                seen = {f["id"] for f in current["findings"]}
-                omitted = [f for f in saved["findings"] + saved.get("carried", []) if f["id"] not in seen]
-                if omitted:
-                    current["carried"] = omitted[:MAX_CARRIED_FINDINGS]
+            current = saved
+            if name == WARNINGS_NAME and saved:
+                (pointer / "seen-warnings.json").write_text(json.dumps(_seen_warnings(state, saved)))
+        elif name == WARNINGS_NAME:
+            titles = {}
+            if saved and env.get("FRESH_ANALYSIS") != "true" and _is_ancestor(env, saved["headSha"], ctx["head"]):
+                titles = _seen_warnings(state, saved)
+                (stage / "previous-warnings.json").write_text(json.dumps(titles))
+                if current["status"] == "partial":
+                    # Keep one review's worth of omitted IDs, newest first, outside the published findings.
+                    seen = {f["id"] for f in current["findings"]}
+                    omitted = [f for f in saved["findings"] + saved.get("carried", []) if f["id"] not in seen]
+                    if omitted:
+                        current["carried"] = omitted[:MAX_CARRIED_FINDINGS]
+            (pointer / "seen-warnings.json").write_text(json.dumps(titles | _warning_titles(current)))
         if current:
             (pointer / name).write_text(json.dumps(current))
         else:

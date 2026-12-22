@@ -819,6 +819,43 @@ class PushChainTests(unittest.TestCase):
         files = {p.name: json.loads(p.read_text()) for p in artifact.glob("*.json")}
         return body, files, {k: json.loads(v) for k, v in self.pointer.items()}
 
+    def test_comment_remembers_warning_titles_without_sending_them_to_the_service(self):
+        from scripts.review_comment import build
+
+        def comment(n):
+            run = self.root / f"run{n}"
+            return build(
+                {
+                    "GITHUB_REPOSITORY": "o/r",
+                    "PR_NUMBER": "7",
+                    "ARTIFACT_DIR": str(run / "artifact"),
+                    "PREVIOUS_WARNINGS": str(run / "out/previous-warnings.json"),
+                }
+            )
+
+        a = {"id": "a", "kind": "warning", "title": "First"}
+        b = {"id": "b", "kind": "warning", "title": "Second"}
+        ok = {"status": "ok", "issues": []}
+        self.push(0, {**ok, "findings": [a]})
+        self.assertNotIn("🆕", comment(0))
+        del self.pointer["seen-warnings.json"]  # Upgrade from an older action.
+        self.push(1, {"status": "partial", "issues": ["incomplete_diff"], "findings": [b]})
+        self.assertIn("🆕 [**Second**]", comment(1))
+        self.assertNotIn("Resolved", comment(1))
+        _, files, pointer = self.push(2, {**ok, "findings": []})
+        self.assertEqual(pointer["seen-warnings.json"], {"a": "First", "b": "Second"})
+        self.assertNotIn("seen-warnings.json", files)
+        self.assertIn("- ~~First~~\n- ~~Second~~", comment(2))
+        body, _, pointer = self.push(3, {**ok, "findings": [{**a, "title": "Updated"}]})
+        self.assertEqual(body["previousWarnings"]["warnings"], files["warnings.json"])
+        self.assertEqual(pointer["seen-warnings.json"], {"a": "Updated", "b": "Second"})
+        latest = comment(3)
+        self.assertIn("1 warning to confirm", latest)
+        self.assertIn("- [**Updated**]", latest)
+        self.assertIn("~~Second~~", latest)
+        self.assertNotIn("First", latest)
+        self.assertNotIn("🆕", latest)
+
     def test_partial_reviews_keep_omitted_ids_only_in_history_until_a_complete_review(self):
         a, b, c, d = ({"id": key} for key in "abcd")
         partial = {"status": "partial", "issues": ["incomplete_diff"]}

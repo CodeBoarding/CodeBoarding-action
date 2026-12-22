@@ -91,6 +91,19 @@ def build(tmp: Path, *, findings=None, status="ok", journeys=JOURNEYS, head="b" 
     )
 
 
+class WarningComparisonTests(unittest.TestCase):
+    def test_a_warning_that_becomes_a_risk_is_not_resolved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = Path(tmp) / "previous.json"
+            previous.write_text(json.dumps({"a": "Now a risk", "b": "Check @team </details>"}))
+            body = build(Path(tmp), findings=[finding("a", "risk"), finding("c")], PREVIOUS_WARNINGS=str(previous))
+        self.assertIn("Resolved warnings (1)", body)
+        self.assertIn("~~Check `@team` &lt;/details&gt;~~", body)
+        self.assertNotIn("Now a risk", body)
+        self.assertIn("🆕 [**Title of c**]", body)
+        self.assertIn(" risks=1 warnings=1 flows=1", body)
+
+
 class WebPlatformContractTests(unittest.TestCase):
     def test_heading_status_and_summary_line_as_the_web_platform_reads_them(self):
         with tempfile.TemporaryDirectory() as tmp:

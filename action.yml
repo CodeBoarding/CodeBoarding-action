@@ -880,6 +880,7 @@ runs:
       env:
         DIFF: ${{ steps.review_render.outputs.diff_json }}
         ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
+        PREVIOUS_WARNINGS: ${{ runner.temp }}/cb-state/${{ github.action }}/out/previous-warnings.json
         GUIDE_ENABLED: ${{ inputs.review_guide_url != '' }}
         N_CHANGED: ${{ steps.review_render.outputs.n_changed }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
