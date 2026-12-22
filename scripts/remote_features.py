@@ -95,6 +95,7 @@ PROVIDER_HOSTS = {
     "openrouter": "openrouter.ai",
     "openai": "api.openai.com",
     "google": "generativelanguage.googleapis.com",
+    "anthropic": "api.anthropic.com",
     "cerebras": "api.cerebras.ai",
     "deepseek": "api.deepseek.com",
     "glm": "open.bigmodel.cn",
@@ -750,8 +751,8 @@ def keep_bundle(artifact: Path, data: bytes | None) -> None:
 def save_guide(artifact: Path, guide: dict) -> None:
     """The service's guide as two files in the review artifact: review_guide.json, the guide without its
     Flow review, and warnings.json, that review with the repository, pull request and head it describes:
-    `{repo, pr, headSha, status, issues, findings}`. A guide without a Flow review writes no
-    warnings.json: the change was not reviewed."""
+    `{repo, pr, headSha, status, issues, findings}`, plus `checks` when the service challenged the
+    findings. A guide without a Flow review writes no warnings.json: the change was not reviewed."""
     review = guide.get("flowReview")
     guide = {key: value for key, value in guide.items() if key != "flowReview"}
     (artifact / GUIDE_NAME).write_text(json.dumps(guide, ensure_ascii=False, indent=1))
@@ -770,6 +771,9 @@ def save_guide(artifact: Path, guide: dict) -> None:
         "issues": review.get("issues"),
         "findings": review.get("findings"),
     }
+    # An own-key run's challenge: unsupported or failed checks must stay visible next to the findings.
+    if isinstance(review.get("checks"), dict):
+        warnings["checks"] = review["checks"]
     (artifact / WARNINGS_NAME).write_text(json.dumps(warnings, ensure_ascii=False, indent=1))
     findings = warnings["findings"] if isinstance(warnings["findings"], list) else []
     if warnings["status"] == "ok":

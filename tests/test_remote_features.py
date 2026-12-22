@@ -427,7 +427,7 @@ class CredentialTests(unittest.TestCase):
             {"LLM": "litellm", "LITELLM_API_KEY": "k"},
             {"LLM": "ollama", "OLLAMA_API_KEY": "k", "OLLAMA_BASE_URL": "http://10.0.0.5:11434"},
             {"LLM": "openai", "OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "https://gateway.corp/v1"},
-            {"LLM": "anthropic", "ANTHROPIC_API_KEY": "k"},
+            {"LLM": "anthropic", "ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway.corp"},
             {"LLM": "aws_bedrock", "AWS_BEDROCK_API_KEY": "k"},
             {"LLM": "ollama", "OLLAMA_API_KEY": "k"},
             {"LLM": "openai"},
@@ -499,6 +499,15 @@ class EndpointTests(_ServiceCase):
             (
                 {**FLOW_REVIEW, "status": "partial", "issues": ["incomplete_diff"]},
                 "::notice::Flow review partial (incomplete_diff): 1 findings",
+            ),
+            (
+                {
+                    **FLOW_REVIEW,
+                    "status": "partial",
+                    "issues": ["challenge_failed"],
+                    "checks": {"challenge": {"status": "failed", "provider": "google", "calibrated": False}},
+                },
+                "::notice::Flow review partial (challenge_failed): 1 findings",
             ),
             (
                 {"status": "unchecked", "issues": ["review_failed"], "findings": []},

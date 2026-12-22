@@ -181,9 +181,12 @@ tier name.
 
 The review guide is the exception to "directly": its code runs on CodeBoarding's service,
 so your key travels with that request, is used for that run and is neither stored nor logged.
-A provider the service cannot call, such as a custom base URL, LiteLLM, Anthropic, Bedrock or Ollama,
-keeps its key on the runner: no guide is requested, and the run never falls back to
-CodeBoarding's model.
+The service calls OpenAI, Google Gemini and Anthropic at their public APIs, and the other fixed
+hosts in `scripts/remote_features.py`. It keeps every guide call, including the challenge of each
+finding, inside your provider: Gemini Decisions for `google`, OpenAI Decisions (GPT-6 Luna) for
+`openai`, and Claude Haiku structured output for `anthropic`. A provider the service cannot call,
+such as a custom base URL, Azure OpenAI, Vertex AI, LiteLLM, Bedrock or Ollama, keeps its key on the
+runner: no guide is requested, and the run never falls back to CodeBoarding's model.
 
 The action calls `POST /v1/review-guide` on the `review_guide_url` base URL with the
 analysis of both commits, the pull request and its changed files. The service answers with the
