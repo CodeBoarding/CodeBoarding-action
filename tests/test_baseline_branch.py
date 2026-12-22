@@ -110,15 +110,8 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
                 ".codeboarding/analysis.json",
                 ".codeboarding/fingerprint.json",
                 ".codeboarding/static_analysis.pkl",
-                ".codeboarding/source.json",
             },
         )
-        source = json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/source.json"))
-        self.assertEqual(source["schema"], 1)
-        self.assertEqual(source["synced_branch"], "main")
-        self.assertEqual(source["source_sha"], main_before)
-        self.assertEqual(set(source), {"schema", "synced_branch", "source_sha", "generated_at"})
-        self.assertRegex(source["generated_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         message = git(self.remote, "log", "-1", "--format=%B", BRANCH)
         self.assertEqual(
             message,
@@ -312,7 +305,9 @@ class BaselineBranchReadTests(unittest.TestCase):
                 json.dumps({"id": source, "metadata": {"depth_cap": 2}}), encoding="utf-8"
             )
             (board / "static_analysis.pkl").write_text("pickle", encoding="utf-8")
-            (board / "source.json").write_text(json.dumps({"schema": 1, "source_sha": source}), encoding="utf-8")
+            if source == self.shas[3]:
+                # Written by an older action version; the entry for shas[1] has none.
+                (board / "source.json").write_text(json.dumps({"schema": 1, "source_sha": source}), encoding="utf-8")
             git(work, "add", "-A")
             git(
                 work,
@@ -383,6 +378,13 @@ class BaselineBranchReadTests(unittest.TestCase):
 
         self.assertEqual(self._seeds(), [self.shas[3], "base analysis"])
         self.assertIn(f"Starting from the analysis of {self.shas[3][:7]} saved on {BRANCH}.", self.log)
+        self.assertFalse(Path(values["base_analysis_path"]).with_name("source.json").exists())
+
+    def test_an_entry_without_source_json_is_restored(self) -> None:
+        values = self._analyze(REVIEW_BASE_SHA=self.shas[1])
+
+        self.assertEqual(self._seeds()[0], self.shas[1])
+        self.assertIn(f"Starting from the analysis of {self.shas[1][:7]} saved on {BRANCH}.", self.log)
         self.assertFalse(Path(values["base_analysis_path"]).with_name("source.json").exists())
 
     def test_a_branch_that_cannot_be_read_fails_and_the_review_comment_says_why(self) -> None:
