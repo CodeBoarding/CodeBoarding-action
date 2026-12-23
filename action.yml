@@ -355,10 +355,26 @@ runs:
         CB_IN_VERCEL_BASE_URL: ${{ inputs.vercel_base_url }}
       run: "$GITHUB_ACTION_PATH/scripts/action/verify-credentials.sh"
 
+    - name: Check the review head
+      id: review_head
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.guard.outputs.pr_number != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
+        HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: |
+        # A rerun of an older commit must not replace the current review.
+        current=$(gh api --hostname "${GITHUB_SERVER_URL#*://}" "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')
+        if [[ -n "$current" && "$current" != "$HEAD_SHA" ]]; then
+          echo 'stale=true' >> "$GITHUB_OUTPUT"
+        fi
+
     # Said in the pull request, not only in the Actions tab, because the person who has
     # to add the secret is the one reading the pull request.
     - name: Report LLM configuration failure
-      if: steps.guard.outputs.skip != 'true' && steps.llm.outputs.error != '' && steps.guard.outputs.mode == 'review' && steps.guard.outputs.pr_number != ''
+      if: steps.guard.outputs.skip != 'true' && steps.llm.outputs.error != '' && steps.guard.outputs.mode == 'review' && steps.guard.outputs.pr_number != '' && steps.review_head.outputs.stale != 'true'
       continue-on-error: true
       uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
       with:
@@ -366,7 +382,7 @@ runs:
         number: ${{ steps.guard.outputs.pr_number }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         message: |
-          ### CodeBoarding review - not configured
+          ### <img src="https://app.codeboarding.org/icon.svg" width="20" height="20" align="top" alt=""> CodeBoarding review - not configured
 
           ${{ steps.llm.outputs.details }}
 
@@ -408,7 +424,7 @@ runs:
       run: "$GITHUB_ACTION_PATH/scripts/action/check-analysis-branch.sh"
 
     - name: Update review progress
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.review_head.outputs.stale != 'true'
       continue-on-error: true
       uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
       with:
@@ -416,7 +432,7 @@ runs:
         number: ${{ steps.guard.outputs.pr_number }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         message: |
-          ### CodeBoarding review · analyzing…
+          ### <img src="https://app.codeboarding.org/icon.svg" width="20" height="20" align="top" alt=""> CodeBoarding review · analyzing…
 
           ⏳ CodeBoarding is analyzing this pull request's architecture changes.
 
@@ -590,6 +606,7 @@ runs:
         FRESH_ANALYSIS: ${{ inputs.fresh_analysis }}
         # For the progress comment while a base is built from scratch.
         PROGRESS_HEADER: ${{ steps.guard.outputs.comment_id }}
+        KEEP_COMMENT: ${{ steps.review_head.outputs.stale }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         BASE_REF: ${{ steps.guard.outputs.base_ref }}
         REPOSITORY: ${{ github.repository }}
@@ -858,12 +875,14 @@ runs:
 
     - name: Build review comment
       id: review_body
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.review_head.outputs.stale != 'true'
       shell: bash
       env:
-        DIAGRAM: ${{ steps.review_render.outputs.diagram_md }}
+        DIFF: ${{ steps.review_render.outputs.diff_json }}
+        ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
+        PREVIOUS_RISKS: ${{ runner.temp }}/cb-state/${{ github.action }}/out/previous-risks.json
+        GUIDE_ENABLED: ${{ inputs.review_guide_url != '' }}
         N_CHANGED: ${{ steps.review_render.outputs.n_changed }}
-        ARTIFACT_URL: ${{ steps.upload_review_artifact_dotcom.outputs.artifact-url }}
         PR_NUMBER: ${{ steps.guard.outputs.pr_number }}
         BEHIND_BY: ${{ steps.guard.outputs.behind_by }}
         BASE_REF: ${{ steps.guard.outputs.base_ref }}
@@ -871,11 +890,11 @@ runs:
         HEAD_SHA: ${{ steps.guard.outputs.head_sha }}
         # Analysed files whose content hash differs between base and head, from the render step.
         ANALYSED_FILES_CHANGED: ${{ steps.review_render.outputs.analysed_files_changed }}
-      run: "$GITHUB_ACTION_PATH/scripts/action/build-review-comment.sh"
+      run: python3 "$GITHUB_ACTION_PATH/scripts/review_comment.py"
 
     - name: Post review comment
       id: review_comment
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.review_head.outputs.stale != 'true'
       uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
       with:
         header: ${{ steps.guard.outputs.comment_id }}
@@ -1084,7 +1103,7 @@ runs:
     # logs" posted over the top of it would send the reader hunting for what they had
     # just been told.
     - name: Post review failure
-      if: failure() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.review_comment.outcome != 'success' && steps.llm.outputs.error == ''
+      if: failure() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.review_comment.outcome != 'success' && steps.llm.outputs.error == '' && steps.review_head.outputs.stale != 'true'
       continue-on-error: true
       uses: marocchino/sticky-pull-request-comment@773744901bac0e8cbb5a0dc842800d45e9b2b405 # v2.9.4
       with:
@@ -1092,7 +1111,7 @@ runs:
         number: ${{ steps.guard.outputs.pr_number }}
         GITHUB_TOKEN: ${{ inputs.github_token }}
         message: |
-          ### CodeBoarding review · failed
+          ### <img src="https://app.codeboarding.org/icon.svg" width="20" height="20" align="top" alt=""> CodeBoarding review · failed
 
           ${{ steps.depth.outputs.failure_reason || steps.review_baseline.outputs.failure_reason || steps.review_analyze.outputs.failure_reason }}
 
