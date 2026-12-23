@@ -427,7 +427,7 @@ class CredentialTests(unittest.TestCase):
             {"LLM": "litellm", "LITELLM_API_KEY": "k"},
             {"LLM": "ollama", "OLLAMA_API_KEY": "k", "OLLAMA_BASE_URL": "http://10.0.0.5:11434"},
             {"LLM": "openai", "OPENAI_API_KEY": "k", "OPENAI_BASE_URL": "https://gateway.corp/v1"},
-            {"LLM": "anthropic", "ANTHROPIC_API_KEY": "k"},
+            {"LLM": "anthropic", "ANTHROPIC_API_KEY": "k", "ANTHROPIC_BASE_URL": "https://gateway.corp"},
             {"LLM": "aws_bedrock", "AWS_BEDROCK_API_KEY": "k"},
             {"LLM": "ollama", "OLLAMA_API_KEY": "k"},
             {"LLM": "openai"},

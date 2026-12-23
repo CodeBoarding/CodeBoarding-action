@@ -95,6 +95,7 @@ PROVIDER_HOSTS = {
     "openrouter": "openrouter.ai",
     "openai": "api.openai.com",
     "google": "generativelanguage.googleapis.com",
+    "anthropic": "api.anthropic.com",
     "cerebras": "api.cerebras.ai",
     "deepseek": "api.deepseek.com",
     "glm": "open.bigmodel.cn",
