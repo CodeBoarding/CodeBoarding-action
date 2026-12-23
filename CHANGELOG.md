@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.23.0](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.22.0...v1.23.0) (2026-12-23)
+
+
+### Features
+
+* record baseline provenance only in commit trailers ([#210](https://github.com/CodeBoarding/CodeBoarding-action/issues/210)) ([5e4092d](https://github.com/CodeBoarding/CodeBoarding-action/commit/5e4092ddbee69f5157aaeb3452233e9896472117))
+* show the current PR diagram, risks, warnings and flows in one review comment ([#208](https://github.com/CodeBoarding/CodeBoarding-action/issues/208)) ([7514fae](https://github.com/CodeBoarding/CodeBoarding-action/commit/7514faed0b2df953915ba5e2b5249670a90e97ee))
+
 ## [1.22.0](https://github.com/CodeBoarding/CodeBoarding-action/compare/v1.21.0...v1.22.0) (2026-12-17)
 
 
