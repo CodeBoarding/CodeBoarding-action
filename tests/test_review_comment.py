@@ -91,15 +91,34 @@ def build(tmp: Path, *, findings=None, status="ok", journeys=JOURNEYS, head="b" 
     )
 
 
-class WarningComparisonTests(unittest.TestCase):
-    def test_a_warning_that_becomes_a_risk_is_not_resolved(self):
+class RiskComparisonTests(unittest.TestCase):
+    def test_resolved_risks_before_three_visible_product_considerations(self):
         with tempfile.TemporaryDirectory() as tmp:
             previous = Path(tmp) / "previous.json"
-            previous.write_text(json.dumps({"a": "Now a risk", "b": "Check @team </details>"}))
-            body = build(Path(tmp), findings=[finding("a", "risk"), finding("c")], PREVIOUS_WARNINGS=str(previous))
-        self.assertIn("Resolved warnings (1)", body)
+            previous.write_text(json.dumps({str(i): f"Old {i}" for i in range(5)}))
+            findings = [finding("new", "risk")] + [finding(c) for c in "abcd"]
+            body = build(Path(tmp), findings=findings, PREVIOUS_RISKS=str(previous))
+        self.assertIn("4 product considerations · 1 flow", body)
+        risks, rest = body.split("<details><summary>Resolved risks (5)</summary>")
+        self.assertIn("> 🆕 [**Title of new**]", risks)
+        self.assertNotIn("🆕", rest)
+        resolved, products = rest.split("**Product considerations**")
+        shown, more = products.split("<details><summary>1 more product consideration</summary>")
+        self.assertEqual(shown.count("[**Title of"), 3)
+        self.assertIn("[**Title of d**]", more.split("</details>")[0])
+        self.assertIn("[4 product considerations]", more.split("**Flows this PR changes**")[1])
+        self.assertNotIn("~~", risks)
+        self.assertEqual(resolved.split("</details>")[0].count("- ~~"), 5)
+        self.assertNotIn("<details>", resolved)
+
+    def test_a_risk_still_reported_as_a_product_consideration_is_not_crossed_out(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            previous = Path(tmp) / "previous.json"
+            previous.write_text(json.dumps({"a": "Earlier risk", "b": "Check @team </details>"}))
+            body = build(Path(tmp), findings=[finding("a"), finding("c", "risk")], PREVIOUS_RISKS=str(previous))
+        self.assertIn("<details><summary>Resolved risks (1)</summary>", body)
         self.assertIn("~~Check `@team` &lt;/details&gt;~~", body)
-        self.assertNotIn("Now a risk", body)
+        self.assertNotIn("Earlier risk", body)
         self.assertIn("🆕 [**Title of c**]", body)
         self.assertIn(" risks=1 warnings=1 flows=1", body)
 
@@ -166,7 +185,13 @@ class WebPlatformContractTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             body = build(Path(tmp), status="partial", findings=[finding("a"), finding("b", kind="risk")])
         self.assertIn("partly reviewed", body)
-        order = ["```mermaid", "[!CAUTION]", "Confirm before merge", "Flows this PR changes", "Reviewed [`bbbbbbb`]"]
+        order = [
+            "```mermaid",
+            "[!CAUTION]",
+            "**Product considerations**",
+            "Flows this PR changes",
+            "Reviewed [`bbbbbbb`]",
+        ]
         self.assertEqual(sorted(order, key=body.index), order)
         self.assertNotRegex(body, r"codeboarding-history|push=|Since |Resolved|🆕|Not rechecked")
 
@@ -194,7 +219,7 @@ class FindingsTests(unittest.TestCase):
     def test_a_warning_marks_no_component(self):
         with tempfile.TemporaryDirectory() as tmp:
             body = build(Path(tmp), findings=[finding("slow-retry")])
-        self.assertIn("**Confirm before merge**", body)
+        self.assertIn("**Product considerations**", body)
         self.assertNotIn("class n_Ledger risk;", body)
 
     def test_flows_link_to_their_summary_and_count_what_touches_them(self):
@@ -288,7 +313,7 @@ class ModelTextTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             body = build(Path(tmp), findings=findings, journeys=journeys)
-        self.assertIn("1 warning to confirm · 2 flows", body)
+        self.assertIn("1 product consideration · 2 flows", body)
 
 
 class LengthTests(unittest.TestCase):
@@ -302,7 +327,7 @@ class LengthTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             body = build(Path(tmp), findings=findings, journeys=journeys)
         self.assertLessEqual(len(body), rc.MAX_BODY)
-        self.assertIn("**40 risks to resolve** · 40 warnings to confirm · 60 flows", body)
+        self.assertIn("**40 risks to resolve** · 40 product considerations · 60 flows", body)
         self.assertIn("[Read more in CodeBoarding →](https://app.codeboarding.org/owner/repo/pull/605?utm_", body)
         self.assertGreater(body.count("[!CAUTION]"), 0)
         self.assertEqual(body.count("[!CAUTION]"), body.count("**Ask:**"))

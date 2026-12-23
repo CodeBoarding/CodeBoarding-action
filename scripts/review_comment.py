@@ -22,7 +22,7 @@ PLATFORM = "https://app.codeboarding.org"
 # Every heading the Action writes leads with the logo; the web platform's patterns allow it.
 LOGO = f'<img src="{PLATFORM}/icon.svg" width="20" height="20" align="top" alt="">'
 UTM = {"utm_source": "github", "utm_medium": "pr_comment", "utm_campaign": "gh_action"}
-SHOWN_FLOWS = 3
+SHOWN_PER_SECTION = 3
 # GitHub refuses a comment body over 65,536 characters, and the posting step would then fail the
 # run. The comment is fitted under this, leaving room for the marker the posting action adds.
 MAX_BODY = 60_000
@@ -142,8 +142,10 @@ def finding_block(env: dict, finding: dict, new: bool = False) -> str:
     title = f"[**{one_line(finding.get('title'))}**]({link})"
     check = one_line(finding.get("check")) + line_ref(env, finding)
     if risk:
+        if new:
+            title = "🆕 " + title
         return f"> [!CAUTION]\n> {title}\n> {one_line(finding.get('description'))}\n>\n> **Ask:** {check}"
-    return f"- {'🆕 ' if new else ''}{title}  \n  {check}"
+    return f"- {title}  \n  {check}"
 
 
 def flow_path(journey: dict, names: dict) -> str:
@@ -191,7 +193,8 @@ def flow_line(env: dict, journey: dict, findings: list, names: dict, full: bool)
     if risks:
         marks.append(f"[⚠ {plural(len(risks), 'risk')}]({finding_link(env, risks[0], 'flow_risk')})")
     if warnings:
-        marks.append(f"[{plural(len(warnings), 'warning')}]({finding_link(env, warnings[0], 'flow_warning')})")
+        count = plural(len(warnings), "product consideration")
+        marks.append(f"[{count}]({finding_link(env, warnings[0], 'flow_warning')})")
     kind = journey.get("kind")
     kind_word = KIND_WORDS.get(kind, one_line(kind)) if kind != "flow" else ""
     steps = len(journey.get("steps") or [])
@@ -208,11 +211,24 @@ def flow_line(env: dict, journey: dict, findings: list, names: dict, full: bool)
     return line
 
 
+def dropdown(summary: str, lines: list[str]) -> str:
+    details = "\n".join(lines)
+    return f"<details><summary>{summary}</summary>\n\n{details}\n\n</details>"
+
+
+def folded_section(heading: str, item: str, lines: list[str]) -> list[str]:
+    if not lines:
+        return []
+    shown, rest = lines[:SHOWN_PER_SECTION], lines[SHOWN_PER_SECTION:]
+    shown[0] = f"**{heading}**\n\n" + shown[0]
+    if rest:
+        shown.append(dropdown(plural(len(rest), f"more {item}"), rest))
+    return shown
+
+
 def flow_section(env: dict, journeys: list, findings: list, names: dict) -> list:
     """The flows with the most to look at first: risks, then warnings, then flows before tests,
     configuration and the like. The first few in full; the rest folded, one line each."""
-    if not journeys:
-        return []
 
     def weight(item):
         index, journey = item
@@ -221,13 +237,8 @@ def flow_section(env: dict, journeys: list, findings: list, names: dict) -> list
         return (-risks, -(len(hits) - risks), journey.get("kind") != "flow", index)
 
     ranked = [j for _, j in sorted(enumerate(journeys), key=weight)]
-    lines = [flow_line(env, j, findings, names, True) for j in ranked[:SHOWN_FLOWS]]
-    lines[0] = "**Flows this PR changes**\n\n" + lines[0]
-    rest = ranked[SHOWN_FLOWS:]
-    if rest:
-        details = "\n".join(flow_line(env, j, findings, names, False) for j in rest)
-        lines.append(f"<details><summary>{plural(len(rest), 'more flow')}</summary>\n\n{details}\n\n</details>")
-    return lines
+    lines = [flow_line(env, j, findings, names, i < SHOWN_PER_SECTION) for i, j in enumerate(ranked)]
+    return folded_section("Flows this PR changes", "flow", lines)
 
 
 def component_names(components: list, names: dict | None = None) -> dict:
@@ -277,7 +288,7 @@ def build(env: dict) -> str:
     if risks:
         verdict.append(f"**{plural(len(risks), 'risk')} to resolve**")
     if warnings:
-        verdict.append(plural(len(warnings), "warning") + " to confirm")
+        verdict.append(plural(len(warnings), "product consideration"))
     if review is None or review["status"] == "unchecked":
         verdict.append("not checked for risks")
     elif review["status"] == "partial":
@@ -326,19 +337,18 @@ def build(env: dict) -> str:
         if marked:
             caption += " · ⚠ marks where a risk starts"
         blocks.append(f"<sub>{caption}</sub>\n\n{diagram}")
-    blocks.extend(finding_block(env, risk) for risk in risks)
-    previous = _load(env.get("PREVIOUS_WARNINGS", ""))
-    for index, warning in enumerate(warnings):
-        heading = "**Confirm before merge**\n\n" if index == 0 else ""
-        new = isinstance(previous, dict) and warning["id"] not in previous
-        blocks.append(heading + finding_block(env, warning, new))
-    blocks.extend(flow_section(env, journeys, findings, component_names(diff.get("components"))))
-    if previous and isinstance(previous, dict) and review and review["status"] == "ok":
+    previous = _load(env.get("PREVIOUS_RISKS", ""))
+    for risk in risks:
+        new = isinstance(previous, dict) and risk["id"] not in previous
+        blocks.append(finding_block(env, risk, new=new))
+    if isinstance(previous, dict) and review and review["status"] == "ok":
         active = {f["id"] for f in findings}
         gone = [f"- ~~{one_line(title)}~~" for fid, title in previous.items() if fid not in active]
         if gone:
-            summary = f"<details><summary>Resolved warnings ({len(gone)})</summary>"
-            blocks.append(summary + "\n\n" + "\n".join(gone) + "\n\n</details>")
+            blocks.append(dropdown(f"Resolved risks ({len(gone)})", gone))
+    lines = [finding_block(env, w) for w in warnings]
+    blocks.extend(folded_section("Product considerations", "product consideration", lines))
+    blocks.extend(flow_section(env, journeys, findings, component_names(diff.get("components"))))
 
     footer = [f"Reviewed {commit_ref(env, head)}"] if head else []
     footer.append("React 👍 or 👎 to tell us if this helped")

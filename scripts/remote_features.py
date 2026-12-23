@@ -8,7 +8,7 @@ repository, pull request and head it describes (see save_guide). The request, ex
 as closed/bundle.json.xz, so a guide can be generated again from the same inputs.
 
 This pull request's warmstart pointer (GUIDE_STATE) keeps the latest guide and the latest complete
-review or nonempty partial review. Only the sticky comment uses the separate map of warning titles.
+review or nonempty partial review. Only the sticky comment uses the separate map of risk titles.
 The request sends them independently, each with the diff
 from the commit it was made for: the guide as `previous`, so the service can repair the journeys, and
 the review as `previousWarnings`, so findings keep their IDs. Each is sent only when it answers for this
@@ -666,23 +666,23 @@ def _usable(path: Path, ctx: dict) -> dict | None:
     return data if (source.get("repo"), source["pr"]) == (ctx["repo"], ctx["pr"]) else None
 
 
-def _warning_titles(review: dict) -> dict:
+def _risk_titles(review: dict) -> dict:
     return {
         f["id"]: f["title"]
         for f in review["findings"] + review.get("carried", [])
-        if f.get("kind") != "risk" and isinstance(f.get("title"), str) and f["title"]
+        if f.get("kind") == "risk" and isinstance(f.get("title"), str) and f["title"]
     }
 
 
-def _seen_warnings(state: Path, saved: dict) -> dict:
+def _seen_risks(state: Path, saved: dict) -> dict:
     try:
-        seen = json.loads((state / "seen-warnings.json").read_text())
+        seen = json.loads((state / "seen-risks.json").read_text())
         if isinstance(seen, dict) and all(isinstance(title, str) for title in seen.values()):
             return seen
     except (OSError, ValueError):
         pass
     # Older pointers contain only the last review.
-    return _warning_titles(saved)
+    return _risk_titles(saved)
 
 
 def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
@@ -702,19 +702,19 @@ def _stage_pointer(ctx: dict, env: dict, artifact: Path) -> None:
         if not current or current["headSha"] != ctx["head"]:
             current = saved
             if name == WARNINGS_NAME and saved:
-                (pointer / "seen-warnings.json").write_text(json.dumps(_seen_warnings(state, saved)))
+                (pointer / "seen-risks.json").write_text(json.dumps(_seen_risks(state, saved)))
         elif name == WARNINGS_NAME:
             titles = {}
             if saved and env.get("FRESH_ANALYSIS") != "true" and _is_ancestor(env, saved["headSha"], ctx["head"]):
-                titles = _seen_warnings(state, saved)
-                (stage / "previous-warnings.json").write_text(json.dumps(titles))
+                titles = _seen_risks(state, saved)
+                (stage / "previous-risks.json").write_text(json.dumps(titles))
                 if current["status"] == "partial":
                     # Keep one review's worth of omitted IDs, newest first, outside the published findings.
                     seen = {f["id"] for f in current["findings"]}
                     omitted = [f for f in saved["findings"] + saved.get("carried", []) if f["id"] not in seen]
                     if omitted:
                         current["carried"] = omitted[:MAX_CARRIED_FINDINGS]
-            (pointer / "seen-warnings.json").write_text(json.dumps(titles | _warning_titles(current)))
+            (pointer / "seen-risks.json").write_text(json.dumps(titles | _risk_titles(current)))
         if current:
             (pointer / name).write_text(json.dumps(current))
         else:
