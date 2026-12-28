@@ -1069,7 +1069,7 @@ runs:
     # The head and preview steps remove the credentials themselves; this covers a run that
     # failed before them, and a setup PR's run, which keeps them for its previews.
     - name: Remove analysis credentials
-      if: always() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
+      if: always() && steps.guard.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/action/clear-auth.sh"'
 

@@ -48,18 +48,26 @@ work="$RUNNER_TEMP/codeboarding-interface"
 rm -rf "$work"
 mkdir -p "$work" "$ARTIFACT_DIR/closed"
 baseline_index "$REPOSITORY"
-# The merge base's own entry, else the newest of the base branch, whichever side of the merge base it is on.
-entry="$(awk -v sha="$MERGE_BASE_SHA" -v branch="$BASE_REF" \
-  '$2 == sha {print $1; found = 1; exit} $3 == branch && !newest {newest = $1} END {if (!found) print newest}' "$BASELINE_INDEX")"
-if [ -z "$entry" ] || ! fetch_commit "$REPOSITORY" "$entry" ||
-  ! git -C "$CHECKOUT_DIR" show "$entry:.codeboarding/interface.json" > "$work/last.json" 2>/dev/null; then
+# The merge base's own list, else the newest of the base branch, else the newest of any: a list can be
+# updated from any commit, whichever side of the merge base it is on.
+last=""
+while read -r entry; do
+  if fetch_commit "$REPOSITORY" "$entry" &&
+    git -C "$CHECKOUT_DIR" show "$entry:.codeboarding/interface.json" > "$work/last.json" 2>/dev/null; then
+    last="$work/last.json"
+    break
+  fi
+done < <(awk -v sha="$MERGE_BASE_SHA" -v branch="$BASE_REF" \
+  '$2 == sha && !own {own = $1} $3 == branch && !newest {newest = $1} !any {any = $1}
+   END {n = split(own " " newest " " any, e, " "); for (i = 1; i <= n; i++) if (!seen[e[i]]++) print e[i]}' "$BASELINE_INDEX")
+if [ -z "$last" ]; then
   echo "::notice::No sync has listed what this repository offers and uses yet, so this review does not say what it changes for other repositories."
   exit 0
 fi
 fetch_commit "$REPOSITORY" "$MERGE_BASE_SHA"
 git -C "$CHECKOUT_DIR" worktree add -q --force --detach "$work/base" "$MERGE_BASE_SHA"
 trap 'git -C "$CHECKOUT_DIR" worktree remove --force "$work/base"' EXIT
-if list "$work/base" "$work/base.json" "$work/last.json" --update-only &&
+if list "$work/base" "$work/base.json" "$last" --update-only &&
   list "$CHECKOUT_DIR" "$work/head.json" "$work/base.json" --update-only; then
   cp "$work/base.json" "$ARTIFACT_DIR/closed/interface.base.json"
   cp "$work/head.json" "$ARTIFACT_DIR/closed/interface.json"

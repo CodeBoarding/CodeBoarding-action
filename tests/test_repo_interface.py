@@ -61,7 +61,13 @@ class Scripted:
         if tools == [lister.Survey]:
             page = messages[1].content
             numbers = [int(n) for n, name in re.findall(r"^(\d+)\. \S+ (\S+),", page, re.M) if name in self.rows]
-            return say({"rows": [*numbers, 9999], "shared": list(self.shared), "whole": list(self.whole)})
+            return say(
+                {
+                    "rows": [*numbers, 9999],
+                    "shared": list(self.shared),
+                    "whole": list(self.whole),
+                }
+            )
         if tools != [lister.Entries]:
             return say()
         text = messages[1][1]
@@ -86,7 +92,13 @@ class Scripted:
                 )
             elif found := re.search(r'^(\d+):\s+"(dep-\w+)"', line):
                 entries.append(
-                    {"role": "uses", "kind": "package", "key": f"npm:{found[2]}", "file": file, "line": int(found[1])}
+                    {
+                        "role": "uses",
+                        "kind": "package",
+                        "key": f"npm:{found[2]}",
+                        "file": file,
+                        "line": int(found[1]),
+                    }
                 )
         return say({"entries": [*map(self.reword, entries), {"kind": "not an entry"}]})
 
@@ -94,7 +106,16 @@ class Scripted:
 def repository(tmp_path: Path) -> SimpleNamespace:
     def git(*args):
         return subprocess.run(
-            ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            [
+                "git",
+                "-C",
+                str(tmp_path),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                *args,
+            ],
             check=True,
             capture_output=True,
             text=True,
@@ -134,11 +155,16 @@ class ListerTests(unittest.TestCase):
         self.repo.write("a.py", 'x\nserve_route("/orders")\n')
         self.repo.write("ünï code.py", 'call_url("/pay")\n')
         document, _ = run(self.repo)
-        assert keys(document) == {"GET /orders": [("a.py", 2)], "GET /pay": [("ünï code.py", 1)]}
+        assert keys(document) == {
+            "GET /orders": [("a.py", 2)],
+            "GET /pay": [("ünï code.py", 1)],
+        }
         assert document["left_out"] == []
         assert document["survey"]["expressions"] == [".py call_url", ".py serve_route"]
 
-    def test_an_unchanged_commit_asks_nothing_and_an_update_reads_only_what_changed(self):
+    def test_an_unchanged_commit_asks_nothing_and_an_update_reads_only_what_changed(
+        self,
+    ):
         self.repo.write("a.py", 'serve_route("/orders")\n')
         self.repo.write("b.py", 'call_url("/pay")\n')
         first, _ = run(self.repo)
@@ -175,9 +201,9 @@ class ListerTests(unittest.TestCase):
     def test_only_the_entries_a_removed_line_names_are_read_again(self):
         self.repo.write("a.py", 'serve_route("/orders/list")\n')
         self.repo.write("b.py", 'serve_route("/users/list")\n')
-        self.repo.write("base.py", 'mount("/orders")\n')
+        self.repo.write("base.py", 'mount("/orders")\nmount("/v2")\n')
         first, _ = run(self.repo, shared=["base.py"])
-        self.repo.write("base.py", 'mount("/v2")\n')
+        self.repo.write("base.py", 'mount("/v2")\n')  # The line that names a.py's route is gone.
         second, chat = run(self.repo, first)
         assert "=== a.py" in "".join(chat.read) and "=== b.py" not in "".join(chat.read)
         self.repo.git("rm", "-q", "base.py")
@@ -191,8 +217,13 @@ class ListerTests(unittest.TestCase):
         second, _ = run(self.repo, first)
         assert second["survey"]["shared"] == ["core.py"]
 
-    def test_a_reader_that_answers_differently_the_second_time_changes_nothing_on_lines_that_did_not(self):
-        self.repo.write("a.py", 'serve_route("/api/orders")\n' + "x\n" * 9 + 'serve_route("/api/users")\n')
+    def test_a_reader_that_answers_differently_the_second_time_changes_nothing_on_lines_that_did_not(
+        self,
+    ):
+        self.repo.write(
+            "a.py",
+            'serve_route("/api/orders")\n' + "x\n" * 9 + 'serve_route("/api/users")\n',
+        )
         self.repo.write("package.json", '  "dep-a": "1",\n  "dep-b": "1"\n')
         first, _ = run(self.repo, whole=["package.json"])
         self.repo.write(
@@ -203,12 +234,13 @@ class ListerTests(unittest.TestCase):
         )
         self.repo.write("package.json", '  "dep-a": "1",\n  "dep-b": "1",\n  "dep-c": "1"\n')
         # It words every package another way, and finds a route on a line it missed before.
-        reworded = lambda e: {**e, "key": e["key"].replace("npm:", "")} if e["kind"] == "package" else e
+        reworded = lambda e: ({**e, "key": e["key"].replace("npm:", "")} if e["kind"] == "package" else e)
         second, _ = run(self.repo, first, reword=reworded)
         assert set(keys(second)) - set(keys(first)) == {"GET /api/new", "npm:dep-c"}
         assert set(keys(first)) <= set(keys(second))
         self.repo.write(
-            "a.py", 'serve_route("/api/orders")\n' + "x\n" * 9 + 'serve_route("/api/users")\nserve_route("/api/new")\n'
+            "a.py",
+            'serve_route("/api/orders")\n' + "x\n" * 9 + 'serve_route("/api/users")\nserve_route("/api/new")\n',
         )
         # Every path has a part the removed line names, and the reader skips them all.
         third, _ = run(self.repo, second, reword=lambda e: {})
@@ -221,11 +253,45 @@ class ListerTests(unittest.TestCase):
         second, _ = run(self.repo, first, reword=lambda e: {**e, "key": "POST /pay"})
         assert set(keys(second)) == {"POST /pay"}
 
-    def test_a_commit_the_checkout_does_not_have_keeps_the_survey(self):
+    def test_a_prefix_that_is_added_moves_the_routes_under_it(self):
+        def under(prefix):
+            return lambda e: (
+                {**e, "key": e["key"].replace("GET /", f"GET {prefix}/")} if e["file"] != "base.py" else {}
+            )
+
+        self.repo.write("a.py", "router = Router()\n" + "x\n" * 9 + 'serve_route("/orders")\n')
+        self.repo.write("b.py", 'serve_route("/users")\n')
+        self.repo.write("base.py", "app.include(router)\n")
+        first, _ = run(self.repo, shared=["base.py"])
+        # In a file of its own, only that file's.
+        self.repo.write(
+            "a.py",
+            'router = Router(prefix="/v2")\n' + "x\n" * 9 + 'serve_route("/orders")\n',
+        )
+        second, chat = run(self.repo, first, reword=under("/v2"))
+        assert set(keys(second)) == {"GET /v2/orders", "GET /users"}
+        assert 'prefix="/v2"' in chat.read[-1] and "serve_route" in chat.read[-1]
+        # In a shared one, any.
+        self.repo.write("base.py", 'app.include(\n  router,\n  prefix="/api",\n)\n')
+        third, _ = run(self.repo, second, reword=under("/api"))
+        assert set(keys(third)) == {"GET /api/orders", "GET /api/users"}
+        # A route that is added is no prefix.
+        self.repo.write("b.py", 'serve_route("/users")\n' + "x\n" * 9 + 'serve_route("/teams")\n')
+        assert len(run(self.repo, third)[1].read) == 1
+
+    def test_a_file_that_was_left_out_is_read_whole_when_it_changes(self):
+        self.repo.write("gen.js", "x\n" * 100 + 'call_url("/pay")\n')
+        first, _ = run(self.repo, rows=())
+        first["left_out"] = ["gen.js"]
+        self.repo.git("mv", "gen.js", "made.js")
+        second, _ = run(self.repo, first)
+        assert set(keys(second)) == {"GET /pay"} and second["left_out"] == []
+
+    def test_a_commit_the_checkout_does_not_have_makes_a_new_list(self):
         self.repo.write("a.py", 'serve_route("/orders")\n')
         first, _ = run(self.repo)
         document, chat = run(self.repo, {**first, "commit": "0" * 40})
-        assert set(keys(document)) == {"GET /orders"} and "Survey" not in chat.asked
+        assert set(keys(document)) == {"GET /orders"} and "Survey" in chat.asked
 
     def test_a_small_repository_is_read_whole_the_first_time_only(self):
         self.repo.write("filler.txt", "")
@@ -263,7 +329,13 @@ class ListerTests(unittest.TestCase):
         previous, output = self.repo.root / "last.json", self.repo.root / "out.json"
         for unusable in ({**first, "version": 0}, {**first, "commit": "0" * 40}):
             previous.write_text(json.dumps(unusable))
-            arguments = [str(self.repo.root), str(output), "--previous", str(previous), "--update-only"]
+            arguments = [
+                str(self.repo.root),
+                str(output),
+                "--previous",
+                str(previous),
+                "--update-only",
+            ]
             with mock.patch.object(lister, "start_model", side_effect=AssertionError):
                 assert lister.main(arguments) == 1
         assert not output.exists()
@@ -287,12 +359,29 @@ class ListerTests(unittest.TestCase):
         (self.repo.root / "config.py").symlink_to(".env")
         (self.repo.root / "settings").symlink_to(".git")
         self.repo.write("a.py", 'serve_route("/orders")\n')
-        hidden = ["prod.env", ".envrc", ".aws/credentials", "credentials.json", "config/secrets.yml", "a.tfvars"]
+        hidden = [
+            "prod.env",
+            ".envrc",
+            ".aws/credentials",
+            "credentials.json",
+            "config/secrets.yml",
+            "a.tfvars",
+        ]
         for path in hidden:
             self.repo.write(path, "hunter2\n")
         first, chat = run(self.repo, shared=[".env", "config.py"], whole=[*hidden, "settings/config"])
         assert first["survey"]["shared"] == first["survey"]["whole"] == []
         assert "hunter2" not in "".join(chat.read)
+
+    def test_a_password_in_an_address_is_not_recorded(self):
+        self.repo.write("a.py", 'call_url("/pay")\n')
+        secret = {
+            "kind": "queue",
+            "key": "amqp:amqp://u:hunter2@host/orders",
+            "version": "git+https://hunter2@x.io/a",
+        }
+        document, _ = run(self.repo, reword=lambda e: {**e, **secret})
+        assert document["entries"] and "hunter2" not in json.dumps(document)
 
     def test_a_long_shared_file_does_not_push_out_a_short_one(self):
         self.repo.write("a_router.js", 'route("/x")\n' * 6_000)

@@ -56,7 +56,8 @@ MAX_SHARED_CHARS = 30_000
 MAX_SHARED_FILE_CHARS = 8_000
 MAX_BATCHES = 120
 MAX_AGAIN = 10
-MAX_UPDATE_BATCHES = 20
+# A pull request changes little, and its author waits for the review.
+MAX_REVIEW_BATCHES = 20
 # What one run may ask in all, however often a batch has to be halved.
 MAX_CALLS = 200
 # The first list of a repository whose text fits in this reads all of it.
@@ -88,7 +89,15 @@ _SKIPPED = (
     "examples",
     ".codeboarding",
 )
-_LOCKS = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Cargo.lock", "go.sum")
+_LOCKS = (
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "Cargo.lock",
+    "go.sum",
+)
 _SECRET = re.compile(
     r"(^|/)([^/]*\.env(\..*)?|\.envrc|\.npmrc|\.netrc|\.pypirc|\.git-credentials|id_[a-z0-9]+"
     r"|(credentials?|secrets?)(\.(json|ya?ml|toml|ini|properties|xml|txt))?|.*\.(pem|key|p12|pfx|jks|keystore|tfvars))$",
@@ -136,9 +145,15 @@ class Entry(BaseModel):
     file: str = Field(description="Path from the repository's root.")
     line: int = Field(ge=1, description="Line the path, name or route is written on.")
     target: str = Field(
-        default="", max_length=200, description="For uses: the best evidence of who is on the other side."
+        default="",
+        max_length=200,
+        description="For uses: the best evidence of who is on the other side.",
     )
-    version: str = Field(default="", max_length=100, description="Declared version, range, tag or branch, if any.")
+    version: str = Field(
+        default="",
+        max_length=100,
+        description="Declared version, range, tag or branch, if any.",
+    )
 
 
 class Entries(BaseModel):
@@ -186,6 +201,10 @@ class Change(NamedTuple):
     gone: set[str]
 
 
+# A path on its own in quotes, as a prefix is written: "/v2", "api/". Not a module's name.
+_PATH = re.compile(r"""["'`](?:/[\w{:.-][^"'`\s]*|[\w.-]+/)["'`]""")
+
+
 def words(lines: Iterable[str]) -> set[str]:
     """The parts of the paths and names `lines` write in quotes or after a slash."""
     written = (part for line in lines for part in re.findall(r"""["'`][^"'`]*|/[\w./{}:-]+""", line))
@@ -203,7 +222,9 @@ class Repository:
 
     def _git(self, *args: str, ok=(0,)) -> str:
         done = subprocess.run(
-            ["git", "--literal-pathspecs", "-C", str(self.root), *args], capture_output=True, timeout=60
+            ["git", "--literal-pathspecs", "-C", str(self.root), *args],
+            capture_output=True,
+            timeout=60,
         )
         if done.returncode not in ok:
             raise ValueError(done.stderr.decode("utf-8", "replace").strip()[:300])
@@ -248,7 +269,16 @@ class Repository:
     def change(self, commit: str, path: str, old: str) -> Change:
         """What changed in `path` since `commit`, where it was `old`."""
         diff = self._git(
-            "diff", "-M", "-U0", "--no-color", "--no-ext-diff", "--text", commit, "HEAD", "--", *{path, old or path}
+            "diff",
+            "-M",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--text",
+            commit,
+            "HEAD",
+            "--",
+            *{path, old or path},
         )
         hunks = [
             (int(a), int(b or 1), int(c), int(d or 1))
@@ -296,7 +326,11 @@ class Repository:
                     if not _WORD.search(found[0]) or "@" not in found[0] and not _APPLIED.match(line, found.end()):
                         continue
                     # `this.api.URL_TEAM` and `this.api.URL_USER` are one way to write an address.
-                    name = re.sub(r"([A-Z]{2,})(_[A-Z0-9]+)+", r"\1_*", re.sub(r"^(this|self)\.", "", found[0])).strip(
+                    name = re.sub(
+                        r"([A-Z]{2,})(_[A-Z0-9]+)+",
+                        r"\1_*",
+                        re.sub(r"^(this|self)\.", "", found[0]),
+                    ).strip(
                         "."
                     )[-50:]
                     if name.lower() not in ("http", "https"):
@@ -353,20 +387,31 @@ class Record:
         self.sites: dict[tuple, Entry] = {}
         # Places whose path the reader could not resolve.
         self.unresolved: set[tuple[str, int]] = set()
-        # In an update, the lines to take entries from, and the entries that may have moved, by where they are.
+        # In an update, the lines to take entries from, the entries that may have moved, by where they are, and
+        # the lines written since that have a path.
         self.asked: dict[str, set[int]] | None = None
         self.moved: dict[tuple[str, int], list[dict]] = {}
+        self.paths: set[tuple[str, int]] = set()
 
     def update(
-        self, document: dict, repository: Repository, changed: dict[str, str], shared: list[str]
+        self,
+        document: dict,
+        repository: Repository,
+        changed: dict[str, str],
+        shared: list[str],
     ) -> dict[str, set[int]]:
-        """Carry over a previous list's entries, and return the lines to read: those written since with an entry
-        that may have moved beside them. From now on only entries on those lines are recorded. A line that is
-        gone from a file in `shared` may move the entries of any other."""
+        """Carry over a previous list's entries, and return the lines to read: those written since, a changed
+        file that was left out before, and the entries that may have moved. From now on only entries on those
+        lines are recorded. A line that is gone from a file in `shared` may move the entries of any other."""
         changes = {path: repository.change(document["commit"], path, old) for path, old in changed.items()}
         renamed = {old: path for path, old in changed.items() if old and path in repository.known}
         elsewhere = {word for path, change in changes.items() if path in shared for word in change.gone}
         self.asked = {path: set(change.written) for path, change in changes.items() if path in repository.known}
+        for path, written in self.asked.items():
+            lines = repository.lines(path)
+            self.paths |= {(path, n) for n in written if n <= len(lines) and _PATH.search(lines[n - 1])}
+            if changed[path] in document["left_out"]:
+                written.update(range(1, len(lines) + 1))
         kept = []
         for entry in document["entries"]:
             facts = {k: entry[k] for k in ("role", "kind", "key", "target", "version")}
@@ -380,20 +425,45 @@ class Record:
                     line = change.now(line) if change else None
                     if line is None:
                         continue
+                asked = self.asked.get(file, set())
                 # The method of a call may be on the line beside its path.
-                beside = (
-                    change and entry["kind"] == "http" and change.written & {line - 2, line - 1, line + 1, line + 2}
-                )
-                if beside or named & (elsewhere | (change.gone if change else set())):
-                    self.asked.setdefault(file, set()).add(line)
-                    self.moved[file, line] = [*self.moved.get((file, line), []), {**facts, "file": file, "line": line}]
+                beside = entry["kind"] == "http" and asked & {
+                    line - 2,
+                    line - 1,
+                    line + 1,
+                    line + 2,
+                }
+                found = {**facts, "file": file, "line": line}
+                if line in asked or beside or named & (elsewhere | (change.gone if change else set())):
+                    self.moved.setdefault((file, line), []).append(found)
                 else:
-                    kept.append({**facts, "file": file, "line": line})
+                    kept.append(found)
+        for file, line in self.moved:
+            self.asked.setdefault(file, set()).add(line)
         asked, self.asked = self.asked, None
         for entry in kept:
             self.add(entry)
         self.asked = asked
         return asked
+
+    def under_new_paths(self, shared: list[str]) -> dict[str, set[int]]:
+        """The lines to read again once the written ones are read. A path among those that is no entry itself may
+        be a prefix that was added: of the routes and requests of its file, or of every one when the file is in
+        `shared`."""
+        entries = {(entry.file, entry.line) for entry in self.sites.values()} | self.unresolved
+        prefixes = self.paths - entries
+        files = {file for file, _ in prefixes}
+        again = {
+            site: entry
+            for site, entry in self.sites.items()
+            if entry.kind == "http" and (entry.file in files or files & set(shared))
+        }
+        self.asked = {}
+        for site, entry in again.items():
+            del self.sites[site]
+            self.moved.setdefault((entry.file, entry.line), []).append(entry.model_dump())
+            self.asked.setdefault(entry.file, set()).add(entry.line)
+        return {f: lines | {n for file, n in prefixes if file == f} for f, lines in self.asked.items()}
 
     def settle(self) -> None:
         """Put back the entries that may have moved and that the reader gave nothing for."""
@@ -426,7 +496,10 @@ class Record:
             if ecosystem not in _ECOSYSTEMS:
                 manifest = PurePosixPath(entry.file).name
                 ecosystem, name = (
-                    next((e for e, files in _ECOSYSTEMS.items() if re.fullmatch(files, manifest)), ""),
+                    next(
+                        (e for e, files in _ECOSYSTEMS.items() if re.fullmatch(files, manifest)),
+                        "",
+                    ),
                     key,
                 )
             if ecosystem == "pypi":
@@ -435,8 +508,15 @@ class Record:
             key = f"{ecosystem}:{name}" if ecosystem else name
         self.unresolved.discard((entry.file, entry.line))
         # An address can be written with its user and password.
-        clean = {"key": key, "target": re.sub(r"//[^/@\s]*@", "//", entry.target)}
-        self.sites[entry.role, entry.kind, entry.file, entry.line, key] = entry.model_copy(update=clean)
+        clean = {
+            k: re.sub(r"//[^/@\s]*@", "//", v)
+            for k, v in (
+                ("key", key),
+                ("target", entry.target),
+                ("version", entry.version),
+            )
+        }
+        self.sites[entry.role, entry.kind, entry.file, entry.line, clean["key"]] = entry.model_copy(update=clean)
 
     def unread(self, places: dict[str, set[int]]) -> dict[str, set[int]]:
         """The places no entry was recorded at or just beside."""
@@ -450,7 +530,11 @@ class Record:
         for entry in self.sites.values():
             facts = (entry.role, entry.kind, entry.key, entry.target, entry.version)
             row = merged.setdefault(
-                facts, {**dict(zip(("role", "kind", "key", "target", "version"), facts)), "sites": []}
+                facts,
+                {
+                    **dict(zip(("role", "kind", "key", "target", "version"), facts)),
+                    "sites": [],
+                },
             )
             row["sites"].append({"file": entry.file, "line": entry.line})
         for row in merged.values():
@@ -497,7 +581,12 @@ class Model:
         answer = self._chat.bind_tools(tools, **choice).with_retry(stop_after_attempt=3).invoke(messages)
         if used := answer.usage_metadata:
             cached = (used.get("input_token_details") or {}).get("cache_read") or 0
-            self.used.update(calls=1, input=used["input_tokens"], cached=cached, output=used["output_tokens"])
+            self.used.update(
+                calls=1,
+                input=used["input_tokens"],
+                cached=cached,
+                output=used["output_tokens"],
+            )
         return answer
 
     def ask(self, schema: type[BaseModel], messages: list) -> list[dict]:
@@ -606,16 +695,24 @@ def previous_list(path: Path | None) -> dict | None:
     return document if isinstance(document, dict) and document.get("version") == VERSION else None
 
 
-def list_interface(repository: Repository, previous: dict | None, model: Model) -> dict:
-    """The list's document: `previous` updated to this commit, or a first one. An update never surveys, and
-    reads every line written since: a new kind of file is in no survey."""
+def list_interface(
+    repository: Repository,
+    previous: dict | None,
+    model: Model,
+    limit: int = MAX_BATCHES,
+) -> dict:
+    """The list's document: `previous` updated to this commit in at most `limit` batches, or a first one. An
+    update never surveys, and reads every line written since: a new kind of file is in no survey."""
     record = Record(repository)
     changed = repository.changed_since(previous["commit"]) if previous else None
     if changed == {}:
         return {**previous, "commit": repository.commit}
-    if previous:
-        renamed = {old: path for path, old in (changed or {}).items() if old}
-        found = {**previous["survey"], "shared": [renamed.get(f, f) for f in previous["survey"]["shared"]]}
+    if changed is not None:
+        renamed = {old: path for path, old in changed.items() if old}
+        found = {
+            **previous["survey"],
+            "shared": [renamed.get(f, f) for f in previous["survey"]["shared"]],
+        }
     else:
         found = survey(model, repository)
         print(f"Survey: {json.dumps(found)}", flush=True)
@@ -623,15 +720,20 @@ def list_interface(repository: Repository, previous: dict | None, model: Model) 
     shared, cut = repository.shared_text([f for f in found["shared"] if f in repository.known])
     left_out = set(cut)
     if changed is not None:
-        asked = record.update(previous, repository, changed, found["shared"])
         left_out |= {f for f in previous["left_out"] if f in repository.known and f not in changed}
-        left_out |= read_batches(model, repository.around(asked), shared, record, MAX_UPDATE_BATCHES)
+        asked = record.update(previous, repository, changed, found["shared"])
+        left_out |= read_batches(model, repository.around(asked), shared, record, limit)
+        again = record.under_new_paths(found["shared"])
+        left_out |= read_batches(model, repository.around(again), shared, record, limit)
         record.settle()
     else:
         whole, places = repository.files, {}
         if sum(len(repository.text(f)) for f in repository.files) > MAX_WHOLE_CHARS:
             whole = sorted({*found["shared"], *found["whole"]} & repository.known)
-            places = repository.places(set(found["expressions"]), [f for f in repository.files if f not in whole])
+            places = repository.places(
+                set(found["expressions"]),
+                [f for f in repository.files if f not in whole],
+            )
         texts = [*map(repository.text, whole), *repository.around(places)]
         left_out |= read_batches(model, texts, shared, record, MAX_BATCHES)
         # A reader skips an entry here and there, or a whole file. Code knows which places have none, and
@@ -639,7 +741,13 @@ def list_interface(repository: Repository, previous: dict | None, model: Model) 
         recorded = {entry.file for entry in record.sites.values()}
         named = [f for f in found["whole"] if f in repository.known and f not in recorded]
         left_places = record.unread(places)
-        read_batches(model, [*map(repository.text, named), *repository.around(left_places)], shared, record, MAX_AGAIN)
+        read_batches(
+            model,
+            [*map(repository.text, named), *repository.around(left_places)],
+            shared,
+            record,
+            MAX_AGAIN,
+        )
     return {
         "version": VERSION,
         "commit": repository.commit,
@@ -670,11 +778,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--update-only", action="store_true", help="fail rather than make a first list")
     args = parser.parse_args(argv)
 
-    model, repository, previous = Model(start_model), Repository(args.checkout), previous_list(args.previous)
+    model, repository, previous = (
+        Model(start_model),
+        Repository(args.checkout),
+        previous_list(args.previous),
+    )
     if args.update_only and (not previous or repository.changed_since(previous["commit"]) is None):
         print("::notice::The last list cannot be updated to this commit. The next sync makes a new one.")
         return 1
-    document = list_interface(repository, previous, model)
+    limit = MAX_REVIEW_BATCHES if args.update_only else MAX_BATCHES
+    document = list_interface(repository, previous, model, limit)
     args.output.write_text(json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n")
     counts = Counter(f"{e['role']} {e['kind']}" for e in document["entries"])
     print(
