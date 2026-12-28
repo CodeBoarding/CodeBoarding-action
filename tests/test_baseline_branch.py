@@ -30,6 +30,17 @@ def git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+# Stands in for repo_interface.py: writes the commit it lists, the one the list it starts from is of and
+# whether git has it, and any token it sees.
+LISTER = """import json, os, subprocess, sys
+_, checkout, output, *rest = sys.argv
+last = json.load(open(rest[1]))["commit"] if rest else ""
+has = subprocess.run(["git", "-C", checkout, "cat-file", "-e", last or "HEAD"]).returncode == 0
+head = subprocess.check_output(["git", "-C", checkout, "rev-parse", "HEAD"], text=True).strip()
+json.dump({"commit": head, "last": last, "has": has, "token": os.environ.get("GIT_TOKEN")}, open(output, "w"))
+"""
+
+
 class BaselineBranchDeliveryTests(unittest.TestCase):
     """deliver-sync.sh against a real local remote."""
 
@@ -63,7 +74,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         for name in ("analysis.json", "fingerprint.json", "static_analysis.pkl"):
             (self.analysis / name).write_text(f"{content} {name}\n", encoding="utf-8")
 
-    def _deliver(self, expect_ok: bool = True, **extra: str) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
+    def _deliver(self, expect_ok: bool = True) -> tuple[subprocess.CompletedProcess, dict[str, str]]:
         output = self.root / "github-output"
         output.write_text("", encoding="utf-8")
         result = subprocess.run(
@@ -82,7 +93,6 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
                 "REPOSITORY": "owner/repo",
                 "SYNCED_BRANCH": "main",
                 "BASELINE_BRANCH": BRANCH,
-                **extra,
             },
             capture_output=True,
             text=True,
@@ -152,100 +162,101 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(values["committed"], "false")
         self.assertEqual(len(self._branch_log()), 1)
 
-    def test_the_interface_this_run_read_is_in_its_baseline_commit_and_a_rerun_adds_nothing(self) -> None:
-        # remote_features.py sync writes it beside the analysis directory, never in it.
-        interface = '{"schema": 1, "extractor": "2026.12.2", "sha": "s",  "entries": []}'
-        (self.analysis.parent / "interface.json").write_text(interface, encoding="utf-8")
-
-        self._deliver()
-        _result, values = self._deliver()
-
-        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"), interface)
-        self.assertEqual(values["committed"], "false")
-        self.assertEqual(len(self._branch_log()), 1)
-
-    def test_a_changed_interface_on_the_same_commit_is_committed_whatever_names_it_lists(self) -> None:
-        # One line: a line filter on "timestamp" would hide any change to it.
-        interface = self.analysis.parent / "interface.json"
-        interface.write_text('{"extractor": "1", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
-        self._deliver()
-        interface.write_text('{"extractor": "2", "entries": [{"meta": {"names": ["timestamp"]}}]}', encoding="utf-8")
-
-        _result, values = self._deliver()
-
-        self.assertEqual(values["committed"], "true")
-        self.assertIn('"extractor": "2"', git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"))
-
-    def test_a_run_without_an_interface_commits_none(self) -> None:
-        self._deliver()
-
-        files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
-        self.assertNotIn(".codeboarding/interface.json", files)
-
-    def test_the_error_document_a_failed_read_saved_replaces_the_last_interface(self) -> None:
-        # remote_features.py sync saves it in place of the interface: never an older commit's interface.
-        interface = self.analysis.parent / "interface.json"
-        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
-        self._deliver()
-        sha = self._push_code("feature")
-        self._analysis("second")
-        failed = {"repo": "owner/repo", "sha": sha, "error": "over_budget", "detail": "the service answered 422"}
-        interface.write_text(json.dumps(failed), encoding="utf-8")
-
-        _result, values = self._deliver(INTERFACE="failed")
-
-        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"), "the engine wrote three")
-        self.assertEqual(json.loads(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json")), failed)
-
-    def test_a_step_that_stopped_before_saving_anything_commits_an_error_document(self) -> None:
-        # INTERFACE=failed with no file: the step crashed. The branch says so rather than keep the last one.
-        interface = self.analysis.parent / "interface.json"
-        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
-        self._deliver()
-        interface.unlink()
-        sha = self._push_code("feature")
-        self._analysis("second")
-
-        result, values = self._deliver(INTERFACE="failed")
-
-        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"), "the engine wrote three")
-        self.assertIn("second", git(self.remote, "show", f"{BRANCH}:.codeboarding/analysis.json"))
-        detail = "the interface step stopped before storing a result"
-        self.assertEqual(
-            git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"),
-            json.dumps({"repo": "owner/repo", "sha": sha, "error": "request_failed", "detail": detail}),
-            "remote_features.py's error document, byte for byte",
+    def _list(self, lister: str, mode: str = "sync", **env: str) -> subprocess.CompletedProcess:
+        """list-interface.sh with `lister` as repo_interface.py."""
+        action = self.root / "action"
+        (action / "scripts").mkdir(parents=True, exist_ok=True)
+        (action / "scripts" / "repo_interface.py").write_text(lister, encoding="utf-8")
+        result = subprocess.run(
+            [str(ROOT / "scripts" / "action" / "list-interface.sh"), mode],
+            env={
+                "PATH": os.environ["PATH"],
+                "ACTION_PATH": str(action),
+                "CHECKOUT_DIR": str(self.checkout),
+                "RUNNER_TEMP": str(self.root),
+                "GITHUB_SERVER_URL": str(self.root),
+                "GIT_TOKEN": "secret",
+                "REPOSITORY": "owner/repo",
+                "LIST_TIMEOUT": "20",
+                "BASELINE_BRANCH": BRANCH,
+                **env,
+            },
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        line = f"::notice::Interface of {sha[:7]} failed, storing its error document: request_failed: {detail}"
-        self.assertIn(line, result.stdout)
-        _result, values = self._deliver(INTERFACE="failed")
-        self.assertEqual(values["committed"], "false", "a rerun with the same error document adds nothing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
 
-    def test_a_later_run_that_did_not_ask_for_the_interface_drops_it(self) -> None:
-        # Turning the interface off (source off, no service URL, the step skipped) is no outage: nothing stale
-        # stays behind.
-        interface = self.analysis.parent / "interface.json"
-        interface.write_text('{"sha": "first", "entries": []}', encoding="utf-8")
-        self._deliver(INTERFACE="read")
-        interface.unlink()
-        self._push_code("feature")
-        self._analysis("second")
+    def test_the_list_is_updated_from_the_last_one_and_stays_when_that_fails(self) -> None:
+        work = self.root / "codeboarding-sync"
+        (work / "latest").mkdir(parents=True)
+        self.analysis = self.analysis.rename(work / "analysis")
+        first = git(self.checkout, "rev-parse", "HEAD")
 
-        _result, values = self._deliver(INTERFACE="off")
+        self._list(LISTER)
+        self._deliver()
+        saved = git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json")
+        self.assertEqual(json.loads(saved), {"commit": first, "last": "", "has": True, "token": None})
 
-        self.assertEqual((values["committed"], values["files_written"]), ("true", "3"))
-        files = git(self.remote, "ls-tree", "-r", "--name-only", BRANCH).splitlines()
-        self.assertNotIn(".codeboarding/interface.json", files)
+        second = self._push_code("second")
+        # As actions/checkout leaves it: without the commit the last list describes.
+        self._shallow_checkout()
+        (work / "latest" / "interface.json").write_text(saved, encoding="utf-8")
+        self._list(LISTER)
+        self._deliver()
+        saved = git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json")
+        self.assertEqual(json.loads(saved), {"commit": second, "last": first, "has": True, "token": None})
 
-    def test_in_place_never_commits_the_interface_to_the_code_branch(self) -> None:
-        # Its sha would change on every push, and in_place would commit to the code branch every time.
-        (self.analysis.parent / "interface.json").write_text("{}", encoding="utf-8")
+        self._push_code("third")
+        (work / "latest" / "interface.json").write_text(saved, encoding="utf-8")
+        failed = self._list("raise SystemExit(1)")
+        self.assertIn("::warning::Could not list", failed.stdout)
+        self._deliver()
+        self.assertEqual(git(self.remote, "show", f"{BRANCH}:.codeboarding/interface.json"), saved)
 
-        self._deliver(BASELINE_BRANCH="")
+    def _shallow_checkout(self) -> None:
+        shutil.rmtree(self.checkout)
+        git(self.root, "clone", "-q", "--depth=1", f"file://{self.remote}", str(self.checkout))
+        git(self.remote, "config", "uploadpack.allowAnySHA1InWant", "true")
 
-        files = git(self.remote, "ls-tree", "-r", "--name-only", "main").splitlines()
-        self.assertIn(".codeboarding/analysis.json", files)
-        self.assertNotIn(".codeboarding/interface.json", files)
+    def test_a_review_lists_its_merge_base_and_its_head_from_the_newest_list(self) -> None:
+        artifact = self.root / "artifact"
+        base = git(self.checkout, "rev-parse", "HEAD")
+        synced = self._push_code("synced")
+        self._deliver()
+        head = self._push_code("head")
+        self._shallow_checkout()
+        review = {"ARTIFACT_DIR": str(artifact), "MERGE_BASE_SHA": base, "BASE_REF": "main"}
+
+        def lists() -> dict:
+            return {path.name: json.loads(path.read_text()) for path in (artifact / "closed").iterdir()}
+
+        # The branch has an analysis and no list: a review does not make the first one.
+        result = self._list(LISTER, "review", **review)
+        self.assertIn("::notice::No sync has listed", result.stdout)
+        self.assertEqual(lists(), {})
+
+        (self.analysis.parent / "interface.json").write_text(json.dumps({"commit": synced}), encoding="utf-8")
+        git(self.checkout, "fetch", "-q", "--depth=1", "origin", synced)
+        git(self.checkout, "checkout", "-q", synced)
+        self._deliver()
+        git(self.checkout, "checkout", "-q", head)
+        (self.root / "codeboarding-baseline-entries").unlink()
+        self._list(LISTER, "review", **review)
+        self.assertEqual(
+            lists(),
+            {
+                "interface.base.json": {"commit": base, "last": synced, "has": True, "token": None},
+                "interface.json": {"commit": head, "last": base, "has": True, "token": None},
+            },
+        )
+
+        # One without the other would read as a pull request that adds or removes everything.
+        shutil.rmtree(artifact)
+        failed = self._list(LISTER + f"if head == '{head}': raise SystemExit(1)\n", "review", **review)
+        self.assertIn("::warning::Could not list", failed.stdout)
+        self.assertEqual(lists(), {})
 
     def test_a_push_refused_by_a_branch_rule_says_how_to_fix_it(self) -> None:
         hook = self.remote / "hooks" / "pre-receive"

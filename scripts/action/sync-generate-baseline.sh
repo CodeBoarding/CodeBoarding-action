@@ -16,7 +16,7 @@
 # changed since from the fingerprint.
 #
 # fresh_analysis reads none of them. Outputs analysis_mode=, reuse=, analysis_path=,
-# analysis_dir=, analyzed_sha=, and current=true when the stored analysis of this commit needs no
+# analysis_dir=, and current=true when the stored analysis of this commit needs no
 # storing again.
 set -euo pipefail
 # shellcheck source=scripts/action/seed-sources.sh
@@ -84,5 +84,4 @@ fi
 {
   echo "$result"
   echo "analysis_dir=$state"
-  echo "analyzed_sha=$head_sha"
 } >> "$GITHUB_OUTPUT"

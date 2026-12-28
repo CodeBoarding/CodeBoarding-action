@@ -1,0 +1,231 @@
+"""The lister with a scripted model, on throwaway repositories. Each case is a way entries went missing.
+It needs what the pinned release installs, so it runs in the `core-compatibility` CI job."""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+try:
+    import repo_interface as lister
+except ModuleNotFoundError as missing:
+    raise unittest.SkipTest(f"{missing.name} is not installed") from missing
+
+FILLER = "nothing here\n" * 30_000
+
+
+class Scripted:
+    """Lists every `serve <path>` and `call <path>` line it is given, and picks the rows and files it is told to."""
+
+    def __init__(
+        self, rows=("serve_route", "call_url"), shared=(), whole=(), moved=True, broken=lambda text: False, cut=0
+    ):
+        self.rows, self.shared, self.whole, self.moved, self.broken, self.cut = rows, shared, whole, moved, broken, cut
+        self.read, self.asked = [], []
+
+    def bind_tools(self, tools, **_):
+        return SimpleNamespace(
+            with_retry=lambda **_: SimpleNamespace(invoke=lambda messages: self.answer(tools, messages))
+        )
+
+    def answer(self, tools, messages):
+        def say(args=None, ended="stop"):
+            return SimpleNamespace(
+                tool_calls=[{"args": args}] if args is not None else [],
+                usage_metadata=None,
+                response_metadata={"finish_reason": ended},
+            )
+
+        self.asked.append(getattr(tools[0], "__name__", "tools"))
+        if tools == [lister.Survey]:
+            page = messages[1].content
+            numbers = [int(n) for n, name in re.findall(r"^(\d+)\. \S+ (\S+),", page, re.M) if name in self.rows]
+            return say({"rows": [*numbers, 9999], "shared": list(self.shared), "whole": list(self.whole)})
+        if tools == [lister.Moved]:
+            return say({"moved": self.moved})
+        if tools != [lister.Entries]:
+            return say()
+        text = messages[1][1]
+        if self.broken(text):
+            raise ConnectionError
+        if self.cut and len(text) > self.cut:
+            return say({}, "length")
+        self.read.append(text)
+        entries, file = [], ""
+        for line in text.splitlines():
+            if line.startswith("=== "):
+                file = line[4:]
+            elif found := re.search(r'^(\d+): .*?(serve_route|call_url)\("([^"]+)"', line):
+                entries.append(
+                    {
+                        "role": "offers" if found[2] == "serve_route" else "uses",
+                        "kind": "http",
+                        "key": f"GET {found[3]}",
+                        "file": file,
+                        "line": int(found[1]),
+                    }
+                )
+            elif found := re.search(r'^(\d+):\s+"(dep-\w+)"', line):
+                entries.append(
+                    {"role": "uses", "kind": "package", "key": f"npm:{found[2]}", "file": file, "line": int(found[1])}
+                )
+        return say({"entries": [*entries, {"kind": "not an entry"}]})
+
+
+def repository(tmp_path: Path) -> SimpleNamespace:
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    def commit(**_):
+        git("add", "-A")
+        git("commit", "-qm", "c", "--allow-empty")
+
+    def write(path, text):
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / path).write_text(text)
+
+    git("init", "-q")
+    write("filler.txt", FILLER)
+    return SimpleNamespace(root=tmp_path, git=git, commit=commit, write=write)
+
+
+def run(repo, previous=None, **script):
+    repo.commit()
+    chat = Scripted(**script)
+    document = lister.list_interface(lister.Repository(repo.root), previous, lister.Model(lambda: chat))
+    return document, chat
+
+
+def keys(document):
+    return {e["key"]: [(s["file"], s["line"]) for s in e["sites"]] for e in document["entries"]}
+
+
+class ListerTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.repo = repository(Path(directory.name))
+
+    def test_every_place_of_a_picked_expression_is_listed(self):
+        self.repo.write("a.py", 'x\nserve_route("/orders")\n')
+        self.repo.write("ünï code.py", 'call_url("/pay")\n')
+        document, _ = run(self.repo)
+        assert keys(document) == {"GET /orders": [("a.py", 2)], "GET /pay": [("ünï code.py", 1)]}
+        assert document["left_out"] == []
+        assert document["survey"]["expressions"] == [".py call_url", ".py serve_route"]
+
+    def test_an_unchanged_commit_asks_nothing_and_an_update_reads_only_what_changed(self):
+        self.repo.write("a.py", 'serve_route("/orders")\n')
+        self.repo.write("b.py", 'call_url("/pay")\n')
+        first, _ = run(self.repo)
+        assert run(self.repo, first)[1].asked == []
+        self.repo.write("b.py", 'call_url("/pay")\ncall_url("/refund")\n')
+        second, chat = run(self.repo, first)
+        assert set(keys(second)) == {"GET /orders", "GET /pay", "GET /refund"}
+        assert [lister.headings(t) for t in chat.read] == [["b.py"]]
+
+    def test_an_edit_keeps_the_other_entries_of_the_file_where_they_moved_to(self):
+        entries = [f'  "dep-{n}": "1"' for n in range(60)]
+        self.repo.write("svc/list.json", "\n".join(entries) + "\n")
+        first, _ = run(self.repo, whole=["svc/list.json"])
+        first["survey"]["whole"] = []
+        self.repo.write("svc/list.json", "\n".join(["", "", *entries[:30], *entries[31:]]) + "\n")
+        second, _ = run(self.repo, first)
+        assert len(second["entries"]) == 59
+        assert keys(second)["npm:dep-59"] == [("svc/list.json", 61)]
+
+    def test_a_renamed_or_deleted_file_moves_or_drops_its_entries(self):
+        self.repo.write("a.py", 'serve_route("/orders")\n')
+        self.repo.write("b.py", 'call_url("/pay")\n')
+        first, _ = run(self.repo)
+        self.repo.git("mv", "a.py", "c.py")
+        self.repo.git("rm", "-q", "b.py")
+        assert keys(run(self.repo, first)[0]) == {"GET /orders": [("c.py", 1)]}
+
+    def test_a_new_manifest_is_read_whole(self):
+        self.repo.write("a/package.json", '  "dep-a": "1"\n')
+        first, _ = run(self.repo, whole=["a/package.json"])
+        self.repo.write("b/package.json", '  "dep-b": "1"\n')
+        assert set(keys(run(self.repo, first)[0])) == {"npm:dep-a", "npm:dep-b"}
+
+    def test_a_shared_change_reads_every_place_again_only_when_it_moves_paths(self):
+        self.repo.write("a.py", 'serve_route("/orders")\n')
+        self.repo.write("base.py", "v1\n")
+        first, _ = run(self.repo, shared=["base.py"])
+        self.repo.write("base.py", "v2\n")
+        assert "a.py" not in "".join(run(self.repo, first, moved=False)[1].read)
+        again, chat = run(self.repo, first, moved=True)
+        assert "=== a.py" in "".join(chat.read) and "Survey" not in chat.asked
+        self.repo.git("rm", "-q", "base.py")
+        assert "Survey" in run(self.repo, again)[1].asked
+
+    def test_a_commit_the_checkout_does_not_have_keeps_the_survey(self):
+        self.repo.write("a.py", 'serve_route("/orders")\n')
+        first, _ = run(self.repo)
+        document, chat = run(self.repo, {**first, "commit": "0" * 40})
+        assert set(keys(document)) == {"GET /orders"} and "Survey" not in chat.asked
+
+    def test_a_small_repository_is_read_whole_on_any_change(self):
+        self.repo.write("filler.txt", "")
+        self.repo.write("a.py", 'serve_route("/orders")\n')
+        self.repo.write("base.py", "v1\n")
+        first, chat = run(self.repo)
+        assert "Survey" not in chat.asked
+        self.repo.write("base.py", "v2\n")
+        assert "=== a.py" in "".join(run(self.repo, first)[1].read)
+
+    def test_what_is_not_read_is_in_the_document(self):
+        self.repo.write("a.py", 'serve_route("/orders")\n')
+        self.repo.write("b.py", 'call_url("/pay")\n' + "call_url(1)\n" * 3_000)
+        assert run(self.repo, broken=lambda text: "=== b.py" in text)[0]["left_out"] == ["b.py"]
+        with mock.patch.multiple(lister, MAX_BATCHES=1, MAX_AGAIN=0):
+            assert "b.py" in run(self.repo)[0]["left_out"]
+
+    def test_an_answer_that_was_cut_off_is_asked_for_in_halves(self):
+        self.repo.write("a.py", "".join(f'call_url("/pay/x{n}")\n' for n in range(400)))
+        document, _ = run(self.repo, cut=4_000)
+        assert len(document["entries"]) == 400 and document["left_out"] == []
+
+    def test_a_path_that_was_not_resolved_is_no_entry_but_is_reported(self):
+        self.repo.write("a.py", 'call_url("/${base}/pay")\nserve_route("/orders/{id}")\n')
+        document, _ = run(self.repo)
+        assert set(keys(document)) == {"GET /orders/{}"} and document["left_out"] == ["a.py"]
+
+    def test_a_file_on_one_line_is_read_to_its_end(self):
+        self.repo.write("api.json", "x" * 5_000 + "THE END")
+        assert "THE END" in "".join(run(self.repo, whole=["api.json"])[1].read)
+
+    def test_links_and_secrets_never_reach_the_model(self):
+        self.repo.write(".env", "TOKEN=hunter2\n")
+        (self.repo.root / "config.py").symlink_to(".env")
+        (self.repo.root / "settings").symlink_to(".git")
+        self.repo.write("a.py", 'serve_route("/orders")\n')
+        first, chat = run(self.repo, shared=[".env", "config.py"], whole=[".env", "settings/config"])
+        assert first["survey"]["shared"] == first["survey"]["whole"] == []
+        assert "hunter2" not in "".join(chat.read)
+
+    def test_a_long_shared_file_does_not_push_out_a_short_one(self):
+        self.repo.write("a_router.js", 'route("/x")\n' * 6_000)
+        self.repo.write("paths.json", '{"URL_TEAM": "v1/team"}\n')
+        self.repo.commit()
+        text, cut = lister.Repository(self.repo.root).shared_text(["a_router.js", "paths.json"])
+        assert "v1/team" in text and cut == ["a_router.js"] and len(text) <= lister.MAX_SHARED_CHARS
+
+    def test_a_list_of_another_version_is_not_updated(self):
+        path = self.repo.root / "interface.json"
+        path.write_text(json.dumps({"version": 0}))
+        assert lister.previous_list(path) is None
+        assert lister.previous_list(None) is None

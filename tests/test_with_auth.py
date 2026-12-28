@@ -57,10 +57,10 @@ class ActionWiringTests(unittest.TestCase):
             steps = [s for s in self._steps() if "with-auth.sh" in s and f"mode == '{mode}'" in s]
             self.assertTrue(steps, mode)
             for step in steps[:-1]:
-                # The head analysis keeps them only on a setup PR's run, which goes on to preview
-                # other pull requests; elsewhere it is the last analysis and removes them.
+                # The interface step keeps them only on a setup PR's run, which goes on to preview
+                # other pull requests; elsewhere it is the last to use them and removes them.
                 keeps = "KEEP_AUTH: 'true'" in step or (
-                    step.startswith("Analyze pull request")
+                    step.startswith("List the interface before and after")
                     and "KEEP_AUTH: ${{ github.event_name == 'pull_request' && github.head_ref == 'codeboarding/setup-action' }}"
                     in step
                 )
