@@ -383,6 +383,20 @@ class ListerTests(unittest.TestCase):
         document, _ = run(self.repo, reword=lambda e: {**e, **secret})
         assert document["entries"] and "hunter2" not in json.dumps(document)
 
+    def test_an_action_is_named_by_its_path_on_both_sides(self):
+        self.repo.write("a.yml", '    # call_url("x")\n    - uses: acme/tools/notify@v2 # call_url("x")\n')
+        self.repo.write("notify/action.yml", 'name: Notify # serve_route("x")\n')
+        self.repo.write("action.yml", 'name: All # serve_route("x")\n')
+        self.repo.write(".github/workflows/release.yml", 'on: workflow_call # serve_route("x")\n')
+        document, _ = run(self.repo, reword=lambda e: {**e, "kind": "workflow", "key": "acme/tools"})
+        assert set(keys(document)) == {
+            "acme/tools",  # A line that names none keeps what the reader said.
+            "acme/tools/notify",
+            "notify",
+            ".",
+            ".github/workflows/release.yml",
+        }
+
     def test_a_long_shared_file_does_not_push_out_a_short_one(self):
         self.repo.write("a_router.js", 'route("/x")\n' * 6_000)
         self.repo.write("paths.json", '{"URL_TEAM": "v1/team"}\n')
