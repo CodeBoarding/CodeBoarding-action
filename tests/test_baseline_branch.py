@@ -216,7 +216,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(values["committed"], "false")
         self.assertEqual(len(self._branch_log()), 1)
 
-    def _decide(self, finding: str) -> None:
+    def _decide(self, finding: str, *, withdraw: bool = False) -> None:
         """What the webview does: a commit on the branch tip that saves a decision on one finding of
         findings.json and leaves the rest of the list, its updatedAt included, as it was."""
         other = self.root / f"decide-{finding}"
@@ -224,7 +224,9 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         path = other / ".codeboarding" / "findings.json"
         ledger = json.loads(path.read_text(encoding="utf-8"))
         for f in ledger["findings"]:
-            if f["id"] == finding:
+            if f["id"] == finding and withdraw:
+                del f["decision"]
+            elif f["id"] == finding:
                 f["decision"] = {"action": "discarded", "by": "ivan", "at": "2026-12-18T12:30:00Z"}
         path.write_text(json.dumps(ledger), encoding="utf-8")
         git(other, "commit", "-q", "-am", "Discard", "--trailer", "CodeBoarding-Source: keep")
@@ -248,6 +250,16 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(self._findings(), "second", "the sync's update is not dropped")
         self.assertEqual(self._decisions(), {"a": "ivan", "b": None}, "nor is the decision")
         self.assertIn("A decision was saved", result.stdout)
+
+    def test_a_sync_does_not_reinstate_a_withdrawn_issue_claim(self) -> None:
+        claimed = {"id": "a", "decision": {"action": "issue", "by": "ivan", "at": "2026-12-18T12:30:00Z"}}
+        self._deliver(**self._ledger("first", [claimed]))
+        update = self._ledger("second", [claimed, {"id": "b"}])
+        self._decide("a", withdraw=True)
+        self._push_code("feature")
+        self._analysis("second")
+        self._deliver(**update)
+        self.assertEqual(self._decisions(), {"a": None, "b": None})
 
     def test_a_sync_that_keeps_no_history_keeps_the_decisions(self) -> None:
         # problem_history: 'false', a missing permission or in_place hands over nothing.

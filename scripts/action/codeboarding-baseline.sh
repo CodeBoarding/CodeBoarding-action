@@ -110,10 +110,14 @@ place_findings() {
 tip, ours = json.load(sys.stdin), json.load(open(sys.argv[1], encoding="utf-8"))
 if tip.get("updatedAt") != os.environ["FINDINGS_BASE_AT"]:
     sys.exit(1)
-decided = {f["id"]: f["decision"] for f in tip.get("findings") or [] if isinstance(f, dict) and f.get("decision")}
+decided = {f["id"]: f.get("decision") for f in tip.get("findings") or [] if isinstance(f, dict) and f.get("id")}
 for f in ours.get("findings") or []:
     if f.get("id") in decided:
-        f["decision"] = decided[f["id"]]
+        if decided[f["id"]]:
+            f["decision"] = decided[f["id"]]
+        else:
+            # A failed issue creation may have withdrawn its claim while sync was running.
+            f.pop("decision", None)
 json.dump(ours, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False, separators=(",", ":"))' "$FINDINGS_FILE" "$tree/$FINDINGS_PATH"; then
       echo "::notice::A decision was saved on $BASELINE_BRANCH during this sync; keeping it with this run's list."
       return 0
