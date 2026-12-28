@@ -26,9 +26,22 @@ class Scripted:
     """Lists every `serve <path>` and `call <path>` line it is given, and picks the rows and files it is told to."""
 
     def __init__(
-        self, rows=("serve_route", "call_url"), shared=(), whole=(), moved=True, broken=lambda text: False, cut=0
+        self,
+        rows=("serve_route", "call_url"),
+        shared=(),
+        whole=(),
+        broken=lambda text: False,
+        cut=0,
+        reword=lambda entry: entry,
     ):
-        self.rows, self.shared, self.whole, self.moved, self.broken, self.cut = rows, shared, whole, moved, broken, cut
+        self.rows, self.shared, self.whole, self.broken, self.cut, self.reword = (
+            rows,
+            shared,
+            whole,
+            broken,
+            cut,
+            reword,
+        )
         self.read, self.asked = [], []
 
     def bind_tools(self, tools, **_):
@@ -49,8 +62,6 @@ class Scripted:
             page = messages[1].content
             numbers = [int(n) for n, name in re.findall(r"^(\d+)\. \S+ (\S+),", page, re.M) if name in self.rows]
             return say({"rows": [*numbers, 9999], "shared": list(self.shared), "whole": list(self.whole)})
-        if tools == [lister.Moved]:
-            return say({"moved": self.moved})
         if tools != [lister.Entries]:
             return say()
         text = messages[1][1]
@@ -77,7 +88,7 @@ class Scripted:
                 entries.append(
                     {"role": "uses", "kind": "package", "key": f"npm:{found[2]}", "file": file, "line": int(found[1])}
                 )
-        return say({"entries": [*entries, {"kind": "not an entry"}]})
+        return say({"entries": [*map(self.reword, entries), {"kind": "not an entry"}]})
 
 
 def repository(tmp_path: Path) -> SimpleNamespace:
@@ -161,16 +172,47 @@ class ListerTests(unittest.TestCase):
         self.repo.write("b/package.json", '  "dep-b": "1"\n')
         assert set(keys(run(self.repo, first)[0])) == {"npm:dep-a", "npm:dep-b"}
 
-    def test_a_shared_change_reads_every_place_again_only_when_it_moves_paths(self):
-        self.repo.write("a.py", 'serve_route("/orders")\n')
-        self.repo.write("base.py", "v1\n")
+    def test_only_the_entries_a_removed_line_names_are_read_again(self):
+        self.repo.write("a.py", 'serve_route("/orders/list")\n')
+        self.repo.write("b.py", 'serve_route("/users/list")\n')
+        self.repo.write("base.py", 'mount("/orders")\n')
         first, _ = run(self.repo, shared=["base.py"])
-        self.repo.write("base.py", "v2\n")
-        assert "a.py" not in "".join(run(self.repo, first, moved=False)[1].read)
-        again, chat = run(self.repo, first, moved=True)
-        assert "=== a.py" in "".join(chat.read) and "Survey" not in chat.asked
+        self.repo.write("base.py", 'mount("/v2")\n')
+        second, chat = run(self.repo, first)
+        assert "=== a.py" in "".join(chat.read) and "=== b.py" not in "".join(chat.read)
         self.repo.git("rm", "-q", "base.py")
-        assert "Survey" in run(self.repo, again)[1].asked
+        third, chat = run(self.repo, second)
+        assert keys(third) == keys(first) and "Survey" not in chat.asked
+
+    def test_a_reader_that_answers_differently_the_second_time_changes_nothing_on_lines_that_did_not(self):
+        self.repo.write("a.py", 'serve_route("/api/orders")\n' + "x\n" * 9 + 'serve_route("/api/users")\n')
+        self.repo.write("package.json", '  "dep-a": "1",\n  "dep-b": "1"\n')
+        first, _ = run(self.repo, whole=["package.json"])
+        self.repo.write(
+            "a.py",
+            'serve_route("/api/orders")\n'
+            + "x\n" * 9
+            + 'serve_route("/api/users")\nserve_route("/api/new")\nlog("api")\n',
+        )
+        self.repo.write("package.json", '  "dep-a": "1",\n  "dep-b": "1",\n  "dep-c": "1"\n')
+        # It words every package another way, and finds a route on a line it missed before.
+        reworded = lambda e: {**e, "key": e["key"].replace("npm:", "")} if e["kind"] == "package" else e
+        second, _ = run(self.repo, first, reword=reworded)
+        assert set(keys(second)) - set(keys(first)) == {"GET /api/new", "npm:dep-c"}
+        assert set(keys(first)) <= set(keys(second))
+        self.repo.write(
+            "a.py", 'serve_route("/api/orders")\n' + "x\n" * 9 + 'serve_route("/api/users")\nserve_route("/api/new")\n'
+        )
+        # Every path has a part the removed line names, and the reader skips them all.
+        third, _ = run(self.repo, second, reword=lambda e: {})
+        assert keys(third) == keys(second)
+
+    def test_a_method_changed_beside_its_path_is_read(self):
+        self.repo.write("a.py", 'x = GET(\n  call_url("/pay")\n)\n')
+        first, _ = run(self.repo)
+        self.repo.write("a.py", 'x = POST(\n  call_url("/pay")\n)\n')
+        second, _ = run(self.repo, first, reword=lambda e: {**e, "key": "POST /pay"})
+        assert set(keys(second)) == {"POST /pay"}
 
     def test_a_commit_the_checkout_does_not_have_keeps_the_survey(self):
         self.repo.write("a.py", 'serve_route("/orders")\n')
