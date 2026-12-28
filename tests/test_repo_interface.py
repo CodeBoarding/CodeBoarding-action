@@ -184,6 +184,13 @@ class ListerTests(unittest.TestCase):
         third, chat = run(self.repo, second)
         assert keys(third) == keys(first) and "Survey" not in chat.asked
 
+    def test_a_renamed_shared_file_is_still_given_to_every_reader(self):
+        self.repo.write("base.py", "".join(f'mount("/v{n}")\n' for n in range(9)))
+        first, _ = run(self.repo, shared=["base.py"])
+        self.repo.git("mv", "base.py", "core.py")
+        second, _ = run(self.repo, first)
+        assert second["survey"]["shared"] == ["core.py"]
+
     def test_a_reader_that_answers_differently_the_second_time_changes_nothing_on_lines_that_did_not(self):
         self.repo.write("a.py", 'serve_route("/api/orders")\n' + "x\n" * 9 + 'serve_route("/api/users")\n')
         self.repo.write("package.json", '  "dep-a": "1",\n  "dep-b": "1"\n')
@@ -220,21 +227,46 @@ class ListerTests(unittest.TestCase):
         document, chat = run(self.repo, {**first, "commit": "0" * 40})
         assert set(keys(document)) == {"GET /orders"} and "Survey" not in chat.asked
 
-    def test_a_small_repository_is_read_whole_on_any_change(self):
+    def test_a_small_repository_is_read_whole_the_first_time_only(self):
         self.repo.write("filler.txt", "")
         self.repo.write("a.py", 'serve_route("/orders")\n')
         self.repo.write("base.py", "v1\n")
         first, chat = run(self.repo)
-        assert "Survey" not in chat.asked
-        self.repo.write("base.py", "v2\n")
-        assert "=== a.py" in "".join(run(self.repo, first)[1].read)
+        assert "=== base.py" in "".join(chat.read)
+        # Past the size of a small one, its list is updated like any other.
+        self.repo.write("filler.txt", FILLER)
+        second, chat = run(self.repo, first, reword=lambda e: {**e, "key": "GET /v1/orders"})
+        assert keys(second) == keys(first) and "=== a.py" not in "".join(chat.read)
 
     def test_what_is_not_read_is_in_the_document(self):
         self.repo.write("a.py", 'serve_route("/orders")\n')
         self.repo.write("b.py", 'call_url("/pay")\n' + "call_url(1)\n" * 3_000)
-        assert run(self.repo, broken=lambda text: "=== b.py" in text)[0]["left_out"] == ["b.py"]
         with mock.patch.multiple(lister, MAX_BATCHES=1, MAX_AGAIN=0):
             assert "b.py" in run(self.repo)[0]["left_out"]
+
+    def test_a_provider_that_fails_or_never_stops_costing_leaves_no_list(self):
+        self.repo.write("a.py", 'serve_route("/orders")\n')
+        with self.assertRaises(ConnectionError):
+            run(self.repo, broken=lambda text: "=== a.py" in text)
+        self.repo.write("a.py", "".join(f'call_url("/pay/x{n}")\n' for n in range(400)))
+        with mock.patch.object(lister, "MAX_CALLS", 5), self.assertRaises(RuntimeError):
+            run(self.repo, cut=100)
+
+    def test_a_new_kind_of_file_is_read_in_an_update(self):
+        first, _ = run(self.repo)
+        self.repo.write("deploy/compose.yml", "services:\n  orders:\n    image: acme/orders:1\n")
+        assert "3:     image: acme/orders:1" in "".join(run(self.repo, first)[1].read)
+
+    def test_a_review_makes_no_first_list(self):
+        self.repo.write("a.py", 'serve_route("/orders")\n')
+        first, _ = run(self.repo)
+        previous, output = self.repo.root / "last.json", self.repo.root / "out.json"
+        for unusable in ({**first, "version": 0}, {**first, "commit": "0" * 40}):
+            previous.write_text(json.dumps(unusable))
+            arguments = [str(self.repo.root), str(output), "--previous", str(previous), "--update-only"]
+            with mock.patch.object(lister, "start_model", side_effect=AssertionError):
+                assert lister.main(arguments) == 1
+        assert not output.exists()
 
     def test_an_answer_that_was_cut_off_is_asked_for_in_halves(self):
         self.repo.write("a.py", "".join(f'call_url("/pay/x{n}")\n' for n in range(400)))
@@ -255,7 +287,10 @@ class ListerTests(unittest.TestCase):
         (self.repo.root / "config.py").symlink_to(".env")
         (self.repo.root / "settings").symlink_to(".git")
         self.repo.write("a.py", 'serve_route("/orders")\n')
-        first, chat = run(self.repo, shared=[".env", "config.py"], whole=[".env", "settings/config"])
+        hidden = ["prod.env", ".envrc", ".aws/credentials", "credentials.json", "config/secrets.yml", "a.tfvars"]
+        for path in hidden:
+            self.repo.write(path, "hunter2\n")
+        first, chat = run(self.repo, shared=[".env", "config.py"], whole=[*hidden, "settings/config"])
         assert first["survey"]["shared"] == first["survey"]["whole"] == []
         assert "hunter2" not in "".join(chat.read)
 

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """List what a repository offers to other software and what it uses from outside itself, with a model.
 
-`repo_interface.py <checkout> <output> [--previous <interface.json>]`
+`repo_interface.py <checkout> <output> [--previous <interface.json> [--update-only]]`
 
 Sync runs this on the analysed commit, with the credentials and the model of the analysis
 (`with-auth.sh`), and the baseline commit carries the result as interface.json beside the analysis.
 
 1. Survey: code shows the model one page of the expressions that may be routes or requests, counted. The
    model picks the real ones, the files that hold prefixes and paths the others build on (`shared`), and
-   the files to read whole (`whole`: manifests, workflows, deployment). A small repository needs no survey.
+   the files to read whole (`whole`: manifests, workflows, deployment).
 2. Read: code hands the model every place a picked expression is written, in batches with the shared files.
+   A small repository is read whole.
 
 Each entry names a tracked file and a line that exists in it. What could not be read or resolved is in the
 document too (`left_out`), so that a gap is never taken for "nothing there".
@@ -26,7 +27,6 @@ reads a file git does not track, a link, or a file that usually holds secrets.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -57,7 +57,9 @@ MAX_SHARED_FILE_CHARS = 8_000
 MAX_BATCHES = 120
 MAX_AGAIN = 10
 MAX_UPDATE_BATCHES = 20
-# A repository whose text fits in this is read whole.
+# What one run may ask in all, however often a batch has to be halved.
+MAX_CALLS = 200
+# The first list of a repository whose text fits in this reads all of it.
 MAX_WHOLE_CHARS = 240_000
 MAX_LINE_CHARS = 1_000
 # Lines kept around a place, so a call's path and method are in sight.
@@ -88,7 +90,9 @@ _SKIPPED = (
 )
 _LOCKS = ("package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "uv.lock", "Cargo.lock", "go.sum")
 _SECRET = re.compile(
-    r"(^|/)(\.env(\..*)?|\.npmrc|\.netrc|\.pypirc|id_[a-z0-9]+|.*\.(pem|key|p12|pfx|jks|keystore))$", re.I
+    r"(^|/)([^/]*\.env(\..*)?|\.envrc|\.npmrc|\.netrc|\.pypirc|\.git-credentials|id_[a-z0-9]+"
+    r"|(credentials?|secrets?)(\.(json|ya?ml|toml|ini|properties|xml|txt))?|.*\.(pem|key|p12|pfx|jks|keystore|tfvars))$",
+    re.I,
 )
 # Words that name a request, a route, a message or an address in any language, and the code around one:
 # a call, an assignment, an annotation.
@@ -223,8 +227,9 @@ class Repository:
         return [] if b"\0" in content[:8000] else content.decode("utf-8", "replace").removesuffix("\n").split("\n")
 
     def search(self, pattern: str) -> list[str]:
-        found = self._git("grep", "-nIE", "--no-color", "-e", pattern, ok=(0, 1))
-        return [hit[:300] for hit in found.splitlines() if hit.split(":", 1)[0] in self.known]
+        found = self._git("grep", "-nIEz", "--no-color", "-e", pattern, ok=(0, 1))
+        hits = (hit.split("\0", 2) for hit in found.splitlines() if hit.count("\0") > 1)
+        return [f"{path}:{line}:{text}"[:300] for path, line, text in hits if path in self.known]
 
     def changed_since(self, commit: str) -> dict[str, str] | None:
         """The files changed since `commit`, each with the path it had then ("" for a new one, and a deleted
@@ -353,16 +358,14 @@ class Record:
         self.moved: dict[tuple[str, int], list[dict]] = {}
 
     def update(
-        self, document: dict, repository: Repository, changed: dict[str, str], shared: set[str] | None
+        self, document: dict, repository: Repository, changed: dict[str, str], shared: list[str]
     ) -> dict[str, set[int]]:
         """Carry over a previous list's entries, and return the lines to read: those written since with an entry
         that may have moved beside them. From now on only entries on those lines are recorded. A line that is
-        gone from a file in `shared` (None for every file) may move the entries of any other."""
+        gone from a file in `shared` may move the entries of any other."""
         changes = {path: repository.change(document["commit"], path, old) for path, old in changed.items()}
         renamed = {old: path for path, old in changed.items() if old and path in repository.known}
-        elsewhere = {
-            word for path, change in changes.items() if shared is None or path in shared for word in change.gone
-        }
+        elsewhere = {word for path, change in changes.items() if path in shared for word in change.gone}
         self.asked = {path: set(change.written) for path, change in changes.items() if path in repository.known}
         kept = []
         for entry in document["entries"]:
@@ -431,7 +434,9 @@ class Record:
                 name = re.sub(r"[-_.]+", "-", name.partition("[")[0]).lower()
             key = f"{ecosystem}:{name}" if ecosystem else name
         self.unresolved.discard((entry.file, entry.line))
-        self.sites[entry.role, entry.kind, entry.file, entry.line, key] = entry.model_copy(update={"key": key})
+        # An address can be written with its user and password.
+        clean = {"key": key, "target": re.sub(r"//[^/@\s]*@", "//", entry.target)}
+        self.sites[entry.role, entry.kind, entry.file, entry.line, key] = entry.model_copy(update=clean)
 
     def unread(self, places: dict[str, set[int]]) -> dict[str, set[int]]:
         """The places no entry was recorded at or just beside."""
@@ -450,9 +455,6 @@ class Record:
             row["sites"].append({"file": entry.file, "line": entry.line})
         for row in merged.values():
             row["sites"].sort(key=lambda s: (s["file"], s["line"]))
-            row["id"] = hashlib.sha256(
-                "\0".join((row["role"], row["kind"], row["key"], row["target"])).encode()
-            ).hexdigest()[:12]
         return [merged[facts] for facts in sorted(merged)]
 
 
@@ -485,20 +487,22 @@ class Model:
     def __init__(self, start) -> None:
         self._start, self._chat = start, None
         self.used: Counter = Counter()
-        self.names: set[str] = set()
+        self.calls = 0
 
     def call(self, tools: list, messages: list, **choice):
         self._chat = self._chat or self._start()
+        self.calls += 1
+        if self.calls > MAX_CALLS:
+            raise RuntimeError(f"more than {MAX_CALLS} calls")
         answer = self._chat.bind_tools(tools, **choice).with_retry(stop_after_attempt=3).invoke(messages)
         if used := answer.usage_metadata:
             cached = (used.get("input_token_details") or {}).get("cache_read") or 0
             self.used.update(calls=1, input=used["input_tokens"], cached=cached, output=used["output_tokens"])
-        self.names.add(answer.response_metadata.get("model_name") or "")
         return answer
 
     def ask(self, schema: type[BaseModel], messages: list) -> list[dict]:
         """The model's answers as `schema`'s fields, not validated: one wrong entry must not cost the others.
-        None when it gave none or was cut off."""
+        Empty when it gave none or was cut off."""
         answer = self.call([schema], messages, tool_choice=schema.__name__)
         ended = answer.response_metadata.get("finish_reason") or answer.response_metadata.get("stop_reason")
         if ended in ("length", "max_tokens"):
@@ -563,18 +567,15 @@ def survey(model: Model, repository: Repository) -> dict:
 
 
 def read_batches(model: Model, texts: Iterable[str], shared: str, record: Record, limit: int) -> set[str]:
-    """Record the entries in `texts`, and return the files that were left out, in whole or in part."""
+    """Record the entries in `texts`, and return the files that were left out, in whole or in part. A provider
+    that fails ends the run: a list with a hole in it would be updated from then on, and never filled."""
     known = f"\n\nFiles the paths build on, for resolving them:\n\n{shared}" if shared else ""
     system = ("system", f"{ENTRIES}\n\n{READ}{known}")
 
     def read(batch: str) -> tuple[list[dict], set[str]]:
-        try:
-            answers = model.ask(Entries, [system, ("user", batch)])
-        except Exception as error:  # Whatever a provider raises costs this batch, not the list.
-            print(f"::warning::A batch was not read: {type(error).__name__}")
-            return [], set(headings(batch))
-        if answers:
-            return [found for answer in answers for found in answer.get("entries") or []], set()
+        answers = [answer.get("entries") for answer in model.ask(Entries, [system, ("user", batch)])]
+        if answers and all(isinstance(entries, list) for entries in answers):
+            return [found for entries in answers for found in entries], set()
         if len(batch) < MIN_BATCH_CHARS:
             return [], set(headings(batch))
         # Too much for one answer: read it in halves.
@@ -585,11 +586,14 @@ def read_batches(model: Model, texts: Iterable[str], shared: str, record: Record
     todo = batches(sorted(texts, key=len))
     print(f"Reading {min(len(todo), limit)} of {len(todo)} batches", flush=True)
     left_out = {f for batch in todo[limit:] for f in headings(batch)}
-    with ThreadPoolExecutor(PARALLEL) as pool:
+    pool = ThreadPoolExecutor(PARALLEL)
+    try:
         for entries, left in pool.map(read, todo[:limit]):
             left_out |= left
             for found in entries:
                 record.add(found)
+    finally:
+        pool.shutdown(cancel_futures=True)
     return left_out
 
 
@@ -603,64 +607,43 @@ def previous_list(path: Path | None) -> dict | None:
 
 
 def list_interface(repository: Repository, previous: dict | None, model: Model) -> dict:
-    """The list's document."""
+    """The list's document: `previous` updated to this commit, or a first one. An update never surveys, and
+    reads every line written since: a new kind of file is in no survey."""
     record = Record(repository)
-    found = previous["survey"] if previous else None
     changed = repository.changed_since(previous["commit"]) if previous else None
     if changed == {}:
         return {**previous, "commit": repository.commit}
-    small = sum(len(repository.text(f)) for f in repository.files) <= MAX_WHOLE_CHARS
-    if small:
-        found = None
-    elif not found:
+    if previous:
+        renamed = {old: path for path, old in (changed or {}).items() if old}
+        found = {**previous["survey"], "shared": [renamed.get(f, f) for f in previous["survey"]["shared"]]}
+    else:
         found = survey(model, repository)
         print(f"Survey: {json.dumps(found)}", flush=True)
-        changed = None
 
-    left_out: set[str] = set()
-    if changed is None:
-        files, places = repository.files, {}
-    else:
-        asked = record.update(previous, repository, changed, set(found["shared"]) if found else None)
-        files = [f for f, lines in asked.items() if lines]
-        left_out = {f for f in previous["left_out"] if f in repository.known and f not in changed}
-    if small:
-        # Whole even for an update: a prefix in one file is part of the routes of the others.
-        texts, shared = [*map(repository.text, repository.files if files else [])], ""
-    else:
-        # A new manifest or container file is read whole like the ones the survey named.
-        names = {PurePosixPath(f).name for f in found["whole"]}
-        whole = [
-            f
-            for f in files
-            if f in found["shared"] or f in found["whole"] or changed and PurePosixPath(f).name in names
-        ]
-        rest = [f for f in files if f not in set(whole)]
-        if changed is None:
-            places = repository.places(set(found["expressions"]), rest)
-        else:
-            written = {(path, line) for _, path, line, _ in repository.expressions(rest)} | record.moved.keys()
-            places = {f: near for f in rest if (near := {line for line in asked[f] if (f, line) in written})}
-        shared, cut = repository.shared_text([f for f in found["shared"] if f in repository.known])
-        left_out |= set(cut)
-        texts = [*map(repository.text, whole), *repository.around(places)]
-    if any(texts):
-        limit = MAX_BATCHES if small or changed is None else MAX_UPDATE_BATCHES
-        left_out |= read_batches(model, texts, shared, record, limit)
+    shared, cut = repository.shared_text([f for f in found["shared"] if f in repository.known])
+    left_out = set(cut)
     if changed is not None:
+        asked = record.update(previous, repository, changed, found["shared"])
+        left_out |= {f for f in previous["left_out"] if f in repository.known and f not in changed}
+        left_out |= read_batches(model, repository.around(asked), shared, record, MAX_UPDATE_BATCHES)
         record.settle()
-    elif not small:
+    else:
+        whole, places = repository.files, {}
+        if sum(len(repository.text(f)) for f in repository.files) > MAX_WHOLE_CHARS:
+            whole = sorted({*found["shared"], *found["whole"]} & repository.known)
+            places = repository.places(set(found["expressions"]), [f for f in repository.files if f not in whole])
+        texts = [*map(repository.text, whole), *repository.around(places)]
+        left_out |= read_batches(model, texts, shared, record, MAX_BATCHES)
         # A reader skips an entry here and there, or a whole file. Code knows which places have none, and
-        # asks about those again. An update is small enough to be read well at once.
+        # asks about those again.
         recorded = {entry.file for entry in record.sites.values()}
-        skipped = [*(repository.text(f) for f in whole if f not in recorded), *repository.around(record.unread(places))]
-        if any(skipped):
-            read_batches(model, skipped, shared, record, MAX_AGAIN)
+        named = [f for f in found["whole"] if f in repository.known and f not in recorded]
+        left_places = record.unread(places)
+        read_batches(model, [*map(repository.text, named), *repository.around(left_places)], shared, record, MAX_AGAIN)
     return {
         "version": VERSION,
         "commit": repository.commit,
-        "model": ", ".join(sorted(filter(None, model.names))) or (previous or {}).get("model", ""),
-        # Where entries are written: what an update looks for in the files that changed.
+        # Where entries are written.
         "survey": found,
         # Files with something in them that was not read, or whose path is not known.
         "left_out": sorted(left_out | {file for file, _ in record.unresolved}),
@@ -684,10 +667,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("checkout", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--previous", type=Path)
+    parser.add_argument("--update-only", action="store_true", help="fail rather than make a first list")
     args = parser.parse_args(argv)
 
-    model = Model(start_model)
-    document = list_interface(Repository(args.checkout), previous_list(args.previous), model)
+    model, repository, previous = Model(start_model), Repository(args.checkout), previous_list(args.previous)
+    if args.update_only and (not previous or repository.changed_since(previous["commit"]) is None):
+        print("::notice::The last list cannot be updated to this commit. The next sync makes a new one.")
+        return 1
+    document = list_interface(repository, previous, model)
     args.output.write_text(json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n")
     counts = Counter(f"{e['role']} {e['kind']}" for e in document["entries"])
     print(
