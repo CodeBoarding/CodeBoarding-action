@@ -157,13 +157,11 @@ inputs:
   review_guide_url:
     description: >-
       Experimental. Service base URL for POST /v1/review-guide, which receives this run's analysis
-      and answers with the review journeys and their Flow review, and POST /v1/interface, which
-      receives the component tree with the manifests and source it reads. Defaults to production.
-      The guide is stored as review_guide.json, its Flow review as warnings.json, its request as
-      sent as closed/bundle.json.xz, and the interface as closed/interface.json (the merge base's as
-      closed/interface.base.json). Sync also reads the interface and saves it as interface.json
-      beside analysis.json on codeboarding/baseline. Set to an empty string to disable them all.
-      Sync's opt-in problem_history calls POST /v1/briefing on the same URL.
+      and answers with the review journeys and their Flow review. Defaults to production. The guide
+      is stored as review_guide.json, its Flow review as warnings.json, and its request as sent as
+      closed/bundle.json.xz. Set to an
+      empty string to disable it. Sync's opt-in problem_history calls POST /v1/briefing on the
+      same URL.
     required: false
     default: 'https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/'
   problem_history:
@@ -573,6 +571,8 @@ runs:
         MODEL: ${{ inputs.model }}
         AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
         PARSING_MODEL_INPUT: ${{ inputs.parsing_model }}
+        # The step that lists the interface uses the same credentials, and removes them.
+        KEEP_AUTH: 'true'
       run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/sync-generate-baseline.sh"'
 
     - name: Generate review baseline
@@ -627,27 +627,6 @@ runs:
         CURRENT: ${{ steps.sync_analyze.outputs.current || steps.review_baseline.outputs.current }}
       run: "$GITHUB_ACTION_PATH/scripts/action/stage-analysis.sh"
 
-    # Before delivery, so the baseline commit carries interface.json, and between staging the analysis and
-    # storing it, so reviews forking here find it in the stored analysis. Uses production by default; an
-    # empty URL disables it. It never fails the run, and sends only the OIDC token: this job's
-    # github_token can write to the repository.
-    # in_place commits no interface, so it is read there only for the base GitHub.com publishes.
-    - name: Read the interface
-      id: interface
-      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && inputs.review_guide_url != '' && (steps.guard.outputs.analysis_branch != '' || github.server_url == 'https://github.com')
-      continue-on-error: true
-      shell: bash
-      env:
-        CLOSED_FUNCTIONS_URL: ${{ inputs.review_guide_url }}
-        REPOSITORY: ${{ github.repository }}
-        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
-        ANALYSIS_DIR: ${{ steps.sync_analyze.outputs.analysis_dir }}
-        ANALYZED_SHA: ${{ steps.sync_analyze.outputs.analyzed_sha }}
-        STAGE_DIR: ${{ runner.temp }}/cb-state/${{ github.action }}/out
-        GITHUB_TOKEN: ${{ inputs.github_token }}
-        LICENSE_KEY: ${{ inputs.license_key }}
-      run: python3 -u "$GITHUB_ACTION_PATH/scripts/remote_features.py" sync
-
     # The full analysis is kept longer than a review's 14 days on purpose: a review
     # references its base by id, and the renewal check republishes any base with
     # less than that left, while this margin decides how often that fires.
@@ -665,6 +644,23 @@ runs:
         overwrite: false
         if-no-files-found: ignore
 
+    # What other repositories can call here and what this one calls elsewhere, committed with the
+    # analysis on the analysis branch only: in_place keeps it off the code branch.
+    - name: List the interface
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync' && steps.guard.outputs.analysis_branch != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        REPOSITORY: ${{ github.repository }}
+        GIT_TOKEN: ${{ inputs.github_token }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        MODEL: ${{ inputs.model }}
+        AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
+        PARSING_MODEL_INPUT: ${{ inputs.parsing_model }}
+      run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/list-interface.sh" sync'
+
     - name: Deliver baseline
       id: sync_commit
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'sync'
@@ -679,9 +675,6 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github_token }}
         GITHUB_SERVER_URL: ${{ github.server_url }}
         REPOSITORY: ${{ github.repository }}
-        # read, off (turned off, or the step skipped) or failed (it tried and got none, or crashed before
-        # saying): on failed the baseline holds an error document, never an older commit's interface.
-        INTERFACE: ${{ steps.interface.outcome == 'skipped' && 'off' || steps.interface.outputs.interface || 'failed' }}
       run: "$GITHUB_ACTION_PATH/scripts/action/deliver-sync.sh"
 
     # Opt-in; never fails the run. A composite step cannot set timeout-minutes (the runner rejects
@@ -733,9 +726,8 @@ runs:
         MODEL: ${{ inputs.model }}
         AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
         PARSING_MODEL_INPUT: ${{ inputs.parsing_model }}
-        # A setup PR's run goes on to preview other pull requests; the credentials stay until
-        # those finish and the step after them removes them.
-        KEEP_AUTH: ${{ github.event_name == 'pull_request' && github.head_ref == 'codeboarding/setup-action' }}
+        # The step that lists the interface uses the same credentials.
+        KEEP_AUTH: 'true'
       run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/review-analyze-head.sh"'
 
     # Stored before the review is rendered: the analysis is the expensive part, so a
@@ -802,11 +794,34 @@ runs:
         ANALYSED_FILES_CHANGED: ${{ steps.review_render.outputs.analysed_files_changed }}
       run: "$GITHUB_ACTION_PATH/scripts/action/build-review-artifact.sh"
 
-    # After the artifact holds the analysis and before it is uploaded: the guide and the interface,
-    # read beside it, are more files in it. Uses production by default; an empty URL disables them.
-    # It never fails the run. Stage one pointer after the request, even when the guide is disabled or
-    # unavailable.
-    - name: Generate review journeys and Flow review and read the interface
+    # What the pull request changes for the repositories that use this one, or that it uses. When it is
+    # skipped, as for a fork, the last step removes the credentials.
+    - name: List the interface before and after the pull request
+      if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review' && steps.guard.outputs.is_fork != 'true' && steps.guard.outputs.analysis_branch != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        CHECKOUT_DIR: ${{ github.workspace }}/.codeboarding-target
+        ARTIFACT_DIR: ${{ steps.review_artifact.outputs.artifact_dir }}
+        MERGE_BASE_SHA: ${{ steps.guard.outputs.merge_base_sha }}
+        BASE_REF: ${{ steps.guard.outputs.base_ref }}
+        BASELINE_BRANCH: ${{ steps.guard.outputs.analysis_branch }}
+        REPOSITORY: ${{ github.repository }}
+        GIT_TOKEN: ${{ inputs.github_token }}
+        GITHUB_SERVER_URL: ${{ github.server_url }}
+        MODEL: ${{ inputs.model }}
+        AGENT_MODEL_INPUT: ${{ inputs.agent_model }}
+        PARSING_MODEL_INPUT: ${{ inputs.parsing_model }}
+        # A setup PR's run goes on to preview other pull requests; the credentials stay until
+        # those finish and the step after them removes them.
+        KEEP_AUTH: ${{ github.event_name == 'pull_request' && github.head_ref == 'codeboarding/setup-action' }}
+      run: '"$GITHUB_ACTION_PATH/scripts/action/with-auth.sh" "$GITHUB_ACTION_PATH/scripts/action/list-interface.sh" review'
+
+    # After the artifact holds the analysis and before it is uploaded: the guide is one more
+    # file in it. Uses production by default; an empty URL disables it. It never fails the run.
+    # Stage one pointer after the request, even when the guide is disabled or unavailable.
+    - name: Generate review journeys and Flow review
       id: remote_features
       if: steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
       continue-on-error: true
@@ -1054,7 +1069,7 @@ runs:
     # The head and preview steps remove the credentials themselves; this covers a run that
     # failed before them, and a setup PR's run, which keeps them for its previews.
     - name: Remove analysis credentials
-      if: always() && steps.guard.outputs.skip != 'true' && steps.guard.outputs.mode == 'review'
+      if: always() && steps.guard.outputs.skip != 'true'
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/action/clear-auth.sh"'
 

@@ -210,110 +210,6 @@ only for this repository and pull request. A fresh analysis ignores both inputs 
 available if generation fails. After a rebase, or if the previous commit cannot be confirmed as
 an ancestor within the fetched history, the service reviews the current change from scratch.
 
-A second request, `POST /v1/interface`, sent beside the guide's, reads what one commit provides to and requires from other
-repositories: the packages it publishes and depends on, the symbols it imports, the HTTP routes it
-serves and calls, the services and hosts it runs or reaches, and the repositories and actions it uses.
-The service parses and calls no model, so no provider headers are sent. The request carries the
-analysis's component tree (which component holds each file, nothing more), the repository's newest 100
-tag names, and `dependency-evidence.json`: evidence of its dependencies, which holds code only as the
-statements and the few picked lines below, each a few lines long. It is every tracked path; the full
-text of its manifests and lockfiles (npm, yarn, pnpm, pyproject, setup.cfg, requirements, uv, poetry,
-Maven, Gradle with its properties and version catalogs, .NET project and package files) and TypeScript
-configs; the full text of its configuration files (Docker Compose files, `.env.example`,
-`appsettings*.json`, Spring's `application*` and `bootstrap*` files, `.gitmodules`, `CNAME`, Kubernetes
-manifests and Helm templates, and a Helm chart's `values*.yaml`), but a Kubernetes `Secret` document,
-which is sent as empty lines; the install lines (`pip`, `uv`, `npm`, `yarn`, `pnpm`, `dotnet` and the
-like, with their `\` continuations) of workflows, Dockerfiles, CI files and shell scripts; the import,
-package and namespace statements of `.py`, `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`,
-`.java`, `.kt` and `.cs` files, each with its line, read by its language's tree-sitter grammar (which the CodeBoarding release
-brings) past comments and strings, and not sent at all where the grammar cannot read it (minified JS and
-TypeScript declarations are not read); and from the same files and the step files, the few lines that
-hold an address (a string with a `/` or a dotted name such as a host or a file name), a decorator's,
-annotation's or attribute's strings and what it decorates, an environment or configuration read, a route
-handler's export, or in a step file a URL or `uses`, `curl`, `git`, `docker` and the like, each with the
-lines that open and close its call (five at most), or with its whole run of decorators and their
-declaration (twelve at most). A line over 2,000 characters is never sent. Every manifest, configuration
-file, statement and line is sent with its secrets blanked: the value of every key named like a password,
-passphrase, secret, token, key, credential, signature or `Authorization` header (a Kubernetes env
-`value:` under such a `name:` too), but not one whose last word is `version`, which names a version
-(`awsSecretsManagerVersion`), however the file writes it (every string literal form of its language and
-the code inside its interpolations, YAML block or flow collections, JSON, TOML, XML, properties and INI
-files, a Dockerfile's `ENV`, `ARG` and `LABEL`, any white space around `=` or `:`), the userinfo of every
-URL (`user:password@`, a DSN's key), every bearer or other `Authorization` credential and the password of
-a `-u` or `--user`, to its closing quote when quoted (`curl -u bot:pw`, `-u "bot:a b"`); in a sequence of
-arguments the one after a flag that names a secret (`["--password", "x"]`) is blanked, and so is the
-password of the one after `-u` or `--user` (`["curl", "--user", "bot:pw"]`), a string, sequence item or
-env-style text line that is nothing but `KEY=value` has all of a secret's value blanked, spaces included
-(`- DB_PASSWORD=correct horse`), and a Kubernetes `Secret` inside a `List` has every value blanked. In
-code, a number under such a key is blanked too and any other kept, and a string literal's text is sent
-only in a shape the service reads, whatever key it is under, judged whole with each interpolation a
-placeholder (`https://x/${id}?api_key=y` sends `api_key=`): a URL
-(its query values blanked), a path or route, a host or file name whose last label is letters, `host:port`,
-a version with a dot, a range, package coordinates or an image tag, an HTTP method, a route parameter, a
-boolean or null; and as it is where it names what the code reads: a key (`{"id": x}`, `x["key"]`), a
-module it imports, the environment variable or setting it reads (`getenv("API_URL")`), a file's mode in a
-call named like `open` (`open(p, "w")`), and a word anywhere inside the call of a decorator, annotation or
-attribute (`@Controller("orders")`, `@router.get(route_for("status"))`). Every other literal is blanked, its quotes kept, so a token, a JWT, a PIN
-or a passphrase in code is not sent whatever it is assigned to. Every comment, in code or any other file,
-is sent as its markers only, found by its format's own syntax: a `#` at a line's start or after a space
-and outside quotes in a shell script, a CI step or a requirements file, `//` and `/* */` outside strings in
-a Jenkinsfile or Gradle script, so a `#` in a URL or a string stays. A manifest's packages are sent as they are: a key under its dependencies
-names a package, never a secret, and a lockfile or version catalog is blanked only for the credentials in
-its URLs. A Groovy
-build script (`build.gradle`) is read as text, so a secret in its command-call form (`password 'x'`, with
-no `=` or `:`) is not blanked. A `.env` file, or any `.env.*` but `.env.example`, is never read. Vendored
-directories and `dist/` are left out, and so is a
-path with a backslash or over 4,096 characters, which the service would refuse. A test path (in a test,
-fixture or benchmark folder, a .NET `*.Tests` or `*.IntegrationTests` project, or a test's file name)
-sends its path and nothing else, and so does a `setup.py` at any depth (its path marks a Python
-project), and an example folder's lockfiles are not sent. A manifest, configuration or other YAML file
-over 8 MB, and a code file or step file over 1 MB, is not read, and a file whose statements or lines
-cannot be read, or with a line too long to send, does not send them; each is listed as left out rather
-than failing the request. A repository of 10,000 to 17,000 files measured 0.6 to 0.8 MB compressed
-without lines. The request as sent must fit both of the service's limits, 4.3 MB compressed and 64 MiB
-of JSON; when it does not, lines are dropped one file at a time, then configuration files, then
-statements, then package manifests, each from the end of path order. The request lists every path left
-out, so the service can tell a cut interface from a whole one, and the log names how many and which. The
-answer, `interface.json`, is saved byte for byte, so an unchanged repository gives the same file:
-
-- In a review, the head's goes in the artifact as `closed/interface.json` and the merge base's as
-  `closed/interface.base.json`. When the base analysis the review used holds the merge base's interface
-  from the head's extractor version, which it does when sync saved it, that file is copied without asking
-  the service again. An error document is never copied. When the head's interface failed, the base is not
-  asked for and no `closed/interface.base.json` is saved, since there is nothing to compare it with.
-- In sync, it is read after the analysis and before delivery, and saved beside `analysis.json` in the
-  same commit on `codeboarding/baseline` (a rerun that changes nothing commits nothing) and in the base
-  analysis published for reviews. With `codeboarding_analysis_location: in_place` it is not committed
-  to the code branch, since the commit it names changes on every push and every push would become a
-  commit; on GitHub Enterprise Server, which publishes no base analysis, in_place does not read it at
-  all. Sync sends only the run's OIDC token, never `github_token`, which can write to the repository,
-  so the sync job needs `id-token: write`.
-
-**Sync now sends this repository's manifests and configuration files (secrets blanked), import statements, address lines and file list to the service on every push** while
-`review_guide_url` is set, which is the default. Set it to `''` to keep them on the runner.
-
-When the service gives no interface, an error document is saved in its place, wherever the interface
-would have been, so a reader can tell a failed read from none:
-
-```json
-{"repo": "owner/name", "sha": "<commit>", "error": "too_many_entries", "family": "npm", "detail": "too many npm entries to read (the service answered 422)"}
-```
-
-When the service answered with an error that names its code, `error` is that code as the service sent it:
-`auth` for a refused caller, `bad_bundle` for a request it could not read, `not_found` for a missing
-route, `over_budget` for an extraction over its time or memory, `too_many_entries` for a family over its
-cap on entries (the only code that also carries the service's `family`), `too_large` for an interface too
-large to answer and `failed` when the service broke. `error` is `request_failed` for anything else: an
-error answer that names no code, a `too_many_entries` answer without its family, no answer within 3
-minutes, an answer that is no interface of the commit asked about, a request too large to send, or in
-sync a missing `id-token: write`. `detail` is one line for people, at most 500 characters, a cut one
-ending in `...`. Each is one line in the log, a notice unless the service answered 401, 402, 403 or 404
-or the request was not sent; none fails the run or the step. A sync whose interface step crashed before
-saving anything stores a `request_failed` error document too, so `codeboarding/baseline` never keeps an
-older commit's interface.
-With an empty `review_guide_url` it is not asked for and nothing is saved: a sync removes it from the
-baseline.
-
 ### Providers
 
 Each provider has its own inputs, so which key a workflow uses is readable from the file
@@ -404,7 +300,7 @@ It does **not** render or commit architecture Markdown, and leaves every other f
 
 Sync keeps the analysis of your repository's default branch current. `codeboarding_analysis_location` decides where that analysis is stored, `codeboarding/baseline` by default. The `sync` job does this, on pushes to the default branch: a sync that runs on any other branch, from any event, fails in seconds, before anything is installed.
 
-`main` is only read. Each sync adds one commit to `codeboarding/baseline` in the same repository, an orphan branch that shares no history with `main`. It holds the `.codeboarding/` files listed above, plus `.codeboarding/source.json` naming the commit they describe and the configuration that made them; the commit message carries both as `CodeBoarding-Source:` and `CodeBoarding-Config:` trailers. Pushes only ever fast-forward, and no code branch is ever written, so the `push` trigger needs no `paths-ignore` and a protected `main` needs no exception. Reviews read their base from the branch, and the web platform reads the latest diagram from it. The [analysis branch section](docs/COMMIT_STRATEGY.md#the-baseline-branch) covers what happens if the branch is deleted, and a ruleset you should import to protect it: sync and review load a pickle from it.
+`main` is only read. Each sync adds one commit to `codeboarding/baseline` in the same repository, an orphan branch that shares no history with `main`. It holds the `.codeboarding/` files listed above, plus `.codeboarding/source.json` naming the commit they describe and the configuration that made them; the commit message carries both as `CodeBoarding-Source:` and `CodeBoarding-Config:` trailers. Pushes only ever fast-forward, and no code branch is ever written, so the `push` trigger needs no `paths-ignore` and a protected `main` needs no exception. Reviews read their base from the branch, and the web platform reads the latest diagram from it. It also holds `interface.json`: what the repository offers to others and uses of them (routes, calls, packages, queues, images and workflows), which the web platform matches across the repositories of a product. The run's own model lists it, reading the places that define or call something on the first sync and what changed on later ones. When a listing fails, the last one stays and the sync goes on. The [analysis branch section](docs/COMMIT_STRATEGY.md#the-baseline-branch) covers what happens if the branch is deleted, and a ruleset you should import to protect it: sync and review load a pickle from it.
 
 The branch push itself needs nothing beyond `contents: write`: the first sync creates the branch with an ordinary push. If you import the ruleset that protects it, import the [GitHub Actions variant](docs/baseline-branch-ruleset-actions.json): the example pushes with the default `github.token`, which the CodeBoarding app ruleset refuses, so the sync would fail at the push after a full analysis.
 
@@ -524,7 +420,7 @@ The update runs after the baseline is saved, stops itself after 10 minutes and n
 | `github_token` | both | `${{ github.token }}` | Token for comments and sync delivery. |
 | `codeboarding_analysis_location` | both | `codeboarding_branch` | Where the synced branch's analysis is stored: `codeboarding_branch` (on `codeboarding/baseline`, for the default branch; the code is never written) or `in_place` (committed as `.codeboarding/` on the synced branch). Sync saves it there and review reads it from there. |
 | `warmstart_retention_days` | review | `5` | Days to keep a pull request head's analysis. Only the pull request's next runs read it; one idle for longer starts again from the base. |
-| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Base URL for `/v1/review-guide` and `/v1/interface`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, its Flow review as `warnings.json`, the guide's request (`closed/bundle.json.xz`), `closed/interface.json` and `closed/interface.base.json` in the review artifact; sync saves `interface.json` beside `analysis.json` on `codeboarding/baseline`. Set to `''` to disable them all. Never fails the run. |
+| `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Base URL for `/v1/review-guide`, and for sync's `/v1/briefing` when `problem_history` is on. Saves `review_guide.json`, its Flow review as `warnings.json`, and the guide's request (`closed/bundle.json.xz`) in the review artifact. Set to `''` to disable both. Never fails the run. |
 | `problem_history` | sync | `false` | Opt-in. With `'true'`, each sync sends this repository's issues and merged pull requests to `review_guide_url` and commits the returned problem list as `problems.json` on the orphan branch `codeboarding/briefing`. Needs `contents: write`, `issues: read`, `pull-requests: read`, `actions: read` and `id-token: write` on the sync job. See [Problem history](#problem-history). Never fails the run. |
 
 `target_branch` and `sync_strategy` are deprecated, and read as the `codeboarding_analysis_location` they stand for, with a warning: `sync_strategy: push` as `in_place`, `sync_strategy: pull_request` as `codeboarding_branch`. `target_branch` is accepted only when it names the branch the run is on: the push trigger picks the branch. `force_full: true` is ignored with a warning. Anything the new input cannot express fails, linking to [moving an existing setup](#moving-an-existing-setup).
