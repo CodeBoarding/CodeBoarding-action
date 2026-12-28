@@ -169,7 +169,7 @@ An entry has a role (offers or uses), a kind and a key:
 - package: "<ecosystem>:<name>", with npm, pypi, maven (group:artifact), nuget, go, cargo, gem, packagist or pub. offers: packages this repository publishes. uses: its declared runtime dependencies.
 - queue: "<system>:<queue, topic or exchange>". offers: it consumes messages from it. uses: it publishes to it. Declaring or binding one, as both sides often do, is neither.
 - image: a container image it publishes (offers) or runs or builds from (uses).
-- workflow: "<owner>/<repo>" of an action or reusable workflow. offers only when this repository publishes one.
+- workflow: an action or a reusable workflow. offers: every action.yml of this repository, and every workflow others can call (workflow_call), by its path. uses: "<owner>/<repo>/<path>" as the `uses` line has it, without the version.
 - data: "<system>:<name>" of a file, artifact, branch, bucket or table that crosses repositories. offers: it writes it for others. uses: it reads one that another program writes.
 
 target, for uses: the host name when it is written in the code; else the environment variable or setting that holds the address; else the service named nearby. Write "self" when the request goes to a server in this same repository. Leave it empty when nothing says.
@@ -491,6 +491,14 @@ class Record:
                 self.unresolved.add((entry.file, entry.line))
                 return
             key = f"{method.upper()} /{path}"
+        if entry.kind == "workflow":
+            # Both sides are named by the path, which is on the `uses` line and is the file's own.
+            path = PurePosixPath(entry.file)
+            used = re.search(r"uses:\s*[\"']?([\w.-]+/[^\s@\"'#]+)", self.repository.lines(entry.file)[entry.line - 1])
+            if entry.role == "offers":
+                key = str(path.parent) if path.stem == "action" else entry.file
+            elif used and not used[1].startswith("."):
+                key = used[1]
         if entry.kind == "package":
             ecosystem, _, name = key.partition(":")
             if ecosystem not in _ECOSYSTEMS:
