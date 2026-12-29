@@ -265,7 +265,8 @@ def _load(path: str):
 # --------------------------------------------------------------------------- #
 def build(env: dict) -> str:
     artifact = Path(env["ARTIFACT_DIR"])
-    review = _load(str(artifact / "warnings.json"))
+    findings = artifact / "findings.json"
+    review = _load(str(findings if findings.is_file() else artifact / "warnings.json"))
     if not isinstance(review, dict) or review.get("status") not in ("ok", "partial", "unchecked"):
         review = None
     guide = _load(str(artifact / "review_guide.json"))
