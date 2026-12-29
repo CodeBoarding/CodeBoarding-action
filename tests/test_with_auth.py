@@ -28,7 +28,11 @@ class WithAuthTests(unittest.TestCase):
     def _run(self, *command: str, **extra: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [str(WITH_AUTH), *(command or ["true"])],
-            env={"PATH": os.environ["PATH"], "RUNNER_TEMP": str(self.runner_temp), **extra},
+            env={
+                "PATH": os.environ["PATH"],
+                "RUNNER_TEMP": str(self.runner_temp),
+                **extra,
+            },
             capture_output=True,
             text=True,
             check=False,
@@ -57,32 +61,50 @@ class ActionWiringTests(unittest.TestCase):
             steps = [s for s in self._steps() if "with-auth.sh" in s and f"mode == '{mode}'" in s]
             self.assertTrue(steps, mode)
             for step in steps[:-1]:
-                # The head analysis keeps them only on a setup PR's run, which goes on to preview
-                # other pull requests; elsewhere it is the last analysis and removes them.
+                # The interface step keeps them only on a setup PR's run, which goes on to preview
+                # other pull requests; elsewhere it is the last to use them and removes them.
                 keeps = "KEEP_AUTH: 'true'" in step or (
-                    step.startswith("Analyze pull request")
+                    step.startswith("List the interface before and after")
                     and "KEEP_AUTH: ${{ github.event_name == 'pull_request' && github.head_ref == 'codeboarding/setup-action' }}"
                     in step
                 )
                 self.assertTrue(keeps, f"{mode}: {step.splitlines()[0]} consumes the credentials")
-            self.assertNotIn("KEEP_AUTH", steps[-1], f"{mode}: the last analysis step must remove them")
+            self.assertNotIn(
+                "KEEP_AUTH",
+                steps[-1],
+                f"{mode}: the last analysis step must remove them",
+            )
 
     def test_kept_credentials_are_always_removed(self) -> None:
         names = [s.splitlines()[0] for s in self._steps()]
         cleanup = self._steps()[names.index("Remove analysis credentials")]
         self.assertIn("clear-auth.sh", cleanup)
         self.assertIn("always()", cleanup)
-        self.assertGreater(names.index("Remove analysis credentials"), names.index("Analyze pull request"))
+        self.assertNotIn(
+            "mode",
+            cleanup,
+            "a sync that fails before its last analysis step kept them too",
+        )
+        self.assertGreater(
+            names.index("Remove analysis credentials"),
+            names.index("Analyze pull request"),
+        )
 
-    def test_a_failed_or_cancelled_run_is_reported_after_the_credentials_are_gone(self) -> None:
+    def test_a_failed_or_cancelled_run_is_reported_after_the_credentials_are_gone(
+        self,
+    ) -> None:
         steps = self._steps()
         names = [s.splitlines()[0] for s in steps]
         report = steps[names.index("Report the failed run to CodeBoarding")]
-        self.assertIn("if: (failure() || cancelled()) && steps.guard.outputs.skip != 'true'", report)
+        self.assertIn(
+            "if: (failure() || cancelled()) && steps.guard.outputs.skip != 'true'",
+            report,
+        )
         self.assertIn("continue-on-error: true", report)
         self.assertIn('python -I "$GITHUB_ACTION_PATH/scripts/report_run_failure.py"', report)
         self.assertGreater(
-            names.index("Report the failed run to CodeBoarding"), names.index("Remove analysis credentials")
+            names.index("Report the failed run to CodeBoarding"),
+            names.index("Remove analysis credentials"),
         )
         # Each step by id, one line each: toJSON(steps) would print every step's outputs in the log.
         lines = report.split("FAILED_STEPS: >-\n", 1)[1].splitlines()
@@ -90,10 +112,17 @@ class ActionWiringTests(unittest.TestCase):
         ids = set(re.findall(r"\n      id: (\w+)", ACTION))
         self.assertGreaterEqual(len(failed_steps), 2)
         for line in failed_steps:
-            match = re.fullmatch(r"          \$\{\{ steps\.(\w+)\.outcome == 'failure' && '(\w+)' \|\| '' \}\}", line)
+            match = re.fullmatch(
+                r"          \$\{\{ steps\.(\w+)\.outcome == 'failure' && '(\w+)' \|\| '' \}\}",
+                line,
+            )
             self.assertIsNotNone(match, line)
             self.assertEqual(match[1], match[2], line)
-            self.assertIn(match[1], ids, f"FAILED_STEPS names a step that does not exist: {match[1]}")
+            self.assertIn(
+                match[1],
+                ids,
+                f"FAILED_STEPS names a step that does not exist: {match[1]}",
+            )
 
 
 if __name__ == "__main__":
