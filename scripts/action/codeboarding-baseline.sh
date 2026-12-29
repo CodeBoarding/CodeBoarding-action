@@ -75,7 +75,7 @@ from_codeboarding_baseline() {
   mkdir -p "$scratch"
   git -C "$CHECKOUT_DIR" archive "$entry" .codeboarding | tar -x -C "$scratch" ||
     fail "Could not extract the analysis ${entry:0:7} from $BASELINE_BRANCH."
-  # source.json is provenance, not engine state.
+  # Entries written by older action versions carry source.json: provenance, not engine state.
   rm -f "$scratch/.codeboarding/source.json"
   replace_state "$scratch/.codeboarding" "$state" "$config_from"
   echo "::notice::Starting from the analysis of ${analysed:0:7} saved on $BASELINE_BRANCH."
@@ -106,22 +106,14 @@ save_to_codeboarding_baseline() {
     python3 "$ACTION_PATH/scripts/remote_features.py" interface-error "$tree/.codeboarding/interface.json" \
       "$REPOSITORY" "$BASE_SHA" "the interface step stopped before storing a result"
   fi
-  # Engine output is never edited; which commit it describes lives here and in the
-  # commit's trailers only.
-  python3 -c 'import datetime,json,os,sys
-json.dump({
-    "schema": 1,
-    "synced_branch": os.environ["SYNCED_BRANCH"],
-    "source_sha": sys.argv[2],
-    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-}, open(sys.argv[1], "w"), indent=2)' "$tree/.codeboarding/source.json" "$BASE_SHA"
   GIT_INDEX_FILE="$index" git --git-dir="$git_dir" --work-tree="$tree" -C "$tree" add -A -f .codeboarding
   new_tree="$(GIT_INDEX_FILE="$index" git --git-dir="$git_dir" write-tree)"
-  # source.json is provenance and interface.json the service's answer or its error document, not files the
-  # engine wrote.
-  files="$(find "$tree/.codeboarding" -maxdepth 1 -type f ! -name source.json ! -name interface.json | wc -l | tr -d ' ')"
+  # interface.json is the service's answer or its error document, not a file the engine wrote.
+  files="$(find "$tree/.codeboarding" -maxdepth 1 -type f ! -name interface.json | wc -l | tr -d ' ')"
   git config user.name 'codeboarding-review[bot]'
   git config user.email 'codeboarding-review[bot]@users.noreply.github.com'
+  # Engine output is never edited; which commit it describes lives in these
+  # trailers only.
   local trailers=(-m "CodeBoarding-Source: $BASE_SHA
 CodeBoarding-Branch: $SYNCED_BRANCH")
 
