@@ -46,6 +46,11 @@ COLORS = {
     "deleted": {"fill": "#cf222e", "stroke": "#82071e"},
 }
 CHANGED = ("added", "modified", "deleted")
+# A component the Flow review's risks point into: a second class over its change colour, so a
+# modified component with a risk still reads as modified. Its stroke is no relation colour, which
+# the web platform counts by (pr-signals.ts), and it styles nodes only.
+RISK_CLASS = "classDef risk stroke:#cf222e,stroke-width:4px,stroke-dasharray:6 3;"
+RISK_MARK = "⚠ "
 _EDGE_LABEL_MAX = 48
 
 
@@ -536,12 +541,15 @@ def render_mermaid(
     direction: str = "LR",
     changed_only: bool = False,
     render_depth: int = 1,
+    risky: frozenset = frozenset(),
 ) -> tuple:
     """Return (mermaid_text, meta). ``mermaid_text`` is None when there's nothing to draw.
 
     ``render_depth`` controls how many component levels are drawn, independent of
     the engine's analysis depth: 1 = top-level flat (default), 2 = top-level plus
-    one level of sub-components as subgraphs, etc. ``meta`` reports ``n_changed``
+    one level of sub-components as subgraphs, etc. ``risky`` names the components a
+    risk points into, at any depth: each drawn component that is one of them or
+    contains one gets ``RISK_MARK`` and the ``risk`` class. ``meta`` reports ``n_changed``
     (recursive changed-component count) and ``changed`` (any changed component OR
     relation at any level) so the caller never mistakes a relation/nested change
     for "no changes". On overflow of GitHub's Mermaid caps the full graph degrades
@@ -563,7 +571,13 @@ def render_mermaid(
         node_classes: dict = {"added": [], "modified": [], "deleted": []}
         box_classes: dict = {"added": [], "modified": [], "deleted": []}
         edge_styles: dict = {"added": [], "modified": [], "deleted": []}
+        risk_keys: list = []
         counters = {"edges": 0, "nodes": 0}
+
+        def at_risk(comp: dict, status: str) -> bool:
+            # Component ids are paths ("7" holds "7.1"), so a drawn parent marks a risk in a child.
+            cid = comp.get("component_id") or ""
+            return status != "deleted" and any(r == cid or r.startswith(cid + ".") for r in risky if cid)
 
         def emit_edges(rels, scope, pad, force):
             for rel in rels:
@@ -584,6 +598,9 @@ def render_mermaid(
             scope = _Scope(comps, used, force)
             for key, label, status, comp in scope.entries:
                 children = comp.get("components") if level < render_depth else None  # cap drawn nesting
+                if at_risk(comp, status):
+                    label = RISK_MARK + label
+                    risk_keys.append(key)
                 if children:
                     body.append(f'{pad}subgraph {key}["{_esc(label)}"]')
                     if status in box_classes:
@@ -617,6 +634,8 @@ def render_mermaid(
                 style.append(f'    class {",".join(node_classes[status])} {status};')
             if box_classes[status]:
                 style.append(f'    class {",".join(box_classes[status])} {status}Box;')
+        if risk_keys:  # after the change classes, so its stroke wins
+            style += [f"    {RISK_CLASS}", f'    class {",".join(risk_keys)} risk;']
         for status in CHANGED:
             idxs = edge_styles[status]
             if not idxs:
@@ -670,10 +689,17 @@ def main() -> int:
         default=1,
         help="Component levels to draw: 1=top-level flat, 2=+one nesting level, ...",
     )
+    p.add_argument(
+        "--diff-out",
+        type=Path,
+        help="Where to write the diff as JSON, for the review comment to draw again once it knows the risks",
+    )
     args = p.parse_args()
 
     base, head = load_analysis(args.base), load_analysis(args.head)
     diff = build_diff(base, head)
+    if args.diff_out:
+        args.diff_out.write_text(json.dumps(diff), encoding="utf-8")
     mermaid, meta = render_mermaid(
         diff,
         direction=args.direction,
