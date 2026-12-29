@@ -159,6 +159,17 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         )
         return json.loads(shown.stdout)["run"] if shown.returncode == 0 else None
 
+    def test_in_place_commits_findings_with_analysis_and_keeps_them_without_an_update(self) -> None:
+        before = git(self.remote, "rev-parse", "main")
+        self._deliver(BASELINE_BRANCH="", **self._ledger("first"))
+        self.assertEqual(git(self.remote, "rev-parse", "main^"), before)
+        self.assertEqual(self._findings("main"), "first")
+        self.assertEqual(git(self.remote, "show", "main:.codeboarding/analysis.json"), "first analysis.json")
+        self._analysis("second")
+        self._deliver(BASELINE_BRANCH="")
+        self.assertEqual(self._findings("main"), "first")
+        self.assertEqual(git(self.remote, "show", "main:.codeboarding/analysis.json"), "second analysis.json")
+
     def test_the_findings_are_saved_in_the_same_commit_as_the_analysis(self) -> None:
         self._deliver(**self._ledger("first"))
         (only,) = self._branch_log()
@@ -262,7 +273,7 @@ class BaselineBranchDeliveryTests(unittest.TestCase):
         self.assertEqual(self._decisions(), {"a": None, "b": None})
 
     def test_a_sync_that_keeps_no_history_keeps_the_decisions(self) -> None:
-        # problem_history: 'false', a missing permission or in_place hands over nothing.
+        # problem_history: 'false' or a missing permission hands over nothing.
         self._deliver(**self._ledger("first", [{"id": "a"}]))
         self._decide("a")
         self._push_code("feature")

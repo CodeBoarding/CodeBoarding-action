@@ -327,6 +327,7 @@ on:
     branches: [main]
     paths-ignore:
       - '.codeboarding/analysis.json'
+      - '.codeboarding/findings.json'
       - '.codeboarding/fingerprint.json'
       - '.codeboarding/static_analysis.pkl'
       - '.codeboarding/static_analysis.sha'
@@ -372,15 +373,20 @@ The first sync after the merge creates `codeboarding/baseline`, catching up from
 
 Beta, on by default. Every sync (a push to the analysed branch) keeps the list the CodeBoarding Briefing shows: every warning and risk from the Flow reviews of pull requests that merged. The sync job in the [workflow above](#set-up) already has the permissions it needs: `contents: write`, `actions: read` and `pull-requests: read`. It needs no `issues` permission.
 
-To stop it, set `problem_history: 'false'` on the sync job. Only that value turns it off. The list already on `codeboarding/baseline`, with its decisions, stays there unchanged, and each later sync carries it forward.
+To stop updates, set `problem_history: 'false'` on the sync job. Sync keeps the existing file and decisions at the configured destination.
 
-An older workflow whose sync job lacks `actions: read` or `pull-requests: read` keeps working: the analysis is saved, the list saved before is kept, and the run logs a warning that names the missing permission. It never saves an empty list in place of the one it could not update.
+For existing workflows, check the `sync` job's permissions. The review job's permissions do not apply to sync. If GitHub explicitly denies access, sync logs a warning and keeps the previous list. A successful analysis alone does not confirm that sync can read merged pull requests.
 
 For each pull request merged into the analysed branch since the last sync, the update reads `findings.json` (`warnings.json` in an artifact made before the rename) from the newest successful CodeBoarding review of its merged head commit. A review of an earlier push, an `unchecked` review, a review of a fork's branch, or one whose `metadata.json` names another pull request does not count; that merge is looked for again on the next syncs while its artifact lasts (14 days). At most 40 new merges and 10 earlier ones are read per run. Nothing is sent to any service, and nothing is ranked, grouped or inferred.
 
-What is written: one file, `.codeboarding/findings.json`, in the same `codeboarding/baseline` commit as the analysis. It lists each finding as the review wrote it (kind `warning` or `risk`, category `product` or `architecture`, title, description and check) with the pull request it came from, and the merges of the last 14 days. The CodeBoarding web platform reads it from there, and only from there, and saves the decision someone makes on a finding (Discard or Open issue, with the GitHub login that made it and when) on that finding in the same file. Sync keeps each decision when it reads a review again, and when a decision lands while a sync runs, the sync keeps both its update and the decision. It needs the default `codeboarding_analysis_location`. With `in_place` nothing is kept and the run says so in a notice: the list would otherwise be committed to the code branch.
+Sync saves `.codeboarding/findings.json` in the same commit as `.codeboarding/analysis.json`. Both follow `codeboarding_analysis_location`:
 
-The update starts from the list on the newest `codeboarding/baseline` commit, or from nothing. It stops itself after 10 minutes and never fails the run: a missing permission or an unreadable artifact is a warning in the log, and the analysis is saved with the last list unchanged. When another sync saved a newer list first, this run keeps that one and the next sync carries on from it. An older `codeboarding/briefing` branch is neither read nor deleted.
+- `codeboarding_branch` (default): sync and Briefing write to `codeboarding/baseline`.
+- `in_place`: sync and Briefing write to the synced code branch. Each decision can trigger other workflows. Add `.codeboarding/findings.json` to the sync workflow's `push.paths-ignore` list to avoid running analysis for decision-only changes.
+
+The file contains finding text, source pull requests, recent merges and decisions with GitHub logins and timestamps. **In public repositories, this information is public in Git history.** Branch protection can block decisions even when GitHub Actions can publish the analysis.
+
+Sync reads only the configured destination. Changing locations does not migrate or delete previous findings. If no file exists there, sync starts fresh. Collection stops after 10 minutes. If it fails, sync can still publish the analysis without replacing the previous list. Sync never forces a push over a newer commit.
 
 ## Inputs
 
@@ -401,7 +407,7 @@ The update starts from the list on the newest `codeboarding/baseline` commit, or
 | `codeboarding_analysis_location` | both | `codeboarding_branch` | Where the synced branch's analysis is stored: `codeboarding_branch` (on `codeboarding/baseline`, for the default branch; the code is never written) or `in_place` (committed as `.codeboarding/` on the synced branch). Sync saves it there and review reads it from there. |
 | `warmstart_retention_days` | review | `5` | Days to keep a pull request head's analysis. Only the pull request's next runs read it; one idle for longer starts again from the base. |
 | `review_guide_url` | both | `https://jxivqwx4or6oip3krgdmdaiunm0iaybf.lambda-url.us-east-1.on.aws/` | Experimental. Base URL for `/v1/review-guide`. Saves `review_guide.json`, its Flow review as `findings.json`, and the guide's request (`closed/bundle.json.xz`) in the review artifact. Set to `''` to disable both. Never fails the run. |
-| `problem_history` | sync | `true` | Beta, on unless `'false'`. Each sync saves every warning and risk from merged pull requests' Flow reviews as `.codeboarding/findings.json` beside the analysis on `codeboarding/baseline`. Needs `contents: write`, `actions: read` and `pull-requests: read` on the sync job; without them it logs a warning and keeps the saved list. Not kept with `in_place`. `'false'` stops updating and keeps what is saved. See [Findings history](#findings-history). Never fails the run. |
+| `problem_history` | sync | `true` | Beta. Sync saves `.codeboarding/findings.json` beside the analysis in both storage modes. Public repositories expose finding text, PR titles and decision authors in Git history. Requires `contents: write`, `actions: read` and `pull-requests: read`. Set `'false'` to stop updates and keep existing data. See [Findings history](#findings-history). |
 
 `target_branch` and `sync_strategy` are deprecated, and read as the `codeboarding_analysis_location` they stand for, with a warning: `sync_strategy: push` as `in_place`, `sync_strategy: pull_request` as `codeboarding_branch`. `target_branch` is accepted only when it names the branch the run is on: the push trigger picks the branch. `force_full: true` is ignored with a warning. Anything the new input cannot express fails, linking to [moving an existing setup](#moving-an-existing-setup).
 

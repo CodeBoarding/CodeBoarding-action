@@ -429,13 +429,14 @@ class FindingsTests(_Run):
                 # Nothing handed over, so Deliver baseline keeps the list already on the branch.
                 self.assertEqual((self.findings_file.exists(), self.handed_over()), (False, {}))
 
-    def test_in_place_analysis_keeps_no_briefing_and_says_so(self):
+    def test_in_place_reads_the_synced_branch_and_hands_over_its_history(self):
         gh = FakeGitHub()
-        env = {**self.env(), "ANALYSIS_BRANCH": ""}
+        env = {**self.env(), "ANALYSIS_BRANCH": "", "BRANCH": "release/next"}
         with mock.patch.object(ph, "GitHub", return_value=gh), mock.patch("builtins.print") as out:
             self.assertEqual(ph.main(env), 0)
-        self.assertIn("in_place", out.call_args.args[0])
-        self.assertEqual((gh.queries, self.findings_file.exists(), self.handed_over()), ([], False, {}))
+        self.assertIn("release/next", out.call_args.args[0])
+        self.assertEqual(gh.queries[0]["ref"], "refs/heads/release/next")
+        self.assertEqual(self.handed_over()["findings_file"], str(self.findings_file))
 
     def test_no_older_branch_is_read(self):
         gh = FakeGitHub()

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keep this repository's Briefing beside its analysis on codeboarding/baseline. On unless the workflow
+"""Keep this repository's Briefing beside its analysis. On unless the workflow
 sets problem_history: 'false'.
 
 For each pull request merged into the synced branch, reads the Flow review of its merged head commit
@@ -7,7 +7,7 @@ For each pull request merged into the synced branch, reads the Flow review of it
 alike, as the review wrote them. Nothing is inferred, ranked or grouped here, and no issue is read. The
 list goes to FINDINGS_FILE with the blob it was made from, each finding keeping the `decision` the
 webview saved on it (who discarded it or opened an issue, and when); the Deliver baseline step commits it as
-.codeboarding/findings.json in the same codeboarding/baseline commit as the analysis, or keeps the branch's
+.codeboarding/findings.json in the same commit as the analysis, or keeps the branch's
 own when that moved on. Nothing here fails the run: a run that cannot update the list hands over
 nothing, so the list already saved stays, and says why in a warning.
 
@@ -35,7 +35,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from remote_features import _github  # noqa: E402
 
 # The webview reads the list from here; codeboarding-baseline.sh FINDINGS_PATH names the same file.
-LEDGER_BRANCH = "codeboarding/baseline"
 LEDGER_PATH = ".codeboarding/findings.json"
 SCHEMA = 2
 KINDS = ("warning", "risk")
@@ -165,12 +164,12 @@ def _text(v) -> str | None:
     return v.strip() if isinstance(v, str) and v.strip() else None
 
 
-def read_ledger(gh: GitHub, repo: str) -> tuple[str, dict | None]:
-    """The blob id of the list at the baseline branch's head and the list it holds; ("", None) when there is
+def read_ledger(gh: GitHub, repo: str, branch: str) -> tuple[str, dict | None]:
+    """The blob id of the list at the destination branch's head and the list it holds; ("", None) when there is
     none. A list of another schema is started over. Nothing else is read: a repository whose history is
     only on an older branch starts fresh."""
     owner, name = repo.split("/", 1)
-    variables = {"owner": owner, "name": name, "ref": f"refs/heads/{LEDGER_BRANCH}", "path": LEDGER_PATH}
+    variables = {"owner": owner, "name": name, "ref": f"refs/heads/{branch}", "path": LEDGER_PATH}
     target = (gh.graphql(LEDGER_REF_QUERY, variables)["repository"].get("ref") or {}).get("target") or {}
     blob = (target.get("file") or {}).get("oid") or ""
     if not target.get("oid") or not blob:
@@ -451,13 +450,14 @@ def hand_over(env: dict, ledger: dict, base: str, base_at: str = "") -> None:
 def update(gh: GitHub, env: dict, now: datetime | None = None) -> str:
     """Read the last list and the new merges' reviews, hand the new list over; the notice to print."""
     now = now or datetime.now(timezone.utc)
-    blob, ledger = read_ledger(gh, env["REPOSITORY"])
+    destination = env["ANALYSIS_BRANCH"] or env["BRANCH"]
+    blob, ledger = read_ledger(gh, env["REPOSITORY"], destination)
     before = len((ledger or {}).get("findings") or [])
     new, notes = build(gh, env, ledger, now)
     hand_over(env, new, blob, str((ledger or {}).get("updatedAt") or ""))
     line = (
         f"Briefing: {len(new['findings'])} Flow findings on merged pull requests"
-        f" ({len(new['findings']) - before} new); saved with the analysis on {LEDGER_BRANCH}"
+        f" ({len(new['findings']) - before} new); ready to publish with the analysis on {destination}"
     )
     if notes:
         line += f"; {len(notes)} reviews not read yet ({notes[0]})"
@@ -471,13 +471,6 @@ def _stop() -> None:
 
 def main(env: dict | None = None) -> int:
     env = dict(os.environ if env is None else env)
-    if not env.get("ANALYSIS_BRANCH"):
-        # in_place keeps the analysis on the code branch; the Briefing is never committed there.
-        print(
-            "::notice::The Briefing is not kept with codeboarding_analysis_location: in_place: its list would be"
-            f" committed to the code branch. Use the default location ({LEDGER_BRANCH}) to keep it."
-        )
-        return 0
     timer = threading.Timer(STEP_LIMIT_SECONDS, _stop)
     timer.daemon = True
     timer.start()

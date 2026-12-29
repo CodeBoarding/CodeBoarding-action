@@ -84,7 +84,7 @@ from_codeboarding_baseline() {
 # ---- Writing ----
 
 # Where the Briefing's findings live in each commit, beside the analysis. The
-# webview also commits this file on BASELINE_BRANCH, to record a decision on a
+# webview also commits this file on the analysis destination to record a decision on a
 # finding (Discard, Open issue), so its path is part of the webview's contract.
 FINDINGS_PATH=.codeboarding/findings.json
 
@@ -122,7 +122,7 @@ json.dump(ours, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False, se
       echo "::notice::A decision was saved on $BASELINE_BRANCH during this sync; keeping it with this run's list."
       return 0
     fi
-    echo "::notice::Another sync updated the findings history on $BASELINE_BRANCH first; keeping that one."
+    echo "::notice::Another sync updated the findings history on ${BASELINE_BRANCH:-$SYNCED_BRANCH} first; keeping that one."
   fi
   [ -z "$held" ] || git cat-file blob "$held" > "$tree/$FINDINGS_PATH"
 }

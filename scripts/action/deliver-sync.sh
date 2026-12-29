@@ -53,6 +53,10 @@ if [ -n "${BASELINE_BRANCH:-}" ]; then
 fi
 
 "$ACTION_PATH/scripts/action/install-sync.sh" > "$GENERATED_PATHS"
+if [ -n "${FINDINGS_FILE:-}" ] && [ -f "$FINDINGS_FILE" ]; then
+  place_findings "$CHECKOUT_DIR" "$BASE_SHA"
+  printf '%s\n' "$FINDINGS_PATH" >> "$GENERATED_PATHS"
+fi
 stage_paths=()
 while IFS= read -r path; do
   if [ -e "$path" ] || git ls-files --error-unmatch "$path" >/dev/null 2>&1; then
