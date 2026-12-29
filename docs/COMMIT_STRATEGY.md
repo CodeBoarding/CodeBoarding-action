@@ -180,16 +180,11 @@ branch instead, and skips everything below.
 
 **What lives where.** The branch is an orphan: it shares no history with the code.
 Each sync adds one commit holding the same `.codeboarding/` files
-sync would otherwise commit to the synced branch, plus
-`.codeboarding/source.json`:
-
-```json
-{"schema": 1, "synced_branch": "main", "source_sha": "<sha analysed>", "generated_at": "<iso>"}
-```
+sync would otherwise commit to the synced branch, and nothing else.
 
 The commit is `chore(codeboarding): diagram of main @<sha7>` with two trailers:
 `CodeBoarding-Source: <sha>` and `CodeBoarding-Branch: main`. Engine output is
-never edited; which commit it describes lives only in `source.json` and the
+never edited; which commit it describes, and on which branch, lives only in the
 trailers. The synced branch is never written, not even `.gitattributes`. The
 analysis is still stored as an artifact, named for the analysed commit.
 

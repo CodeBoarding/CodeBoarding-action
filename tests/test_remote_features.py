@@ -819,6 +819,46 @@ class PushChainTests(unittest.TestCase):
         files = {p.name: json.loads(p.read_text()) for p in artifact.glob("*.json")}
         return body, files, {k: json.loads(v) for k, v in self.pointer.items()}
 
+    def test_comment_remembers_only_risks_without_sending_the_map_to_the_service(self):
+        from scripts.review_comment import build
+
+        def comment(n):
+            run = self.root / f"run{n}"
+            return build(
+                {
+                    "GITHUB_REPOSITORY": "o/r",
+                    "PR_NUMBER": "7",
+                    "ARTIFACT_DIR": str(run / "artifact"),
+                    "PREVIOUS_RISKS": str(run / "out/previous-risks.json"),
+                }
+            )
+
+        a = {"id": "a", "kind": "risk", "title": "First"}
+        b = {"id": "b", "kind": "risk", "title": "Second"}
+        product = {"id": "c", "kind": "warning", "title": "Intentional change"}
+        ok = {"status": "ok", "issues": []}
+        self.push(0, {**ok, "findings": [a, product]})
+        self.assertNotIn("🆕", comment(0))
+        del self.pointer["seen-risks.json"]  # Upgrade from an older action.
+        self.pointer["seen-warnings.json"] = json.dumps({"c": product["title"]})
+        self.push(1, {"status": "partial", "issues": ["incomplete_diff"], "findings": [b]})
+        self.assertIn("🆕 [**Second**]", comment(1))
+        self.assertNotIn("Resolved", comment(1))
+        _, files, pointer = self.push(2, {**ok, "findings": []})
+        self.assertEqual(pointer["seen-risks.json"], {"a": "First", "b": "Second"})
+        self.assertNotIn("seen-risks.json", files)
+        self.assertNotIn(product["title"], comment(2))
+        self.assertIn("- ~~First~~\n- ~~Second~~", comment(2))
+        body, _, pointer = self.push(3, {**ok, "findings": [{**a, "title": "Updated"}]})
+        self.assertEqual(body["previousWarnings"]["warnings"], files["warnings.json"])
+        self.assertEqual(pointer["seen-risks.json"], {"a": "Updated", "b": "Second"})
+        latest = comment(3)
+        self.assertIn("**1 risk to resolve** · 1 flow", latest)
+        self.assertIn("> [**Updated**]", latest)
+        self.assertIn("~~Second~~", latest)
+        self.assertNotIn("First", latest)
+        self.assertNotIn("🆕", latest)
+
     def test_partial_reviews_keep_omitted_ids_only_in_history_until_a_complete_review(self):
         a, b, c, d = ({"id": key} for key in "abcd")
         partial = {"status": "partial", "issues": ["incomplete_diff"]}
