@@ -393,7 +393,15 @@ class FindingsTests(_Run):
         ):
             self.assertEqual(ph.main(env), 0)
         self.assertTrue(out.call_args.args[0].startswith("::warning::Updating the Briefing failed"))
-        self.assertEqual((self.findings_file.exists(), self.handed_over()), (False, {}))
+        self.assertEqual((self.findings_file.exists(), self.handed_over()), (False, {"findings_failure": "failed"}))
+
+    def test_a_review_read_error_still_hands_over_the_ledger(self):
+        gh = FakeGitHub()
+        gh.merged = [pr_node(41, "2026-11-06T00:00:00Z")]
+        with mock.patch.object(gh, "json", side_effect=RuntimeError("private detail")):
+            self.run_update(gh)
+        self.assertEqual(self.handed_over()["findings_failure"], "review_read_failed")
+        self.assertEqual(self.handed_over()["findings_file"], str(self.findings_file))
 
     def test_a_missing_permission_keeps_the_saved_list_and_says_which(self):
         stored = {
@@ -427,7 +435,8 @@ class FindingsTests(_Run):
                 self.assertIn(permission, said)
                 self.assertIn("pull-requests: read", said)
                 # Nothing handed over, so Deliver baseline keeps the list already on the branch.
-                self.assertEqual((self.findings_file.exists(), self.handed_over()), (False, {}))
+                self.assertFalse(self.findings_file.exists())
+                self.assertEqual(self.handed_over(), {"findings_failure": "missing_permission"})
 
     def test_in_place_reads_the_synced_branch_and_hands_over_its_history(self):
         gh = FakeGitHub()

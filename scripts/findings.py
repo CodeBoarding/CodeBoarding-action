@@ -411,6 +411,8 @@ def build(gh: GitHub, env: dict, ledger: dict | None, now: datetime) -> tuple[di
         else:
             m["tries"] = m.get("tries", 0) + 1
     merged.update((m["number"], m) for m in new)
+    if notes:
+        _failure(env, "review_read_failed")
     if scanned < now:
         notes.append(f"more than {MAX_SCANNED} merged pull requests to list; merges after {_iso(scanned)} are next")
     # A whole scan ends at the newest merge, so an unchanged replay keeps its watermark. A scan cut short
@@ -464,24 +466,34 @@ def update(gh: GitHub, env: dict, now: datetime | None = None) -> str:
     return line
 
 
-def _stop() -> None:
+def _failure(env: dict, reason: str) -> None:
+    with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write(f"findings_failure={reason}\n")
+
+
+def _stop(env: dict) -> None:
     print(f"::warning::Updating the Briefing stopped after {int(STEP_LIMIT_SECONDS // 60)} minutes", flush=True)
-    os._exit(0)
+    try:
+        _failure(env, "timed_out")
+    finally:
+        os._exit(0)
 
 
 def main(env: dict | None = None) -> int:
     env = dict(os.environ if env is None else env)
-    timer = threading.Timer(STEP_LIMIT_SECONDS, _stop)
+    timer = threading.Timer(STEP_LIMIT_SECONDS, _stop, args=(env,))
     timer.daemon = True
     timer.start()
     try:
         print(f"::notice::{update(GitHub(env), env)}")
     except MissingPermission as e:
+        _failure(env, "missing_permission")
         print(
             f"::warning::The Briefing was not updated: the sync job's token lacks {e}. Add these under the sync"
             f" job's permissions: {PERMISSIONS}. The analysis is saved, and the Briefing saved before is kept."
         )
     except Exception as e:  # never fail the sync over the Briefing
+        _failure(env, "failed")
         hint = f" (the sync job needs {PERMISSIONS})" if isinstance(e, HTTPError) and e.code in (403, 404) else ""
         print(f"::warning::Updating the Briefing failed: {type(e).__name__}: {e}{hint}")
     finally:

@@ -377,7 +377,9 @@ To stop updates, set `problem_history: 'false'` on the sync job. Sync keeps the 
 
 For existing workflows, check the `sync` job's permissions. The review job's permissions do not apply to sync. If GitHub explicitly denies access, sync logs a warning and keeps the previous list. A successful analysis alone does not confirm that sync can read merged pull requests.
 
-For each pull request merged into the analysed branch since the last sync, the update reads `findings.json` (`warnings.json` in an artifact made before the rename) from the newest successful CodeBoarding review of its merged head commit. A review of an earlier push, an `unchecked` review, a review of a fork's branch, or one whose `metadata.json` names another pull request does not count; that merge is looked for again on the next syncs while its artifact lasts (14 days). At most 40 new merges and 10 earlier ones are read per run. Nothing is sent to any service, and nothing is ranked, grouped or inferred.
+For each pull request merged into the analysed branch since the last sync, the update reads `findings.json` (`warnings.json` in an artifact made before the rename) from the newest successful CodeBoarding review of its merged head commit. A review of an earlier push, an `unchecked` review, a review of a fork's branch, or one whose `metadata.json` names another pull request does not count; that merge is looked for again on the next syncs while its artifact lasts (14 days). At most 40 new merges and 10 earlier ones are read per run. Nothing is ranked, grouped or inferred.
+
+Sync reports findings failures through Core's telemetry client. A collection warning does not fail the run. If the run fails, its failure report includes any collection or publication failure. These reports use fixed failure categories and Core's usual run metadata, without finding text, pull request titles, user logins or error messages. Set `DO_NOT_TRACK=1` or `CODEBOARDING_TELEMETRY=false` to opt out.
 
 Sync saves `.codeboarding/findings.json` in the same commit as `.codeboarding/analysis.json`. Both follow `codeboarding_analysis_location`:
 

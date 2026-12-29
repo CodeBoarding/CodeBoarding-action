@@ -119,7 +119,17 @@ class InstalledCoreTests(unittest.TestCase):
         cancelled = self._send(JOB_STATUS="cancelled", CODEBOARDING_TELEMETRY_USER_ID="mine")
         self.assertEqual([(e["distinct_id"], e["properties"]["status"]) for e in cancelled], [("mine", "cancelled")])
 
+    def test_findings_warning_and_failed_delivery_each_send_one_report(self) -> None:
+        (warning,) = self._send(MODE="sync", FINDINGS_ONLY="true", FINDINGS_FAILURE="timed_out", FAILED_STEPS="")
+        self.assertEqual(warning["event"], "action_findings_failed")
+        self.assertEqual(warning["properties"]["findings_failure"], "timed_out")
+        (failure,) = self._send(MODE="sync", FINDINGS_PUBLICATION_FAILED="true", FAILED_STEPS="sync_commit")
+        self.assertEqual(failure["event"], "action_run_failed")
+        self.assertTrue(failure["properties"]["findings_publication_failed"])
+        self.assertEqual(failure["properties"]["failed_steps"], ["sync_commit"])
+
     def test_nothing_is_sent_when_telemetry_is_off(self) -> None:
+        self.assertEqual(self._send(FINDINGS_ONLY="true", FINDINGS_FAILURE="failed", DO_NOT_TRACK="1"), [])
         self.assertEqual(self._send(DO_NOT_TRACK="1"), [])
         self.assertEqual(self._send(CODEBOARDING_TELEMETRY="false"), [])
 

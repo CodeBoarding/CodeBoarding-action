@@ -1054,6 +1054,21 @@ runs:
       shell: bash
       run: '"$GITHUB_ACTION_PATH/scripts/action/clear-auth.sh"'
 
+    # A collection warning does not make the run a failure. If the run also failed,
+    # the next step includes the warning in its report instead.
+    - name: Report a nonfatal Briefing failure
+      if: success() && (steps.findings.outputs.findings_failure != '' || steps.findings.outcome == 'failure')
+      continue-on-error: true
+      shell: bash
+      env:
+        CODEBOARDING_SOURCE: github_action
+        MODE: sync
+        ACTION_REF: ${{ github.action_ref }}
+        LLM_TIER: ${{ steps.llm.outputs.tier }}
+        FINDINGS_ONLY: 'true'
+        FINDINGS_FAILURE: ${{ steps.findings.outputs.findings_failure || 'failed' }}
+      run: python -I "$GITHUB_ACTION_PATH/scripts/report_run_failure.py"
+
     # One `action_run_failed` event through Core's own telemetry client, so Core's opt-outs
     # (DO_NOT_TRACK=1, CODEBOARDING_TELEMETRY=false) and origin properties apply. Before Core
     # is installed there is no client and nothing is sent. The `if:` needs a status function:
@@ -1068,6 +1083,8 @@ runs:
         CODEBOARDING_SOURCE: github_action
         MODE: ${{ steps.guard.outputs.mode }}
         JOB_STATUS: ${{ job.status }}
+        FINDINGS_FAILURE: ${{ steps.findings.outputs.findings_failure || (steps.findings.outcome == 'failure' && 'failed') || '' }}
+        FINDINGS_PUBLICATION_FAILED: ${{ steps.sync_commit.outcome == 'failure' && steps.findings.outputs.findings_file != '' }}
         ACTION_REF: ${{ github.action_ref }}
         LLM_TIER: ${{ steps.llm.outputs.tier }}
         # The steps that can fail the run once Core is installed, by id. Not toJSON(steps):
